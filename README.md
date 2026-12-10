@@ -137,9 +137,11 @@ crates/wyvern/static   the UI (plain JS, no build step)
 ## Known gaps
 
 - Presentation: reading and optimising were tested on decks saved by PowerPoint for Mac
-  and exported from Canva, and the optimised copies were checked as packages (every part
-  present, every relationship resolving), but none has been opened in PowerPoint itself.
-  Link intake was tested with a direct link only, not Google Slides, Dropbox or OneDrive.
+  and exported from Canva. Two optimised copies were opened in PowerPoint for Mac: both
+  loaded without a repair prompt, and a re-encoded video played on its slide. Not yet
+  checked: a video renamed from `.mov` to `.mp4` playing on a slide, and anything in
+  PowerPoint on Windows.
+- Link intake was tested with a direct link only, not Google Slides, Dropbox or OneDrive.
 - Online-video download (`yt-dlp`), PDF conversion and rclone intake and delivery are
   written but have not been run: the tools were not on the machine it was built on.
 - Keynote decks are stored and delivered but only their media is inspected; a Keynote

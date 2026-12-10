@@ -1,0 +1,33 @@
+[package]
+name = "wyvern"
+description = "Event content management: recording offload, sorting, inspection and transcode around a shared show database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wyvern"
+path = "src/main.rs"
+
+[features]
+default = ["tray"]
+tray = ["dep:tray-icon", "dep:tao"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = "0.4"
+csv = "1"
+dirs = "6"
+filetime = "0.2"
+hex = "0.4"
+open = "5"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+walkdir = "2"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+tray-icon = { version = "0.27", optional = true }
+tao = { version = "0.38", optional = true }

@@ -1,0 +1,365 @@
+//! The shared core: one SQLite file holding shows, spaces, sessions, storage and
+//! everything the recording strand hangs off them. Rows travel as JSON objects.
+
+use anyhow::{anyhow, Result};
+use rusqlite::types::{Value as Sql, ValueRef};
+use rusqlite::{params_from_iter, Connection};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+/// Columns stored as JSON text and handed out parsed.
+const JSON_COLS: &[&str] = &[
+    "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail",
+];
+
+pub struct Table {
+    pub name: &'static str,
+    pub cols: &'static [&'static str],
+    pub by_show: bool,
+    pub order: &'static str,
+}
+
+/// Tables the generic CRUD endpoints may touch, and the columns a client may set.
+pub const TABLES: &[Table] = &[
+    Table {
+        name: "shows",
+        cols: &[
+            "name", "code", "venue", "venue_address", "start_date", "end_date", "dates",
+            "folder_name", "standard_id", "cascade_id", "time_source", "unsorted_template",
+            "auto_inspect", "checks", "notes",
+        ],
+        by_show: false,
+        order: "start_date DESC, id DESC",
+    },
+    Table {
+        name: "spaces",
+        cols: &["show_id", "name", "code", "kind", "notes", "sort_order"],
+        by_show: true,
+        order: "sort_order, name",
+    },
+    Table {
+        name: "sessions",
+        cols: &[
+            "show_id", "space_id", "external_id", "title", "date", "start_time", "end_time",
+            "speakers", "summary", "requirements", "track", "record", "notes",
+        ],
+        by_show: true,
+        order: "date, start_time, space_id",
+    },
+    Table {
+        name: "storage_locations",
+        cols: &["name", "kind", "path", "notes", "enabled"],
+        by_show: false,
+        order: "id",
+    },
+    Table {
+        name: "storage_standards",
+        cols: &["name", "copies", "verify", "algo", "notes"],
+        by_show: false,
+        order: "id",
+    },
+    Table {
+        name: "cascades",
+        cols: &["name", "steps", "notes"],
+        by_show: false,
+        order: "id",
+    },
+    Table {
+        name: "recording_types",
+        cols: &[
+            "show_id", "code", "name", "content", "patterns", "folder_template",
+            "name_template", "sort_order",
+        ],
+        by_show: true,
+        order: "sort_order, id",
+    },
+    Table {
+        name: "transcode_presets",
+        cols: &[
+            "show_id", "name", "type_ids", "args", "ext", "folder_template", "name_template",
+            "auto", "enabled",
+        ],
+        by_show: true,
+        order: "id",
+    },
+    Table {
+        name: "offloads",
+        cols: &["label", "note"],
+        by_show: true,
+        order: "id DESC",
+    },
+];
+
+pub fn table(name: &str) -> Result<&'static Table> {
+    TABLES
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| anyhow!("unknown table {name}"))
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE shows (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, code TEXT DEFAULT '', venue TEXT DEFAULT '',
+  venue_address TEXT DEFAULT '', start_date TEXT, end_date TEXT, dates TEXT,
+  folder_name TEXT NOT NULL, standard_id INTEGER, cascade_id INTEGER,
+  time_source TEXT NOT NULL DEFAULT 'auto',
+  unsorted_template TEXT NOT NULL DEFAULT '01_INGEST/_UNSORTED/{source}/{relpath}',
+  auto_inspect INTEGER NOT NULL DEFAULT 1, checks TEXT, notes TEXT DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE TABLE spaces (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, code TEXT DEFAULT '', kind TEXT DEFAULT 'theatre', notes TEXT DEFAULT '',
+  sort_order INTEGER DEFAULT 0);
+CREATE TABLE sessions (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  space_id INTEGER REFERENCES spaces(id) ON DELETE SET NULL, external_id TEXT DEFAULT '',
+  title TEXT NOT NULL DEFAULT '', date TEXT, start_time TEXT, end_time TEXT,
+  speakers TEXT DEFAULT '', summary TEXT DEFAULT '', requirements TEXT DEFAULT '',
+  track TEXT DEFAULT '', record INTEGER NOT NULL DEFAULT 1, notes TEXT DEFAULT '');
+CREATE TABLE storage_locations (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'local',
+  path TEXT NOT NULL DEFAULT '', notes TEXT DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE storage_standards (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, copies INTEGER NOT NULL DEFAULT 1,
+  verify TEXT NOT NULL DEFAULT 'checksum', algo TEXT NOT NULL DEFAULT 'xxh64',
+  notes TEXT DEFAULT '');
+CREATE TABLE cascades (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, steps TEXT NOT NULL DEFAULT '[]',
+  notes TEXT DEFAULT '');
+CREATE TABLE recording_types (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  code TEXT NOT NULL, name TEXT DEFAULT '', content TEXT NOT NULL DEFAULT 'programme',
+  patterns TEXT DEFAULT '', folder_template TEXT NOT NULL, name_template TEXT NOT NULL DEFAULT '{original}',
+  sort_order INTEGER DEFAULT 0);
+CREATE TABLE transcode_presets (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, type_ids TEXT NOT NULL DEFAULT '[]', args TEXT NOT NULL, ext TEXT NOT NULL,
+  folder_template TEXT NOT NULL, name_template TEXT NOT NULL DEFAULT '{stem}',
+  auto INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE offloads (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  source_path TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', space_id INTEGER, type_id INTEGER,
+  auto_copy INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'scanning',
+  note TEXT DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE assets (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  offload_id INTEGER REFERENCES offloads(id) ON DELETE SET NULL,
+  source_path TEXT NOT NULL, rel_path TEXT NOT NULL, file_name TEXT NOT NULL,
+  size INTEGER NOT NULL, mtime INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'other',
+  probe TEXT, duration REAL, width INTEGER, height INTEGER, fps REAL, vcodec TEXT, acodec TEXT,
+  channels INTEGER, timecode TEXT, rec_start TEXT, rec_end TEXT,
+  space_id INTEGER REFERENCES spaces(id) ON DELETE SET NULL,
+  type_id INTEGER REFERENCES recording_types(id) ON DELETE SET NULL,
+  session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+  sort_status TEXT NOT NULL DEFAULT 'unsorted', sort_note TEXT DEFAULT '', dest_rel TEXT,
+  hash TEXT, hash_algo TEXT, status TEXT NOT NULL DEFAULT 'scanned', duplicate_of INTEGER,
+  error TEXT, verdict TEXT, inspect_summary TEXT, inspected_at TEXT, created_at TEXT NOT NULL);
+CREATE INDEX assets_show ON assets(show_id);
+CREATE TABLE asset_copies (
+  id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  step INTEGER NOT NULL, location_id INTEGER, path TEXT NOT NULL, rel TEXT NOT NULL,
+  status TEXT NOT NULL, method TEXT, hash TEXT, error TEXT, at TEXT,
+  UNIQUE(asset_id, step));
+CREATE TABLE events (
+  id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  check_id TEXT NOT NULL, start REAL, end REAL, confidence TEXT, detail TEXT, snapshot TEXT);
+CREATE INDEX events_asset ON events(asset_id);
+CREATE TABLE transcodes (
+  id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  preset_id INTEGER NOT NULL, status TEXT NOT NULL, out_path TEXT, error TEXT, at TEXT,
+  UNIQUE(asset_id, preset_id));
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, show_id INTEGER, asset_id INTEGER,
+  offload_id INTEGER, ref_id INTEGER, status TEXT NOT NULL DEFAULT 'queued',
+  progress REAL NOT NULL DEFAULT 0, message TEXT DEFAULT '', label TEXT DEFAULT '',
+  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT);
+CREATE INDEX jobs_status ON jobs(status);
+INSERT INTO storage_standards (name, copies, verify, algo, notes) VALUES
+  ('No backup', 1, 'none', 'xxh64', 'One copy, not verified. Fast, and nothing protects you.'),
+  ('Two places', 2, 'size', 'xxh64', 'Two copies, each checked by size only.'),
+  ('Two places, checksum verified', 2, 'checksum', 'xxh64', 'Two copies, each read back and compared by checksum.'),
+  ('Three places, checksum verified', 3, 'checksum', 'xxh64', 'Three copies, each read back and compared by checksum.');
+"#;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let c = Connection::open(path)?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 1 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version=1; COMMIT;"))?;
+    }
+    // Anything that was mid-flight when the app last stopped goes back in the queue.
+    c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;
+    Ok(c)
+}
+
+pub fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+fn to_sql(v: &Value) -> Sql {
+    match v {
+        Value::Null => Sql::Null,
+        Value::Bool(b) => Sql::Integer(*b as i64),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Sql::Integer(i),
+            None => Sql::Real(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => Sql::Text(s.clone()),
+        other => Sql::Text(other.to_string()),
+    }
+}
+
+/// Run a query and return each row as a JSON object.
+pub fn q(c: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Value>> {
+    let mut st = c.prepare(sql)?;
+    let names: Vec<String> = st.column_names().into_iter().map(|s| s.to_string()).collect();
+    let mut rows = st.query(params_from_iter(params.iter().map(to_sql)))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut m = Map::new();
+        for (i, n) in names.iter().enumerate() {
+            let v = match r.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(i) => json!(i),
+                ValueRef::Real(f) => json!(f),
+                ValueRef::Text(t) => {
+                    let s = String::from_utf8_lossy(t).to_string();
+                    if JSON_COLS.contains(&n.as_str()) {
+                        serde_json::from_str(&s).unwrap_or(Value::String(s))
+                    } else {
+                        Value::String(s)
+                    }
+                }
+                ValueRef::Blob(_) => Value::Null,
+            };
+            m.insert(n.clone(), v);
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(out)
+}
+
+pub fn one(c: &Connection, sql: &str, params: &[Value]) -> Result<Option<Value>> {
+    Ok(q(c, sql, params)?.into_iter().next())
+}
+
+pub fn must(c: &Connection, sql: &str, params: &[Value], what: &str) -> Result<Value> {
+    one(c, sql, params)?.ok_or_else(|| anyhow!("{what} not found"))
+}
+
+pub fn exec(c: &Connection, sql: &str, params: &[Value]) -> Result<usize> {
+    Ok(c.execute(sql, params_from_iter(params.iter().map(to_sql)))?)
+}
+
+pub fn insert(c: &Connection, sql: &str, params: &[Value]) -> Result<i64> {
+    exec(c, sql, params)?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Insert the whitelisted fields of `body` into `t`.
+pub fn insert_row(c: &Connection, t: &Table, body: &Value) -> Result<i64> {
+    let mut cols = Vec::new();
+    let mut vals = Vec::new();
+    for col in t.cols {
+        if let Some(v) = body.get(*col) {
+            cols.push(*col);
+            vals.push(v.clone());
+        }
+    }
+    if cols.is_empty() {
+        return Err(anyhow!("nothing to insert"));
+    }
+    let marks = vec!["?"; cols.len()].join(",");
+    insert(
+        c,
+        &format!("INSERT INTO {} ({}) VALUES ({})", t.name, cols.join(","), marks),
+        &vals,
+    )
+}
+
+pub fn update_row(c: &Connection, t: &Table, id: i64, body: &Value) -> Result<()> {
+    let mut sets = Vec::new();
+    let mut vals = Vec::new();
+    for col in t.cols {
+        if let Some(v) = body.get(*col) {
+            sets.push(format!("{col}=?"));
+            vals.push(v.clone());
+        }
+    }
+    if sets.is_empty() {
+        return Ok(());
+    }
+    vals.push(json!(id));
+    exec(
+        c,
+        &format!("UPDATE {} SET {} WHERE id=?", t.name, sets.join(",")),
+        &vals,
+    )?;
+    Ok(())
+}
+
+pub fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+pub fn i(v: &Value, k: &str) -> Option<i64> {
+    v.get(k).and_then(|x| x.as_i64())
+}
+
+pub fn f(v: &Value, k: &str) -> Option<f64> {
+    v.get(k).and_then(|x| x.as_f64())
+}
+
+/// The days a show runs on: the explicit list if given, otherwise start..=end.
+pub fn show_dates(show: &Value) -> Vec<String> {
+    if let Some(a) = show.get("dates").and_then(|d| d.as_array()) {
+        let v: Vec<String> = a.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    let p = |k: &str| chrono::NaiveDate::parse_from_str(&s(show, k), "%Y-%m-%d").ok();
+    match (p("start_date"), p("end_date").or(p("start_date"))) {
+        (Some(a), Some(b)) if b >= a && (b - a).num_days() < 60 => a
+            .iter_days()
+            .take((b - a).num_days() as usize + 1)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .collect(),
+        (Some(a), _) => vec![a.format("%Y-%m-%d").to_string()],
+        _ => vec![],
+    }
+}
+
+/// What a new show starts with: recording types, transcode presets, default checks.
+pub fn seed_show(c: &Connection, show_id: i64) -> Result<()> {
+    let folder = "01_INGEST/Day{daynum}_{date}/{space}/{type}";
+    let types = [
+        ("PGM", "Programme", "programme", "PROGRAM,PROGRAMME,MIX,TX"),
+        ("CAM-ISO", "Camera ISO", "camera", "CAM,CAMERA,ISO"),
+        ("SLIDES-ISO", "Slides ISO", "slides", "SLIDES,SLIDE,PPT,GFX,GRAPHICS"),
+        ("AUDIO", "Audio", "audio", "WAV,SOUND,MULTITRACK"),
+    ];
+    for (n, (code, name, content, pat)) in types.iter().enumerate() {
+        exec(
+            c,
+            "INSERT INTO recording_types (show_id, code, name, content, patterns, folder_template, name_template, sort_order) VALUES (?,?,?,?,?,?,?,?)",
+            &[json!(show_id), json!(code), json!(name), json!(content), json!(pat), json!(folder), json!("{original}"), json!(n)],
+        )?;
+    }
+    let tfolder = "02_TRANSCODES/{preset}/Day{daynum}_{date}/{space}";
+    let presets = [
+        ("Proxy H.264 1080p", "-c:v libx264 -preset veryfast -crf 23 -vf scale=-2:1080 -pix_fmt yuv420p -c:a aac -b:a 160k -movflags +faststart", "mp4"),
+        ("ProRes 422 LT", "-c:v prores_ks -profile:v 1 -c:a pcm_s24le", "mov"),
+        ("Audio WAV 48k", "-vn -c:a pcm_s24le -ar 48000", "wav"),
+        ("Review MP3", "-vn -c:a libmp3lame -b:a 128k", "mp3"),
+    ];
+    for (name, args, ext) in presets {
+        exec(
+            c,
+            "INSERT INTO transcode_presets (show_id, name, args, ext, folder_template, name_template) VALUES (?,?,?,?,?,?)",
+            &[json!(show_id), json!(name), json!(args), json!(ext), json!(tfolder), json!("{stem}")],
+        )?;
+    }
+    Ok(())
+}

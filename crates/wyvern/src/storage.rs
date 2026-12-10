@@ -1,0 +1,404 @@
+//! Offload copies. A cascade is an ordered list of steps; each step writes the file to
+//! one storage location, reading either from the recording media or from the copy the
+//! step before it made. Filesystem locations (local, DAS, NAS mounts) are copied and
+//! hashed here; cloud and rclone locations go through the rclone binary.
+
+use crate::db::{self, i, s};
+use crate::jobs::{self, Job};
+use crate::Ctx;
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use sha2::Digest;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+pub enum Root {
+    Fs(PathBuf),
+    Rclone(String),
+}
+
+pub fn root_of(loc: &Value) -> Root {
+    match s(loc, "kind").as_str() {
+        "cloud" | "rclone" => Root::Rclone(s(loc, "path").trim_end_matches('/').to_string()),
+        _ => Root::Fs(PathBuf::from(s(loc, "path"))),
+    }
+}
+
+enum Hasher {
+    X(xxhash_rust::xxh64::Xxh64),
+    S(sha2::Sha256),
+}
+
+impl Hasher {
+    fn new(algo: &str) -> Self {
+        if algo == "sha256" { Hasher::S(sha2::Sha256::new()) } else { Hasher::X(xxhash_rust::xxh64::Xxh64::new(0)) }
+    }
+    fn update(&mut self, b: &[u8]) {
+        match self {
+            Hasher::X(h) => h.update(b),
+            Hasher::S(h) => h.update(b),
+        }
+    }
+    fn hex(self) -> String {
+        match self {
+            Hasher::X(h) => format!("{:016x}", h.digest()),
+            Hasher::S(h) => hex::encode(h.finalize()),
+        }
+    }
+}
+
+const CHUNK: usize = 4 << 20;
+
+/// Read `src` once, hashing it, and write it to `dst` if given.
+fn stream(ctx: &Ctx, job: i64, src: &Path, dst: Option<&Path>, algo: &str, tick: &mut dyn FnMut(u64)) -> Result<String> {
+    let mut f = File::open(src).map_err(|e| anyhow!("cannot read {}: {e}", src.display()))?;
+    let mut out = match dst {
+        Some(d) => Some(File::create(d).map_err(|e| anyhow!("cannot write {}: {e}", d.display()))?),
+        None => None,
+    };
+    let mut h = Hasher::new(algo);
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if ctx.cancelled(job) {
+            bail!("cancelled");
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        if let Some(o) = out.as_mut() {
+            o.write_all(&buf[..n])?;
+        }
+        tick(n as u64);
+    }
+    if let Some(o) = out {
+        o.sync_all()?;
+    }
+    Ok(h.hex())
+}
+
+struct Outcome {
+    status: &'static str,
+    method: &'static str,
+    hash: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fs_copy(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, verify: &str, known: &mut Option<String>, mtime: i64, tick: &mut dyn FnMut(u64)) -> Result<Outcome> {
+    let size = std::fs::metadata(src)?.len();
+    let done = |method: &'static str, hash: Option<String>| Outcome {
+        status: if method == "none" { "copied" } else { "verified" },
+        method,
+        hash,
+    };
+    if dest.exists() {
+        // Already there from an earlier run: accept it only if it is the same file.
+        if std::fs::metadata(dest)?.len() != size {
+            bail!("a different file is already at {}", dest.display());
+        }
+        if verify == "checksum" {
+            let hs = match known.clone() {
+                Some(h) => h,
+                None => stream(ctx, job, src, None, algo, tick)?,
+            };
+            *known = Some(hs.clone());
+            if stream(ctx, job, dest, None, algo, tick)? != hs {
+                bail!("a different file of the same size is already at {}", dest.display());
+            }
+            return Ok(done("checksum", Some(hs)));
+        }
+        return Ok(done(if verify == "size" { "size" } else { "none" }, known.clone()));
+    }
+    let dir = dest.parent().ok_or_else(|| anyhow!("bad destination"))?;
+    std::fs::create_dir_all(dir).map_err(|e| anyhow!("cannot create {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(".{}.wyvern-part", dest.file_name().unwrap_or_default().to_string_lossy()));
+    let copied = stream(ctx, job, src, Some(&tmp), algo, tick);
+    let h = match copied {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if let Some(k) = known {
+        if *k != h {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("{} no longer matches the checksum taken when it was first read", src.display());
+        }
+    }
+    *known = Some(h.clone());
+    let _ = filetime::set_file_mtime(&tmp, filetime::FileTime::from_unix_time(mtime, 0));
+    std::fs::rename(&tmp, dest)?;
+    match verify {
+        "checksum" => {
+            if stream(ctx, job, dest, None, algo, tick)? != h {
+                let bad = dest.with_extension("wyvern-corrupt");
+                let _ = std::fs::rename(dest, &bad);
+                bail!("verification failed: the copy read back differently (kept as {})", bad.display());
+            }
+            Ok(done("checksum", Some(h)))
+        }
+        "size" => {
+            if std::fs::metadata(dest)?.len() != size {
+                bail!("verification failed: the copy is a different size");
+            }
+            Ok(done("size", Some(h)))
+        }
+        _ => Ok(done("none", Some(h))),
+    }
+}
+
+fn rclone(args: &[&str]) -> Result<String> {
+    let out = crate::tool_cmd("rclone")?.args(args).output()?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr);
+        bail!("rclone: {}", e.lines().last().unwrap_or("failed").trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn rclone_copy(src: &Path, dest: &str, verify: &str) -> Result<Outcome> {
+    let srcs = src.to_string_lossy();
+    rclone(&["copyto", &srcs, dest, "--no-traverse"])?;
+    if verify == "none" {
+        return Ok(Outcome { status: "copied", method: "none", hash: None });
+    }
+    let listed: Value = serde_json::from_str(&rclone(&["lsjson", "--hash", dest])?)?;
+    let item = listed.get(0).ok_or_else(|| anyhow!("rclone: the copy is not at {dest}"))?;
+    if item["Size"].as_u64() != Some(std::fs::metadata(src)?.len()) {
+        bail!("verification failed: the copy at {dest} is a different size");
+    }
+    if verify == "checksum" {
+        // Compare with whichever hash the remote keeps; a remote that keeps none can
+        // only be checked by size, which is recorded as such.
+        for (ty, cmd) in [("md5", "md5"), ("sha1", "sha1"), ("sha256", "sha256"), ("crc32", "crc32")] {
+            let Some(remote) = item["Hashes"][ty].as_str().filter(|h| !h.is_empty()) else { continue };
+            let local = rclone(&["hashsum", cmd, &srcs])?;
+            let local = local.split_whitespace().next().unwrap_or("");
+            if !local.eq_ignore_ascii_case(remote) {
+                bail!("verification failed: {ty} of the copy at {dest} does not match");
+            }
+            return Ok(Outcome { status: "verified", method: "checksum", hash: Some(format!("{ty}:{remote}")) });
+        }
+        return Ok(Outcome { status: "copied", method: "size", hash: None });
+    }
+    Ok(Outcome { status: "verified", method: "size", hash: None })
+}
+
+/// The show's cascade steps, each joined to its storage location.
+pub fn cascade_steps(c: &rusqlite::Connection, show: &Value) -> Result<Vec<(Value, Option<Value>)>> {
+    let Some(cid) = i(show, "cascade_id") else { return Ok(vec![]) };
+    let Some(cas) = db::one(c, "SELECT * FROM cascades WHERE id=?", &[json!(cid)])? else { return Ok(vec![]) };
+    let mut out = Vec::new();
+    for st in cas["steps"].as_array().cloned().unwrap_or_default() {
+        let loc = match st["location_id"].as_i64() {
+            Some(id) => db::one(c, "SELECT * FROM storage_locations WHERE id=?", &[json!(id)])?,
+            None => None,
+        };
+        out.push((st, loc));
+    }
+    Ok(out)
+}
+
+/// A file on this machine to read a recording from: the first copy on a mounted
+/// filesystem, or failing that the original on its media.
+pub fn readable(c: &rusqlite::Connection, asset: &Value) -> Result<Option<PathBuf>> {
+    for cp in db::q(
+        c,
+        "SELECT path FROM asset_copies WHERE asset_id=? AND status IN ('verified','copied') ORDER BY step",
+        &[asset["id"].clone()],
+    )? {
+        let p = PathBuf::from(s(&cp, "path"));
+        if p.is_file() {
+            return Ok(Some(p));
+        }
+    }
+    let p = PathBuf::from(s(asset, "source_path"));
+    Ok(p.is_file().then_some(p))
+}
+
+pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
+    let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
+    let (asset, show, steps, standard) = {
+        let c = ctx.db();
+        let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+        let sh = db::must(&c, "SELECT * FROM shows WHERE id=?", &[a["show_id"].clone()], "show")?;
+        let st = cascade_steps(&c, &sh)?;
+        let sd = match i(&sh, "standard_id") {
+            Some(id) => db::one(&c, "SELECT * FROM storage_standards WHERE id=?", &[json!(id)])?,
+            None => None,
+        };
+        db::exec(&c, "UPDATE assets SET status='copying', error=NULL WHERE id=?", &[json!(asset_id)])?;
+        (a, sh, st, sd.unwrap_or(json!({"verify": "checksum", "algo": "xxh64", "copies": 1})))
+    };
+    let fail = |msg: String| -> Result<()> {
+        db::exec(&ctx.db(), "UPDATE assets SET status='failed', error=? WHERE id=?", &[json!(msg), json!(asset_id)])?;
+        Err(anyhow!(msg))
+    };
+    if steps.is_empty() {
+        return fail("the show has no storage cascade: choose one under Storage".into());
+    }
+    let rel = s(&asset, "dest_rel");
+    if rel.is_empty() {
+        return fail("no destination worked out for this file".into());
+    }
+    let verify = s(&standard, "verify");
+    let algo = s(&standard, "algo");
+    let media = PathBuf::from(s(&asset, "source_path"));
+    let size = i(&asset, "size").unwrap_or(0).max(1) as u64;
+    let passes = steps.len() as u64 * if verify == "checksum" { 2 } else { 1 };
+    let mut moved = 0u64;
+    let mut last = std::time::Instant::now();
+    let mut known = asset["hash"].as_str().filter(|_| s(&asset, "hash_algo") == algo).map(String::from);
+    let mut prev: Option<PathBuf> = None;
+    let mut problems = Vec::new();
+
+    for (n, (step, loc)) in steps.iter().enumerate() {
+        let n1 = n + 1;
+        let Some(loc) = loc.as_ref().filter(|l| i(l, "enabled") != Some(0)) else {
+            problems.push(format!("step {n1}: storage location missing or disabled"));
+            continue;
+        };
+        let name = s(loc, "name");
+        let from_prev = n > 0 && step["source"].as_str() != Some("media");
+        let src = match (&prev, from_prev) {
+            (Some(p), true) if p.is_file() => p.clone(),
+            _ if media.is_file() => media.clone(),
+            _ => match prev.clone().filter(|p| p.is_file()) {
+                Some(p) => p,
+                None => {
+                    problems.push(format!("step {n1} ({name}): nothing to copy from, the source is gone"));
+                    continue;
+                }
+            },
+        };
+        let label = format!("{} → {name}", s(&asset, "file_name"));
+        let mut tick = |b: u64| {
+            moved += b;
+            if last.elapsed().as_millis() > 400 {
+                last = std::time::Instant::now();
+                jobs::progress(ctx, job.id, moved as f64 / (size * passes) as f64, &label);
+            }
+        };
+        let (path, res) = match root_of(loc) {
+            Root::Fs(root) => {
+                let dest = root.join(s(&show, "folder_name")).join(&rel);
+                let res = if !root.is_dir() {
+                    Err(anyhow!("{} is not mounted", root.display()))
+                } else {
+                    fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick)
+                };
+                if res.is_ok() {
+                    prev = Some(dest.clone());
+                }
+                (dest.to_string_lossy().to_string(), res)
+            }
+            Root::Rclone(remote) => {
+                let dest = format!("{remote}/{}/{rel}", s(&show, "folder_name"));
+                tick(0);
+                let res = rclone_copy(&src, &dest, &verify);
+                (dest, res)
+            }
+        };
+        let c = ctx.db();
+        let (status, method, hash, err) = match &res {
+            Ok(o) => (o.status, Some(o.method), o.hash.clone(), None),
+            Err(e) => ("failed", None, None, Some(e.to_string())),
+        };
+        db::exec(
+            &c,
+            "INSERT INTO asset_copies (asset_id, step, location_id, path, rel, status, method, hash, error, at) VALUES (?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(asset_id, step) DO UPDATE SET location_id=excluded.location_id, path=excluded.path, rel=excluded.rel,
+               status=excluded.status, method=excluded.method, hash=excluded.hash, error=excluded.error, at=excluded.at",
+            &[json!(asset_id), json!(n), loc["id"].clone(), json!(path), json!(rel), json!(status), json!(method), json!(hash), json!(err), json!(db::now())],
+        )?;
+        if let Some(h) = &known {
+            db::exec(&c, "UPDATE assets SET hash=?, hash_algo=? WHERE id=?", &[json!(h), json!(algo), json!(asset_id)])?;
+        }
+        if let Err(e) = res {
+            if e.to_string() == "cancelled" {
+                db::exec(&c, "UPDATE assets SET status='scanned' WHERE id=?", &[json!(asset_id)])?;
+                return Err(e);
+            }
+            problems.push(format!("step {n1} ({name}): {e}"));
+        }
+    }
+    if !problems.is_empty() {
+        return fail(problems.join("; "));
+    }
+    let c = ctx.db();
+    db::exec(&c, "UPDATE assets SET status='copied', error=NULL WHERE id=?", &[json!(asset_id)])?;
+    if s(&asset, "kind") != "other" {
+        let show_id = i(&show, "id").unwrap_or(0);
+        if i(&show, "auto_inspect") != Some(0) {
+            jobs::enqueue(&c, "inspect", show_id, Some(asset_id), None, None, &s(&asset, "file_name"))?;
+        }
+        let type_id = db::one(&c, "SELECT type_id FROM assets WHERE id=?", &[json!(asset_id)])?.and_then(|a| i(&a, "type_id"));
+        for p in db::q(&c, "SELECT * FROM transcode_presets WHERE show_id=? AND auto=1 AND enabled=1", &[json!(show_id)])? {
+            let ids: Vec<i64> = p["type_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+            if ids.is_empty() || type_id.map(|t| ids.contains(&t)).unwrap_or(false) {
+                jobs::enqueue(&c, "transcode", show_id, Some(asset_id), None, i(&p, "id"), &format!("{} → {}", s(&asset, "file_name"), s(&p, "name")))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Move every copy of a recording to where the scheme now says it belongs.
+pub fn refile(ctx: &Ctx, job: &Job) -> Result<()> {
+    let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
+    let (asset, show, copies) = {
+        let c = ctx.db();
+        let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+        let sh = db::must(&c, "SELECT * FROM shows WHERE id=?", &[a["show_id"].clone()], "show")?;
+        let cp = db::q(
+            &c,
+            "SELECT c.*, l.kind, l.path AS root FROM asset_copies c LEFT JOIN storage_locations l ON l.id=c.location_id
+             WHERE c.asset_id=? AND c.status IN ('verified','copied')",
+            &[json!(asset_id)],
+        )?;
+        (a, sh, cp)
+    };
+    let rel = s(&asset, "dest_rel");
+    let mut problems = Vec::new();
+    for cp in copies {
+        if s(&cp, "rel") == rel {
+            continue;
+        }
+        let old = s(&cp, "path");
+        let loc = json!({"kind": cp["kind"], "path": cp["root"]});
+        let moved: Result<String> = match root_of(&loc) {
+            Root::Fs(root) => (|| {
+                let new = root.join(s(&show, "folder_name")).join(&rel);
+                if new.exists() {
+                    bail!("{} already exists", new.display());
+                }
+                std::fs::create_dir_all(new.parent().unwrap())?;
+                std::fs::rename(&old, &new).map_err(|e| anyhow!("cannot move {old}: {e}"))?;
+                // leave no empty folders behind, up to the show folder
+                let top = root.join(s(&show, "folder_name"));
+                let mut dir = Path::new(&old).parent();
+                while let Some(d) = dir.filter(|d| d.starts_with(&top) && *d != top) {
+                    if std::fs::remove_dir(d).is_err() {
+                        break;
+                    }
+                    dir = d.parent();
+                }
+                Ok(new.to_string_lossy().to_string())
+            })(),
+            Root::Rclone(remote) => {
+                let new = format!("{remote}/{}/{rel}", s(&show, "folder_name"));
+                rclone(&["moveto", &old, &new]).map(|_| new)
+            }
+        };
+        match moved {
+            Ok(new) => {
+                db::exec(&ctx.db(), "UPDATE asset_copies SET path=?, rel=? WHERE id=?", &[json!(new), json!(rel), cp["id"].clone()])?;
+            }
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(anyhow!(problems.join("; "))) }
+}

@@ -1,0 +1,249 @@
+//! The storage scheme: where a recording lives inside the show folder, worked out from
+//! a per-type folder and file-name template.
+
+use crate::db::{self, i, s};
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+pub const TOKENS: &[(&str, &str)] = &[
+    ("show", "show name"),
+    ("code", "show code"),
+    ("date", "recording date, YYYY-MM-DD"),
+    ("daynum", "day of the show, 1 upwards"),
+    ("space", "theatre / stage / zone name"),
+    ("space_code", "space short code"),
+    ("type", "recording type code"),
+    ("session_id", "session id from the schedule"),
+    ("title", "session title"),
+    ("speakers", "session speakers"),
+    ("start", "session start (or recording start), HHMM"),
+    ("rec_start", "recording start, HHMMSS"),
+    ("original", "original file name with extension"),
+    ("stem", "original file name without extension"),
+    ("ext", "extension with its dot"),
+    ("source", "offload label (card or recorder name)"),
+    ("relpath", "folder the file sat in on the source"),
+    ("preset", "transcode preset name (transcodes only)"),
+];
+
+/// Make a value safe as one path segment.
+pub fn clean(v: &str) -> String {
+    let t: String = v
+        .chars()
+        .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '-' } else { c })
+        .collect();
+    t.trim().trim_matches('.').to_string()
+}
+
+/// As `clean`, with runs of whitespace turned into single hyphens.
+pub fn slug(v: &str) -> String {
+    clean(v).split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+pub fn render(tpl: &str, tok: &HashMap<String, String>) -> String {
+    let mut out = tpl.to_string();
+    for (k, v) in tok {
+        out = out.replace(&format!("{{{k}}}"), v);
+    }
+    out.split('/')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn split_ext(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(p) if p > 0 => (name[..p].to_string(), name[p..].to_string()),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+pub fn tokens(c: &Connection, asset: &Value, show: &Value) -> Result<HashMap<String, String>> {
+    let mut t = HashMap::new();
+    let get = |sql: &str, id: Option<i64>| -> Result<Value> {
+        Ok(match id {
+            Some(id) => db::one(c, sql, &[json!(id)])?.unwrap_or(Value::Null),
+            None => Value::Null,
+        })
+    };
+    let space = get("SELECT * FROM spaces WHERE id=?", i(asset, "space_id"))?;
+    let typ = get("SELECT * FROM recording_types WHERE id=?", i(asset, "type_id"))?;
+    let session = get("SELECT * FROM sessions WHERE id=?", i(asset, "session_id"))?;
+    let offload = get("SELECT * FROM offloads WHERE id=?", i(asset, "offload_id"))?;
+
+    let rec = s(asset, "rec_start");
+    let date = if rec.len() >= 10 { rec[..10].to_string() } else { s(&session, "date") };
+    let daynum = db::show_dates(show)
+        .iter()
+        .position(|d| *d == date)
+        .map(|p| (p + 1).to_string())
+        .unwrap_or_else(|| "0".into());
+    let hhmm = |v: &str| v.chars().filter(|c| c.is_ascii_digit()).take(4).collect::<String>();
+    let start = if !s(&session, "start_time").is_empty() {
+        hhmm(&s(&session, "start_time"))
+    } else if rec.len() >= 16 {
+        hhmm(&rec[11..])
+    } else {
+        String::new()
+    };
+    let (stem, ext) = split_ext(&s(asset, "file_name"));
+    let rel = s(asset, "rel_path");
+    let relpath = rel.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+    let or = |v: String, d: &str| if v.is_empty() { d.to_string() } else { v };
+    let mut title = slug(&s(&session, "title"));
+    if title.chars().count() > 60 {
+        title = title.chars().take(60).collect();
+    }
+
+    t.insert("show".into(), clean(&s(show, "name")));
+    t.insert("code".into(), clean(&s(show, "code")));
+    t.insert("date".into(), or(date, "undated"));
+    t.insert("daynum".into(), daynum);
+    t.insert("space".into(), or(slug(&s(&space, "name")), "_NoSpace"));
+    t.insert("space_code".into(), or(slug(&s(&space, "code")), "_NoSpace"));
+    t.insert("type".into(), or(clean(&s(&typ, "code")), "_NoType"));
+    t.insert("session_id".into(), clean(&s(&session, "external_id")));
+    t.insert("title".into(), title);
+    t.insert("speakers".into(), slug(&s(&session, "speakers").replace([',', ';'], " ")));
+    t.insert("start".into(), start);
+    t.insert(
+        "rec_start".into(),
+        if rec.len() >= 19 { rec[11..19].replace(':', "") } else { String::new() },
+    );
+    t.insert("original".into(), clean(&s(asset, "file_name")));
+    t.insert("stem".into(), clean(&stem));
+    t.insert("ext".into(), ext);
+    t.insert("source".into(), or(slug(&s(&offload, "label")), "source"));
+    t.insert(
+        "relpath".into(),
+        relpath.split('/').map(clean).collect::<Vec<_>>().join("/"),
+    );
+    t.insert("preset".into(), String::new());
+    Ok(t)
+}
+
+/// Tidy a rendered file name: no doubled or dangling separators where a token was empty.
+fn tidy_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if "_- ".contains(ch) && out.chars().last().map(|l| "_- ".contains(l)).unwrap_or(true) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim_end_matches(['_', '-', ' ']).to_string()
+}
+
+/// Path of a recording relative to the show folder, before collisions are resolved.
+pub fn dest_rel(c: &Connection, asset: &Value, show: &Value) -> Result<String> {
+    let tok = tokens(c, asset, show)?;
+    let typ = match i(asset, "type_id") {
+        Some(id) => db::one(c, "SELECT * FROM recording_types WHERE id=?", &[json!(id)])?,
+        None => None,
+    };
+    let Some(typ) = typ else {
+        let dir = render(&s(show, "unsorted_template"), &tok);
+        return Ok(format!("{dir}/{}", tok["original"]).trim_start_matches('/').to_string());
+    };
+    let dir = render(&s(&typ, "folder_template"), &tok);
+    let tpl = s(&typ, "name_template");
+    let tpl = if tpl.trim().is_empty() { "{original}".to_string() } else { tpl };
+    let has_ext = tpl.contains("{original}") || tpl.contains("{ext}");
+    let mut name = clean(&render(&tpl.replace('/', "-"), &tok));
+    if !has_ext {
+        name = format!("{}{}", tidy_name(&name), tok["ext"]);
+    }
+    if name.is_empty() || name == tok["ext"] {
+        name = tok["original"].clone();
+    }
+    Ok(format!("{dir}/{name}").trim_start_matches('/').to_string())
+}
+
+/// Recompute and store one asset's destination, steering round any other recording
+/// already filed under the same name.
+pub fn refresh(c: &Connection, asset_id: i64) -> Result<String> {
+    let asset = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[asset["show_id"].clone()], "show")?;
+    let base = dest_rel(c, &asset, &show)?;
+    let (stem, ext) = split_ext(&base);
+    let mut rel = base.clone();
+    let mut n = 1;
+    while db::one(
+        c,
+        "SELECT id FROM assets WHERE show_id=? AND dest_rel=? AND id!=? AND status NOT IN ('duplicate','excluded')",
+        &[asset["show_id"].clone(), json!(rel), json!(asset_id)],
+    )?
+    .is_some()
+    {
+        n += 1;
+        rel = format!("{stem}_{n}{ext}");
+    }
+    db::exec(c, "UPDATE assets SET dest_rel=? WHERE id=?", &[json!(rel), json!(asset_id)])?;
+    Ok(rel)
+}
+
+pub fn refresh_show(c: &Connection, show_id: i64) -> Result<()> {
+    for a in db::q(c, "SELECT id FROM assets WHERE show_id=? ORDER BY id", &[json!(show_id)])? {
+        refresh(c, a["id"].as_i64().unwrap_or(0))?;
+    }
+    Ok(())
+}
+
+/// Where a transcode of `asset` made with `preset` goes, relative to the show folder.
+pub fn transcode_rel(c: &Connection, asset: &Value, show: &Value, preset: &Value) -> Result<String> {
+    let mut tok = tokens(c, asset, show)?;
+    tok.insert("preset".into(), slug(&s(preset, "name")));
+    // A renamed recording keeps its new name in the transcode.
+    if let Some(d) = asset.get("dest_rel").and_then(|d| d.as_str()) {
+        let file = d.rsplit('/').next().unwrap_or(d);
+        tok.insert("stem".into(), split_ext(file).0);
+    }
+    let dir = render(&s(preset, "folder_template"), &tok);
+    let tpl = s(preset, "name_template");
+    let tpl = if tpl.trim().is_empty() { "{stem}".to_string() } else { tpl };
+    let name = tidy_name(&clean(&render(&tpl.replace('/', "-"), &tok)));
+    let ext = s(preset, "ext");
+    Ok(format!("{dir}/{name}.{}", ext.trim_start_matches('.')).trim_start_matches('/').to_string())
+}
+
+/// Example paths for the scheme editor, using a real session where there is one.
+pub fn preview(c: &Connection, show_id: i64) -> Result<Value> {
+    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[json!(show_id)], "show")?;
+    let session = db::one(
+        c,
+        "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL ORDER BY date, start_time LIMIT 1",
+        &[json!(show_id)],
+    )?;
+    let space = db::one(c, "SELECT id FROM spaces WHERE show_id=? ORDER BY sort_order, name LIMIT 1", &[json!(show_id)])?;
+    let date = session
+        .as_ref()
+        .map(|x| s(x, "date"))
+        .filter(|d| !d.is_empty())
+        .or_else(|| db::show_dates(&show).first().cloned())
+        .unwrap_or_else(|| "2026-01-01".into());
+    let start = session.as_ref().map(|x| s(x, "start_time")).filter(|x| !x.is_empty()).unwrap_or_else(|| "10:00".into());
+    let mut out = Vec::new();
+    for t in db::q(c, "SELECT * FROM recording_types WHERE show_id=? ORDER BY sort_order, id", &[json!(show_id)])? {
+        let audio = s(&t, "content") == "audio";
+        let asset = json!({
+            "show_id": show_id, "type_id": t["id"],
+            "space_id": session.as_ref().map(|x| x["space_id"].clone()).or(space.as_ref().map(|x| x["id"].clone())),
+            "session_id": session.as_ref().map(|x| x["id"].clone()),
+            "file_name": if audio { "REC0007.WAV" } else { "CLIP0007.mov" },
+            "rel_path": if audio { "REC0007.WAV" } else { "DCIM/CLIP0007.mov" },
+            "rec_start": format!("{date}T{}:00", &start[..start.len().min(5)]),
+        });
+        out.push(json!({"type_id": t["id"], "code": t["code"], "path": dest_rel(c, &asset, &show)?}));
+    }
+    let unsorted = json!({"show_id": show_id, "file_name": "MYSTERY.mov", "rel_path": "PRIVATE/MYSTERY.mov",
+                          "rec_start": format!("{date}T10:00:00")});
+    Ok(json!({
+        "folder": s(&show, "folder_name"),
+        "types": out,
+        "unsorted": dest_rel(c, &unsorted, &show)?,
+        "tokens": TOKENS.iter().map(|(k, d)| json!({"token": k, "help": d})).collect::<Vec<_>>(),
+    }))
+}

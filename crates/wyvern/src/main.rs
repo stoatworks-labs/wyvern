@@ -1,12 +1,19 @@
 //! Wyvern: event content management. A local server with a browser UI, run from the
 //! tray. The shared core (shows, spaces, sessions, storage) lives in `db`; the recording
-//! strand is `probe`, `sort`, `storage`, `inspect` and `transcode`, driven by `jobs`.
+//! strand is `probe`, `sort`, `storage`, `inspect` and `transcode`; the presentation
+//! strand is `decks`, `pptx`, `deckcheck`, `fonts` and `deckmedia`. `jobs` drives both.
 
 mod api;
 mod csvimport;
 mod db;
+mod deckapi;
+mod deckcheck;
+mod deckmedia;
+mod decks;
+mod fonts;
 mod inspect;
 mod jobs;
+mod pptx;
 mod probe;
 mod scheme;
 mod sort;
@@ -107,6 +114,7 @@ fn main() -> Result<()> {
     println!("data: {}", ctx.data_dir.display());
 
     jobs::start_workers(ctx.clone());
+    decks::start_watcher(ctx.clone());
     let app = api::router(ctx.clone());
     rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {

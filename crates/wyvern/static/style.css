@@ -78,6 +78,8 @@ td .sub { color: var(--dim); font-size: 12px; word-break: break-all; }
 .toolbar { position: sticky; top: -24px; background: var(--bg); padding: 10px 0; z-index: 2; }
 .bulk { background: #262218; border: 1px solid #5a4620; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; }
 .snap { width: 100%; border-radius: 6px; margin-top: 6px; display: block; }
+.drop { border: 2px dashed var(--line); border-radius: 10px; padding: 22px; display: flex; gap: 14px; align-items: center; justify-content: center; }
+.drop.over { border-color: var(--accent); background: var(--panel); }
 .kv { display: grid; grid-template-columns: 130px 1fr; gap: 3px 12px; }
 .kv span:nth-child(odd) { color: var(--dim); }
 .pathlist div { padding: 3px 0; border-bottom: 1px solid #262a32; }

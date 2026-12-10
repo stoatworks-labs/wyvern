@@ -37,7 +37,8 @@ const dur = (s) => { if (s == null) return ''; s = Math.round(s); const m = Math
 const tsec = (t) => { const hh = Math.floor(t / 3600), m = Math.floor(t / 60) % 60; return hh + ':' + String(m).padStart(2, '0') + ':' + (t % 60).toFixed(2).padStart(5, '0'); };
 const dayName = (d) => { try { return new Date(d + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }); } catch { return d; } };
 
-const S = { meta: null, shows: [], show: null, spaces: [], types: [], sessions: [], jobs: { active: [], recent: [], queued: 0 }, page: '', rec: { sel: new Set(), filter: 'all', space: '', type: '', offload: '', q: '', open: null } };
+const S = { meta: null, shows: [], show: null, spaces: [], types: [], sessions: [], jobs: { active: [], recent: [], queued: 0 }, page: '', rec: { sel: new Set(), filter: 'all', space: '', type: '', offload: '', q: '', open: null },
+  deck: { sel: new Set(), filter: 'all', space: '', q: '', open: null, version: null } };
 
 // ------------------------------------------------------------------ dialogs
 function closeModal() { $('modal').hidden = true; $('modal').replaceChildren(); }
@@ -103,13 +104,13 @@ function pickFolder(start, done) {
     [h('button', { onclick: closeModal }, 'Cancel'), h('button', { class: 'primary', onclick: () => { const v = here.value; closeModal(); done(v); } }, 'Use this folder')]);
   load(start);
 }
-function closeDrawer() { $('drawer').hidden = true; S.rec.open = null; }
+function closeDrawer() { $('drawer').hidden = true; S.rec.open = null; S.deck.open = null; }
 
 // ------------------------------------------------------------------ routing
 const NAV = [
-  ['Show', [['overview', 'Overview'], ['schedule', 'Spaces & schedule'], ['import', 'Import CSV'], ['storage', 'Storage']]],
-  ['Recording', [['offload', 'Offload'], ['recordings', 'Recordings'], ['checks', 'Checks'], ['scheme', 'Storage scheme'], ['transcode', 'Transcode'], ['activity', 'Activity']]],
-  ['Presentation', [['-', 'Not built yet']]],
+  ['Show', [['overview', 'Overview'], ['schedule', 'Spaces & schedule'], ['import', 'Import CSV'], ['storage', 'Storage'], ['activity', 'Activity']]],
+  ['Recording', [['offload', 'Offload'], ['recordings', 'Recordings'], ['checks', 'Checks'], ['scheme', 'Storage scheme'], ['transcode', 'Transcode']]],
+  ['Presentation', [['intake', 'Intake'], ['decks', 'Decks'], ['deckchecks', 'Deck checks'], ['fonts', 'Fonts'], ['delivery', 'Delivery']]],
   ['Signage', [['-', 'Not built yet']]],
 ];
 function route() {
@@ -186,8 +187,10 @@ PAGES.shows = async () => [
 PAGES.gstorage = async () => storagePage(null);
 
 PAGES.overview = async () => {
-  const [sum, st] = await Promise.all([get(`/api/shows/${S.show.id}/summary`), get(`/api/shows/${S.show.id}/storage`)]);
+  const [sum, st, dk] = await Promise.all([get(`/api/shows/${S.show.id}/summary`), get(`/api/shows/${S.show.id}/storage`), get(`/api/shows/${S.show.id}/decks`)]);
   const c = sum.counts, sh = S.show;
+  const dn = (k) => dk.decks.filter(DFILTER_FN[k]).length;
+  const dtile = (n, label, cls, filter) => h('div', { class: 'tile ' + (cls || ''), style: 'cursor:pointer', onclick: () => { S.deck.filter = filter; location.hash = `#/s/${sh.id}/decks`; } }, h('b', {}, n), h('span', {}, label));
   const f = buildForm([...SHOW_FIELDS,
     { key: 'dates', label: 'Days (if not every day)', help: 'Comma-separated dates, for shows with gaps. Leave empty to use first day to last day.', placeholder: '2026-12-10, 2026-12-12' },
     { key: 'folder_name', label: 'Show folder', help: 'Created inside every storage location. Fixed once recordings have been offloaded.' },
@@ -209,6 +212,12 @@ PAGES.overview = async () => {
       tile(c.issues + c.unreadable, 'with issues', c.issues + c.unreadable ? 'bad' : '', 'recordings', 'issues'),
       tile(c.to_check, 'to check', c.to_check ? 'warn' : '', 'recordings', 'check'),
       tile(c.failed, 'failed copies', c.failed ? 'bad' : '', 'recordings', 'failed')),
+    h('h2', {}, 'Presentations'),
+    h('div', { class: 'tiles' },
+      dtile(dk.decks.length, 'decks and media', '', 'all'), dtile(dk.awaited.length, 'sessions still waiting for a deck', dk.awaited.length ? 'warn' : '', 'all'),
+      dtile(dn('unsorted'), 'not matched to a session', dn('unsorted') ? 'warn' : '', 'unsorted'), dtile(dn('issues'), 'with issues', dn('issues') ? 'bad' : '', 'issues'),
+      dtile(dn('check'), 'to check', dn('check') ? 'warn' : '', 'check'), dtile(dn('updated'), 'changed since approval', dn('updated') ? 'warn' : '', 'updated'),
+      dtile(dn('undelivered'), 'to deliver', dn('undelivered') ? 'warn' : '', 'undelivered'), dtile(dn('delivered'), 'on their show machine', dn('delivered') && !dn('undelivered') ? 'good' : '', 'delivered')),
     h('h2', {}, 'Show details'),
     h('div', { class: 'card' }, f.grid, h('div', { class: 'row', style: 'margin-top:14px;justify-content:flex-end' },
       h('button', { class: 'primary', onclick: guard(async () => { const v = f.read(); v.dates = v.dates.split(',').map((d) => d.trim()).filter(Boolean); await api('PUT', '/api/t/shows/' + sh.id, v); toast('Saved'); render(); }) }, 'Save'))),
@@ -220,6 +229,7 @@ const SPACE_FIELDS = [
   { key: 'name', label: 'Name', help: 'Used in folder names and to recognise recordings by their path.' },
   { key: 'code', label: 'Short code', help: 'Optional. Also matched in paths, e.g. RMA.' },
   { key: 'kind', label: 'Kind', type: 'select', options: [['theatre', 'Theatre'], ['stage', 'Stage'], ['room', 'Room'], ['zone', 'Zone'], ['other', 'Other']] },
+  { key: 'aspect', label: 'Screen shape', placeholder: '16:9', help: 'Decks for this space are checked against it: 16:9, 4:3, 21:9, or a size like 3840x1080.' },
   { key: 'notes', label: 'Notes', type: 'textarea' },
 ];
 const sessionFields = () => [
@@ -234,6 +244,7 @@ const sessionFields = () => [
   { key: 'track', label: 'Track' },
   { key: 'external_id', label: 'Session ID', help: 'From the event platform, if there is one. CSV re-imports update by this.' },
   { key: 'record', label: 'To be recorded', type: 'check' },
+  { key: 'deck_expected', label: 'Slides expected', type: 'check', help: 'Untick for sessions with no deck, so they are not listed as awaited.' },
   { key: 'notes', label: 'Notes', type: 'textarea' },
 ];
 const editSession = (s) => formDialog(s.id ? 'Edit session' : 'New session', sessionFields(), s, (v) => s.id ? api('PUT', '/api/t/sessions/' + s.id, v) : api('POST', '/api/t/sessions', { ...v, show_id: S.show.id }),
@@ -619,13 +630,13 @@ PAGES.transcode = async () => {
 PAGES.activity = async () => {
   const id = S.show.id, j = await get(`/api/shows/${id}/jobs`);
   S.jobs = j;
-  const KIND = { scan: 'Read source', copy: 'Offload', refile: 'Refile', inspect: 'Inspect', transcode: 'Transcode' };
+  const KIND = { scan: 'Read source', copy: 'Offload', refile: 'Refile', inspect: 'Inspect', transcode: 'Transcode', intake: 'Deck intake', deck_inspect: 'Inspect deck', deck_optimise: 'Optimise deck', deck_web: 'Web video', deck_convert: 'PDF + notes', deck_deliver: 'Deliver deck' };
   const row = (x) => h('tr', {}, h('td', {}, KIND[x.kind] || x.kind), h('td', {}, x.label, x.message && x.status !== 'running' ? h('div', { class: 'sub' }, x.message) : null),
     h('td', {}, x.status === 'running' ? [h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(x.progress * 100)}%` })), h('div', { class: 'sub' }, Math.round(x.progress * 100) + '% ' + (x.message || ''))]
       : badge(x.status, x.status === 'done' ? 'good' : x.status === 'failed' ? 'bad' : '')),
     h('td', {}, x.status === 'queued' || x.status === 'running' ? h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/jobs/${x.id}/cancel`); render(); }) }, 'Stop') : h('span', { class: 'sub' }, (x.finished_at || '').slice(11))));
   return [
-    head('Activity', 'Work in progress and recently finished. Offloads run ahead of inspection and transcode, and the queue survives a restart.',
+    head('Activity', 'Work in progress and recently finished, for recordings and decks. Offloads run ahead of inspection and transcode, decks never wait behind footage, and the queue survives a restart.',
       h('button', { onclick: guard(async () => { await api('POST', `/api/shows/${id}/jobs/clear`); render(); }) }, 'Clear finished')),
     h('h2', {}, `Running and queued (${j.active.filter((x) => x.status === 'running').length} running, ${j.queued} queued)`),
     j.active.length ? h('table', {}, h('tbody', {}, j.active.slice(0, 60).map(row))) : h('div', { class: 'card' }, 'Nothing running.'),
@@ -634,16 +645,321 @@ PAGES.activity = async () => {
   ];
 };
 
+// ------------------------------------------------------------------ presentation: intake
+const intk = { source: '', label: '', watch: false, session_id: null, space_id: null };
+async function uploadDecks(files, extra) {
+  for (const f of files) {
+    toast(`Bringing in ${f.name}…`);
+    const r = await fetch(`/api/shows/${S.show.id}/decks/upload?` + new URLSearchParams({ name: f.name, ...(extra || {}) }), { method: 'POST', body: f });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) toast(`${f.name}: ${j.error || r.statusText}`, true);
+    else if (j.duplicate) toast(`${f.name} is already in the show`);
+    else toast(`${f.name} → ${j.deck.name}, version ${j.deck.version}` + (j.deck.session_id ? '' : ' (not matched to a session)') + (j.deck.error ? ': ' + j.deck.error : ''), !!j.deck.error);
+  }
+  await render();
+}
+function filePicker(label, cls, done, accept) {
+  const inp = h('input', { type: 'file', multiple: true, accept, style: 'display:none', onchange: guard(async () => { if (inp.files.length) await done([...inp.files]); inp.value = ''; }) });
+  return h('span', {}, inp, h('button', { class: cls, onclick: (e) => { e.stopPropagation(); inp.click(); } }, label));
+}
+PAGES.intake = async () => {
+  const id = S.show.id;
+  const [d, st] = await Promise.all([get(`/api/shows/${id}/decks`), get(`/api/shows/${id}/storage`)]);
+  const src = h('input', { class: 'grow mono', value: intk.source, placeholder: '/Volumes/USB  ·  ~/Nextcloud/Speaker uploads  ·  Nextcloud:Speaker uploads  ·  https://…', oninput: () => (intk.source = src.value) });
+  const label = h('input', { value: intk.label, placeholder: 'e.g. Speaker upload folder, Client batch 2', oninput: () => (intk.label = label.value), style: 'width:100%' });
+  const watch = h('input', { type: 'checkbox', checked: intk.watch, onchange: () => (intk.watch = watch.checked) });
+  const mk = (key, opts) => { const s = fieldInput({ type: 'select', options: opts }, intk[key]); s.onchange = () => (intk[key] = s.value === '' ? null : Number(s.value)); return s; };
+  const extra = () => (intk.session_id ? { session_id: intk.session_id } : {});
+  const start = guard(async () => {
+    if (!intk.source.trim()) return toast('Give a folder, an rclone remote or a link.', true);
+    await api('POST', `/api/shows/${id}/intakes`, intk);
+    intk.source = ''; intk.label = ''; toast('Reading…'); render();
+  });
+  const zone = h('div', { class: 'drop', ondragover: (e) => { e.preventDefault(); zone.classList.add('over'); }, ondragleave: () => zone.classList.remove('over'),
+    ondrop: guard(async (e) => { e.preventDefault(); zone.classList.remove('over'); await uploadDecks([...e.dataTransfer.files], extra()); }) },
+    h('b', {}, 'Drop decks here'), h('span', { class: 'dimtext' }, 'from an email, a download or the desktop'), filePicker('Choose files…', '', (f) => uploadDecks(f, extra())));
+  return [
+    head('Intake', 'Bring decks in from wherever they arrive: a stick, a folder that speakers upload into, a link, a batch from the client. Each file is matched to a session from its name and folder, kept as a new version if the deck is already here, and inspected. Nothing at the source is changed.'),
+    st.warnings.map((w) => h('div', { class: 'note' }, w, ' ', h('a', { href: `#/s/${id}/storage` }, 'Storage'))),
+    zone,
+    h('div', { class: 'card', style: 'margin-top:14px' },
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, S.meta.volumes.map((v) => h('button', { class: 'small', onclick: () => { intk.source = v.path; if (!intk.label) intk.label = v.name; render(); } }, '⏏ ' + v.name))),
+      h('div', { class: 'form' },
+        h('label', {}, 'Folder, remote or link'), h('div', { class: 'row' }, src, h('button', { onclick: () => pickFolder(intk.source.startsWith('/') ? intk.source : '', (p) => { intk.source = p; render(); }) }, 'Browse…')),
+        h('div', { class: 'help' }, 'A folder is read with everything under it. An rclone remote (' + (S.meta.remotes.join(' ') || 'none configured') + ') is pulled down first. A link is downloaded: Google Slides, Dropbox, OneDrive and direct links work when shared with anyone who has the link.'),
+        h('label', {}, 'Label'), label,
+        h('label', {}, 'Keep watching'), h('div', { class: 'row' }, watch, h('span', { class: 'dimtext' }, 'Look again every 30 seconds and bring in whatever is new or changed. For a speaker upload folder.')),
+        h('label', {}, 'If the name does not say'), h('div', { class: 'row' }, 'space', mk('space_id', optSpaces('work it out')), 'every file is for', mk('session_id', [[null, 'work it out'], ...S.sessions.map((s) => [s.id, sessionLabel(s)])]))),
+      h('div', { class: 'row', style: 'margin-top:14px;justify-content:flex-end' }, h('button', { class: 'primary', onclick: start }, 'Bring in'))),
+    h('h2', {}, 'Sources'),
+    d.intakes.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Source', 'Kind', 'Last read', 'Files', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, d.intakes.map((it) => h('tr', {},
+        h('td', {}, h('b', {}, it.label), h('div', { class: 'sub mono', style: 'word-break:break-all' }, it.source), it.session_title ? h('div', { class: 'sub' }, 'all for: ' + it.session_title) : null),
+        h('td', {}, { folder: 'folder', remote: 'rclone remote', url: 'link' }[it.kind], ' ', it.watch ? badge('watching', 'info') : null),
+        h('td', {}, it.status === 'error' ? badge('failed', 'bad') : it.status === 'new' ? badge('reading…', 'info') : null, h('div', { class: it.status === 'error' ? 'note bad' : 'sub' }, it.note), h('div', { class: 'sub' }, (it.last_scan || '').replace('T', ' '))),
+        h('td', {}, it.versions),
+        h('td', {}, h('div', { class: 'row' },
+          h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/intakes/${it.id}/scan`); toast('Reading…'); render(); }) }, 'Read again'),
+          it.kind !== 'url' ? h('button', { class: 'small', onclick: guard(async () => { await api('PUT', '/api/t/intakes/' + it.id, { watch: it.watch ? 0 : 1 }); render(); }) }, it.watch ? 'Stop watching' : 'Watch') : null,
+          h('button', { class: 'small danger', onclick: () => confirmDialog('Remove source', `Stop using "${it.label}"? Decks already brought in from it stay.`, 'Remove', () => api('DELETE', '/api/t/intakes/' + it.id)) }, 'Remove')))))))
+      : h('div', { class: 'card' }, 'No sources yet.'),
+  ];
+};
+
+// ------------------------------------------------------------------ presentation: decks
+const DFILTERS = [['all', 'All'], ['unsorted', 'Unmatched'], ['issues', 'Issues'], ['check', 'To check'], ['unchecked', 'Not inspected'], ['unapproved', 'Not approved'], ['updated', 'Changed since approval'], ['undelivered', 'To deliver'], ['delivered', 'Delivered']];
+const DFILTER_FN = {
+  all: () => true, unsorted: (d) => !d.session_id, issues: (d) => d.current && ['ISSUES', 'ERROR'].includes(d.current.verdict), check: (d) => d.current && d.current.verdict === 'CHECK',
+  unchecked: (d) => d.current && !d.current.verdict, unapproved: (d) => !d.approved_version_id, updated: (d) => d.newer,
+  undelivered: (d) => !!d.session_id && d.needs_delivery, delivered: (d) => !!d.delivered_version_id && !d.needs_delivery,
+};
+const deckStatus = (d) => [
+  d.delivered_version_id && !d.needs_delivery ? badge('delivered', 'good') : d.approved_version_id ? badge('approved', 'info') : badge('received'),
+  d.ahead ? [' ', badge(`edited on the show machine: v${d.ahead} is there`, 'warn')]
+    : [d.newer ? [' ', badge('newer version waiting', 'warn')] : null, d.delivered_version_id && d.needs_delivery ? [' ', badge('show machine has an older one', 'warn')] : null]];
+const FONT_STATE = { embedded: ['embedded in the deck', 'good'], library: ['in the font library', 'good'], office: ['ships with Office', ''], here: ['on this computer only', 'warn'], missing: ['missing', 'bad'] };
+const deckAct = (ids, action, extra) => guard(async () => {
+  const r = await api('POST', '/api/decks/action', { ids, action, ...extra });
+  toast((r.queued ? r.queued + ' queued' : 'Nothing to do for that') + (r.held ? `. ${r.held} left alone: edited on the show machine. Approve that version, or deliver the deck by itself to replace it.` : ''), !!r.held && !r.queued);
+  render();
+})();
+// Delivering over an edit made on the show machine has to be asked for.
+const deliverOne = (d, after) => d.ahead
+  ? confirmDialog('Replace the show machine\'s copy', `"${d.name}" was edited on the show machine and came back as version ${d.ahead}. Delivering now replaces it there with the older version. Version ${d.ahead} stays in Wyvern either way.`, 'Replace it', async () => { await api('POST', '/api/decks/action', { ids: [d.id], action: 'deliver', force: true }); toast('Queued'); if (after) after(); })
+  : deckAct([d.id], 'deliver');
+PAGES.decks = async () => {
+  const id = S.show.id, D = S.deck;
+  const data = await get(`/api/shows/${id}/decks`), decks = data.decks;
+  const q = D.q.toLowerCase();
+  const shown = decks.filter((d) => (DFILTER_FN[D.filter] || DFILTER_FN.all)(d) && (!D.space || String(d.place_id) === D.space)
+    && (!q || [d.name, d.session_title, d.speakers, d.space, (d.current || {}).file_name].join(' ').toLowerCase().includes(q)));
+  for (const s of [...D.sel]) if (!decks.some((d) => d.id === s)) D.sel.delete(s);
+  const sel = (key, opts) => { const el = h('select', { onchange: () => { D[key] = el.value; render(); } }, opts.map(([v, l]) => h('option', { value: v }, l))); el.value = D[key]; return el; };
+  const search = h('input', { placeholder: 'Search deck, session, speaker', value: D.q, style: 'width:230px', oninput: () => { D.q = search.value; clearTimeout(search.t); search.t = setTimeout(async () => { await render(); const s2 = document.querySelector('#main input[placeholder^=Search]'); if (s2) { s2.focus(); s2.setSelectionRange(s2.value.length, s2.value.length); } }, 250); } });
+  const ids = () => [...D.sel];
+  const update = (body, msg) => guard(async () => { await api('POST', '/api/decks/update', { ids: ids(), ...body }); toast(msg || 'Updated'); render(); })();
+  const sessSel = h('select', { onchange: () => { if (sessSel.value !== '') update({ session_id: sessSel.value === 'null' ? null : Number(sessSel.value) }, 'Placed'); } }, h('option', { value: '' }, 'Match to session…'), h('option', { value: 'null' }, 'No session'), S.sessions.map((s) => h('option', { value: s.id }, sessionLabel(s))));
+  const bulk = D.sel.size ? h('div', { class: 'bulk row' }, h('b', {}, D.sel.size + ' selected'), sessSel,
+    h('button', { onclick: () => update({ auto: true }, 'Matched again') }, 'Match again'), h('span', { class: 'grow' }),
+    h('button', { onclick: () => deckAct(ids(), 'inspect') }, 'Inspect'), h('button', { onclick: () => deckAct(ids(), 'web') }, 'Download web video'),
+    h('button', { onclick: () => deckAct(ids(), 'optimise') }, 'Optimise'), h('button', { onclick: () => deckAct(ids(), 'convert') }, 'PDF + notes'),
+    h('button', { onclick: () => update({ approve: true }, 'Approved') }, 'Approve'), h('button', { class: 'primary', onclick: () => deckAct(ids(), 'deliver') }, 'Deliver'),
+    h('button', { onclick: () => { D.sel.clear(); render(); } }, 'Clear')) : null;
+  const all = h('input', { type: 'checkbox', checked: shown.length > 0 && shown.every((d) => D.sel.has(d.id)), onchange: () => { shown.forEach((d) => (all.checked ? D.sel.add(d.id) : D.sel.delete(d.id))); render(); } });
+  const rows = shown.map((d) => {
+    const c = d.current || {}, sm = c.inspect_summary || {};
+    const cb = h('input', { type: 'checkbox', checked: D.sel.has(d.id), onclick: (e) => e.stopPropagation(), onchange: () => { cb.checked ? D.sel.add(d.id) : D.sel.delete(d.id); render(); } });
+    const out = (kind, st) => (d.outputs.find((o) => o.kind === kind && o.status === st) || {}).n || 0;
+    return h('tr', { class: 'click' + (D.sel.has(d.id) ? ' sel' : ''), onclick: () => openDeck(d.id) },
+      h('td', {}, cb),
+      h('td', {}, d.session_id ? [d.session_title, h('div', { class: 'sub' }, [d.date, (d.start_time || '') + (d.end_time ? '–' + d.end_time : ''), d.space, d.speakers].filter(Boolean).join(' · '))] : [badge('unmatched', 'warn'), h('div', { class: 'sub' }, d.sort_note)]),
+      h('td', {}, d.name, d.kind === 'media' ? [' ', badge('media')] : null, h('div', { class: 'sub mono' }, c.file_name ? `${c.file_name} · v${c.version}${d.versions > 1 ? ' of ' + d.versions : ''} · ${bytes(c.size)}` : 'no stored version'), c.status === 'failed' ? badge('not stored', 'bad') : null),
+      h('td', {}, c.slides != null ? c.slides + ' slides' : c.format || '', h('div', { class: 'sub' }, [c.aspect, c.notes ? c.notes + ' with notes' : null].filter(Boolean).join(' · '))),
+      h('td', {}, verdictBadge({ verdict: c.verdict, kind: 'deck' }), sm.high || sm.medium || sm.low ? h('div', { class: 'sub' }, [sm.high && sm.high + ' high', sm.medium && sm.medium + ' medium', sm.low && sm.low + ' low'].filter(Boolean).join(' · ')) : null),
+      h('td', {}, c.web ? badge(`web video ${out('web', 'done')}/${c.web}`, out('web', 'done') >= c.web ? 'good' : out('web', 'failed') ? 'bad' : 'warn') : null, ' ',
+        out('optimised', 'done') ? badge('optimised', 'good') : out('optimised', 'failed') ? badge('optimise failed', 'bad') : null, ' ', out('pdf', 'done') ? badge('PDF', 'good') : out('pdf', 'failed') ? badge('PDF failed', 'bad') : null),
+      h('td', {}, deckStatus(d)));
+  });
+  const await_ = data.awaited.filter((s) => !D.space || String(s.space_id) === D.space);
+  return [
+    head('Decks', 'Every presentation in the show against its session. Click a deck for its versions, what inspection found, its fonts and media. Approve the version that should be shown; Delivery puts it on the space\'s show machine.',
+      filePicker('Add files…', '', (f) => uploadDecks(f)), h('a', { class: 'btn', href: `#/s/${id}/intake` }, 'Intake')),
+    h('div', { class: 'toolbar' }, h('div', { class: 'row' },
+      sel('filter', DFILTERS.map(([k, l]) => [k, `${l} (${decks.filter(DFILTER_FN[k]).length})`])), sel('space', [['', 'All spaces'], ...S.spaces.map((s) => [String(s.id), s.name])]), search,
+      h('span', { class: 'dimtext' }, `${shown.length} shown · ${data.awaited.length} session(s) still waiting for a deck`)), bulk),
+    shown.length ? h('table', {}, h('thead', {}, h('tr', {}, [all, 'Session', 'Deck', 'Slides', 'Checks', 'Extras', 'Status'].map((t) => h('th', {}, t)))), h('tbody', {}, rows))
+      : h('div', { class: 'card' }, decks.length ? 'Nothing matches these filters.' : 'No decks yet. Start with Intake, or drop files on that page.'),
+    await_.length ? [h('h2', {}, `Awaited (${await_.length})`),
+      h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Space', 'Session', 'Speakers', ''].map((t) => h('th', {}, t)))),
+        h('tbody', {}, await_.map((s) => h('tr', {}, h('td', { class: 'mono' }, (s.date || '') + ' ' + (s.start_time || '')), h('td', {}, s.space || ''), h('td', {}, s.title), h('td', {}, s.speakers),
+          h('td', {}, h('div', { class: 'row' }, filePicker('Add deck…', 'small', (f) => uploadDecks(f, { session_id: s.id })),
+            h('button', { class: 'small', onclick: guard(async () => { await api('PUT', '/api/t/sessions/' + s.id, { deck_expected: 0 }); render(); }) }, 'No slides')))))))] : null,
+  ];
+};
+async function openDeck(did) {
+  if (S.deck.open !== did) S.deck.version = null;
+  S.deck.open = did;
+  const [d, checks] = await Promise.all([get('/api/decks/' + did), get('/api/deckchecks')]);
+  if (S.deck.open !== did) return;
+  const deck = d.deck, cname = Object.fromEntries(checks.map((c) => [c.id, c.name]));
+  const v = d.versions.find((x) => x.id === (S.deck.version || d.current_version_id)) || d.versions[0] || { meta: {}, findings: [], outputs: [] };
+  const m = v.meta || {};
+  const again = async () => { await render(); openDeck(did); };
+  const one = (body, msg) => guard(async () => { await api('POST', '/api/decks/update', { ids: [did], ...body }); toast(msg || 'Updated'); await again(); })();
+  const curV = d.versions.find((x) => x.id === d.current_version_id), thereV = d.versions.find((x) => x.id === deck.delivered_version_id);
+  const state = { ...deck, newer: !!d.versions[0] && d.current_version_id !== d.versions[0].id, needs_delivery: d.current_version_id !== deck.delivered_version_id, ahead: curV && thereV && thereV.version > curV.version ? thereV.version : null };
+  const act = (action) => action === 'deliver' ? deliverOne(state) : guard(async () => { const r = await api('POST', '/api/decks/action', { ids: [did], action, version_id: v.id }); toast(r.queued ? 'Queued' : 'Nothing to do for that'); render(); })();
+  const sess = fieldInput({ type: 'select', options: [[null, 'None'], ...S.sessions.map((s) => [s.id, sessionLabel(s)])] }, deck.session_id);
+  sess.onchange = () => one({ session_id: sess.value === '' ? null : Number(sess.value) }, 'Placed; its folder on storage has moved');
+  const outs = (kind) => (v.outputs || []).filter((o) => o.kind === kind);
+  const outRow = (o, text) => h('div', {}, badge(o.status, o.status === 'done' ? 'good' : 'bad'), ' ', text, o.path ? h('div', { class: 'sub mono' }, o.path) : null, o.error ? h('div', { class: 'note bad' }, o.error) : null);
+  const opt = outs('optimised')[0], od = (opt || {}).detail || {};
+  const media = (m.media || []).filter((x) => x.kind === 'video' || x.kind === 'audio'), pics = (m.media || []).filter((x) => x.kind === 'image');
+  fill($('drawer'),
+    h('div', { class: 'row spread' }, h('h1', { style: 'word-break:break-all' }, deck.name), h('button', { onclick: closeDrawer }, 'Close')),
+    h('div', { class: 'row' }, deckStatus(state)),
+    h('h2', {}, 'Session'),
+    h('div', { class: 'form' }, h('label', {}, 'For'), sess,
+      h('label', {}, 'How'), h('div', { class: 'row' }, badge(deck.sort_status, deck.sort_status === 'unsorted' ? 'warn' : deck.sort_status === 'manual' ? 'info' : ''), h('span', { class: 'dimtext' }, deck.sort_note), h('button', { class: 'small', onclick: () => one({ auto: true }, 'Matched again') }, 'Match again')),
+      h('label', {}, 'Filed in'), h('div', { class: 'mono', style: 'word-break:break-all' }, deck.dir_rel)),
+    h('div', { class: 'row spread' }, h('h2', {}, `Versions (${d.versions.length})`), filePicker('Add a version…', 'small', (f) => uploadDecks(f.slice(0, 1), { deck_id: did }).then(() => openDeck(did)))),
+    h('table', {}, h('tbody', {}, d.versions.map((x) => h('tr', { class: 'click' + (x.id === v.id ? ' sel' : ''), onclick: () => { S.deck.version = x.id; openDeck(did); } },
+      h('td', {}, h('b', {}, 'v' + x.version)), h('td', {}, x.file_name, h('div', { class: 'sub' }, `${x.origin} · ${(x.created_at || '').replace('T', ' ')} · ${bytes(x.size)}`)),
+      h('td', {}, verdictBadge({ verdict: x.verdict, kind: 'deck' })),
+      h('td', {}, x.id === deck.approved_version_id ? badge('approved', 'info') : h('button', { class: 'small', onclick: (e) => { e.stopPropagation(); one({ approve: true, version_id: x.id }, 'Approved v' + x.version); } }, 'Approve'), ' ', x.id === deck.delivered_version_id ? badge('on show machine', 'good') : null))))),
+    h('div', { class: 'row', style: 'margin-top:10px' }, deck.approved_version_id ? h('button', { class: 'small', onclick: () => one({ approve: false }, 'No longer approved') }, 'Withdraw approval') : null,
+      h('button', { class: 'small primary', onclick: () => act('deliver') }, 'Deliver ' + (curV ? 'v' + curV.version : '')),
+      h('span', { class: 'dimtext' }, deck.delivered_at ? `Delivered ${deck.delivered_at.replace('T', ' ')}` : 'Not delivered yet')),
+    deck.delivered_path ? h('div', { class: 'sub mono', style: 'word-break:break-all' }, deck.delivered_path) : null,
+    h('h2', {}, `Version ${v.version || ''}`),
+    v.error ? h('div', { class: 'note bad' }, v.error) : null,
+    h('div', { class: 'pathlist' }, (v.copies || []).map((c) => h('div', {}, badge(c.status, c.status === 'verified' ? 'good' : 'bad'), ' ', h('b', {}, c.location || ''), h('div', { class: 'sub mono' }, c.path), c.error ? h('div', { class: 'note bad' }, c.error) : null))),
+    h('div', { class: 'row spread' }, h('h2', {}, 'Inspection'), h('div', { class: 'row' }, verdictBadge({ verdict: v.verdict, kind: 'deck' }), h('button', { class: 'small', onclick: () => act('inspect') }, v.verdict ? 'Inspect again' : 'Inspect'))),
+    (v.findings || []).length ? h('table', {}, h('thead', {}, h('tr', {}, ['Check', 'Slide', 'Confidence', 'Detail'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, v.findings.map((f) => h('tr', {}, h('td', {}, cname[f.check_id] || f.check_id), h('td', { class: 'mono' }, f.slide || ''), h('td', {}, badge(f.confidence, f.confidence === 'high' ? 'bad' : f.confidence === 'medium' ? 'warn' : '')), h('td', { style: 'word-break:break-word' }, (f.detail || {}).text || '')))))
+      : v.verdict === 'CLEAN' ? h('div', { class: 'dimtext' }, 'Nothing found.') : null,
+    m.slides != null ? h('div', { class: 'kv', style: 'margin-top:12px' }, ...[['Slides', m.slides + ((m.hidden || []).length ? ` (${m.hidden.length} hidden)` : '')], ['Shape', m.aspect || 'unknown'], ['Made with', [m.app, m.app_version].filter(Boolean).join(' ') || 'unknown'],
+      ['Speaker notes', m.notes ? Object.keys(m.notes).length + ' slide(s)' : 'not read'], ['Pictures', pics.length ? `${pics.length} · ${bytes(pics.reduce((t, x) => t + x.size, 0))}` : 'none']].flatMap(([k, val]) => [h('span', {}, k), h('span', {}, val)])) : null,
+    (m.fonts || []).length ? [h('h2', {}, 'Fonts'), h('div', { class: 'pathlist' }, m.fonts.map((f) => { const st = FONT_STATE[f.state] || [f.state, '']; return h('div', { class: 'row' }, h('b', {}, f.name), badge(st[0], st[1]), h('span', { class: 'sub' }, f.where === 'slides' ? ((f.slides || []).length ? 'slide ' + f.slides.join(', ') : '') : 'from the ' + f.where),
+      f.state === 'here' ? h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/shows/${S.show.id}/fonts/add`, { family: f.name }); toast(f.name + ' added to the font library'); openDeck(did); }) }, 'Add to library') : null); }))] : null,
+    media.length ? [h('h2', {}, 'Video and audio'), h('table', {}, h('tbody', {}, media.map((x) => h('tr', {}, h('td', {}, x.name, h('div', { class: 'sub' }, (x.slides || []).length ? 'slide ' + x.slides.join(', ') : '')), h('td', {}, bytes(x.size)),
+      h('td', {}, x.error ? badge('unreadable', 'bad') : [[x.vcodec, x.acodec].filter(Boolean).join(' / '), h('div', { class: 'sub' }, [x.width && `${x.width}×${x.height}`, x.duration && dur(x.duration), x.mbps && x.mbps + ' Mb/s'].filter(Boolean).join(' · '))])))))] : null,
+    (m.web || []).length ? [h('div', { class: 'row spread' }, h('h2', {}, 'Online video'), h('button', { class: 'small', onclick: () => act('web') }, 'Download')),
+      h('div', { class: 'pathlist' }, m.web.map((w) => { const o = outs('web').find((x) => x.label === w.url); return h('div', {}, o ? badge(o.status === 'done' ? 'downloaded' : 'failed', o.status === 'done' ? 'good' : 'bad') : badge('online only', 'warn'), ' slide ' + w.slide + ' ', h('span', { class: 'mono', style: 'word-break:break-all' }, w.url), o && o.path ? h('div', { class: 'sub mono' }, o.path) : null, o && o.error ? h('div', { class: 'note bad' }, o.error) : null); }))] : null,
+    (m.linked || []).length ? [h('h2', {}, 'Linked files (not in the deck)'), h('div', { class: 'pathlist' }, m.linked.map((l) => h('div', {}, 'slide ' + l.slide + ' · ' + l.kind + ' ', h('span', { class: 'mono', style: 'word-break:break-all' }, l.target))))] : null,
+    v.format === 'pptx' || v.format === 'keynote' ? [h('div', { class: 'row spread' }, h('h2', {}, 'Made from this version'), h('div', { class: 'row' }, v.format === 'pptx' ? h('button', { class: 'small', onclick: () => act('optimise') }, 'Optimise') : null, h('button', { class: 'small', onclick: () => act('convert') }, 'PDF + notes'))),
+      h('div', { class: 'pathlist' },
+        opt ? outRow(opt, od.changed ? `Optimised copy: ${bytes(od.before)} → ${bytes(od.after)}, ${od.changed} file(s) re-encoded` : 'Optimised copy: ' + (od.note || 'not made')) : null,
+        (od.items || []).map((x) => h('div', { class: 'sub' }, `${x.part}${x.now !== x.part ? ' → ' + x.now : ''}: ${bytes(x.before)} → ${bytes(x.after)}. ${x.what}`)),
+        (od.skipped || []).map((x) => h('div', { class: 'sub' }, 'left alone: ' + x)),
+        outs('pdf').map((o) => outRow(o, 'PDF' + ((o.detail || {}).engine ? ' via ' + o.detail.engine : ''))), outs('notes').map((o) => outRow(o, 'Speaker notes sidecar')),
+        !(v.outputs || []).length ? h('div', { class: 'dimtext' }, 'Nothing yet.') : null)] : null,
+    h('div', { class: 'row', style: 'margin-top:22px;justify-content:flex-end' }, h('button', { class: 'danger small', onclick: () => confirmDialog('Remove deck', `Remove "${deck.name}" and its ${d.versions.length} version(s) from Wyvern? The files already on storage are left where they are.`, 'Remove', async () => { await api('DELETE', '/api/t/decks/' + did); closeDrawer(); }) }, 'Remove deck')));
+  $('drawer').hidden = false;
+}
+
+// ------------------------------------------------------------------ presentation: checks and options
+PAGES.deckchecks = async () => {
+  const sh = S.show, [checks, o] = await Promise.all([get('/api/deckchecks'), get(`/api/shows/${sh.id}/deckoptions`)]);
+  const cfg = JSON.parse(JSON.stringify(sh.deck_checks || {})), opts = { ...(sh.deck_options || {}) };
+  const save = guard(async () => { await api('PUT', '/api/t/shows/' + sh.id, { deck_checks: cfg }); toast('Saved. Applies to inspections from now on.'); });
+  const saveOpt = guard(async () => { await api('PUT', '/api/t/shows/' + sh.id, { deck_options: opts }); toast('Saved'); });
+  const tick = (key, text) => { const c = h('input', { type: 'checkbox', checked: !!o.values[key], onchange: () => { opts[key] = c.checked; saveOpt(); } }); return h('div', { class: 'row', style: 'margin:5px 0' }, c, text); };
+  const numb = (key, text) => { const c = h('input', { type: 'number', step: 'any', value: o.values[key], style: 'width:90px', onchange: () => { opts[key] = Number(c.value); saveOpt(); } }); return h('div', { class: 'row', style: 'margin:5px 0' }, c, h('span', { class: 'dimtext' }, text)); };
+  const conv = h('input', { class: 'mono grow', value: o.values.converter_cmd, onchange: () => { opts.converter_cmd = conv.value; saveOpt().then(render); } });
+  const dt = h('input', { class: 'mono grow', value: o.deck_template }), lt = h('input', { class: 'mono grow', value: o.delivery_template });
+  const saveTpl = guard(async () => { await api('PUT', '/api/t/shows/' + sh.id, { deck_template: dt.value, delivery_template: lt.value }); toast('Saved. Applies to decks filed and delivered from now on.'); });
+  const groups = [...new Set(checks.map((c) => c.group))];
+  return [
+    head('Deck checks', 'What inspection looks for in each deck, and what Wyvern does to a deck by itself. A high-confidence finding marks the deck as having issues; anything else marks it "to check".',
+      h('button', { onclick: guard(async () => { const d = await get(`/api/shows/${sh.id}/decks`); const r = await api('POST', '/api/decks/action', { ids: d.decks.map((x) => x.id), action: 'inspect' }); toast(r.queued + ' inspections queued'); }) }, 'Inspect every deck again')),
+    h('h2', {}, 'When a deck arrives'),
+    h('div', { class: 'card' }, tick('auto_inspect', 'Inspect it'), tick('auto_web', 'Download any online video its slides play'), tick('auto_optimise', 'Make an optimised copy if its media is heavy or may not play'), tick('auto_pdf', 'Make a PDF and a speaker-notes sidecar'),
+      !o.tools['yt-dlp'] ? h('div', { class: 'note' }, 'yt-dlp is not installed, so online video (YouTube, Vimeo…) cannot be downloaded: only direct links to video files can. Install it with: brew install yt-dlp') : null),
+    h('h2', {}, 'Optimised copies'),
+    h('div', { class: 'card' }, h('p', { class: 'dimtext', style: 'margin-top:0' }, 'The original is never changed. The optimised copy has video that is not H.264/AAC MP4 re-encoded so PowerPoint plays it on Windows and Mac, and video and pictures above these limits reduced.'),
+      numb('video_max_height', 'Tallest video, pixels'), numb('video_max_mbps', 'Highest video bit rate, Mb/s'), numb('video_crf', 'Video quality (x264 CRF: lower is better, 18–23 is usual)'), numb('image_max_px', 'Longest side of a picture, pixels')),
+    h('h2', {}, 'PDF conversion'),
+    h('div', { class: 'card' }, h('div', { class: 'row' }, 'Converter command', conv),
+      h('div', { class: 'sub', style: 'margin-top:8px' }, '{in} is the deck, {outdir} the folder to write into, {out} the PDF. Speaker notes are always written, as a .notes.json sidecar Presentation Commander reads.'),
+      o.converter.engine === 'command' ? h('div', { class: 'note info' }, 'The converter command is available.') : o.converter.engine === 'soffice' ? h('div', { class: 'note info' }, 'The converter command was not found; LibreOffice will be used instead.')
+        : h('div', { class: 'note' }, 'No PDF converter was found on this computer. Install presentation-converter (and put it on the PATH, or give its full path above) or LibreOffice. Notes sidecars are still written.')),
+    h('h2', {}, 'Delivery'),
+    h('div', { class: 'card' }, tick('deliver_optimised', 'Deliver the optimised copy when there is one (otherwise the original)'), tick('deliver_web', 'Deliver downloaded web video beside the deck, in a "web" folder'),
+      tick('deliver_fonts', 'Deliver the fonts the deck needs from the font library, in a "_Fonts" folder'), tick('deliver_pdf', 'Deliver the PDF and notes sidecar too')),
+    h('h2', {}, 'Folders'),
+    h('div', { class: 'card' }, h('div', { class: 'form' }, h('label', {}, 'On storage'), dt, h('div', { class: 'help' }, 'Inside the show folder; each deck gets a folder here with one folder per version.'),
+      h('label', {}, 'On show machines'), lt, h('div', { class: 'help' }, 'Inside each space\'s delivery folder. Tokens as in the storage scheme: {daynum} {date} {space} {start} {speakers} {title} {session_id}.')),
+      h('div', { class: 'row', style: 'margin-top:12px;justify-content:flex-end' }, h('button', { onclick: saveTpl }, 'Save'))),
+    groups.map((g) => [h('h2', {}, g), h('table', {}, h('tbody', {}, checks.filter((c) => c.group === g).map((c) => {
+      const cur = (cfg[c.id] = cfg[c.id] || {});
+      const on = h('input', { type: 'checkbox', checked: cur.enabled == null ? c.on : cur.enabled, onchange: () => { cur.enabled = on.checked; save(); } });
+      return h('tr', {}, h('td', { style: 'width:30px' }, on), h('td', { style: 'width:44%' }, h('b', {}, c.name), h('div', { class: 'sub' }, c.help)),
+        h('td', {}, c.params.map((p) => { const inp = h('input', { type: 'number', step: 'any', value: cur[p.key] == null ? p.default : cur[p.key], style: 'width:90px', onchange: () => { cur[p.key] = inp.value === '' ? p.default : Number(inp.value); save(); } }); return h('div', { class: 'row', style: 'margin-bottom:4px' }, inp, h('span', { class: 'dimtext' }, p.label + ` (default ${p.default})`)); })));
+    })))]),
+  ];
+};
+
+// ------------------------------------------------------------------ presentation: fonts
+PAGES.fonts = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/fonts`);
+  const add = (body, msg) => guard(async () => { const x = await api('POST', `/api/shows/${id}/fonts/add`, body); toast(msg || x.added + ' font face(s) added'); render(); })();
+  const upload = guard(async (files) => {
+    for (const f of files) {
+      const res = await fetch(`/api/shows/${id}/fonts/upload?` + new URLSearchParams({ name: f.name }), { method: 'POST', body: f });
+      const j = await res.json().catch(() => ({}));
+      toast(res.ok ? `${f.name} added` : `${f.name}: ${j.error || res.statusText}`, !res.ok);
+    }
+    render();
+  });
+  const need = r.fonts.filter((f) => f.state === 'missing' || f.state === 'here');
+  return [
+    head('Fonts', 'Every font the show\'s current decks use, and whether it will be there on a show machine. A font is covered when it is embedded in the deck, ships with Office, or is in this show\'s font library, which is delivered to the show machines with the decks.',
+      h('button', { onclick: guard(async () => { await get(`/api/shows/${id}/fonts?rescan=1`); toast('Fonts on this computer read again'); render(); }) }, 'Read this computer\'s fonts again'),
+      h('button', { onclick: () => pickFolder('', (p) => add({ path: p })) }, 'Add a folder of fonts…'), filePicker('Add font files…', 'primary', upload, '.ttf,.otf,.ttc,.otc')),
+    need.length ? h('div', { class: 'note' + (need.some((f) => f.state === 'missing' && !f.indirect) ? ' bad' : '') }, `${need.filter((f) => f.state === 'missing').length} font(s) are missing and ${need.filter((f) => f.state === 'here').length} are only on this computer.`,
+      need.some((f) => f.state === 'here') ? [' ', h('button', { class: 'small', onclick: guard(async () => { for (const f of need.filter((x) => x.state === 'here')) await api('POST', `/api/shows/${id}/fonts/add`, { family: f.name }).catch(() => {}); toast('Added to the font library'); render(); }) }, 'Add all that are on this computer')] : null) : null,
+    r.fonts.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Font', 'Used by', 'On a show machine', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, r.fonts.map((f) => { const st = FONT_STATE[f.state] || [f.state, '']; return h('tr', { class: f.state === 'office' || f.state === 'embedded' ? 'dim' : '' },
+        h('td', {}, h('b', {}, f.name), f.indirect ? h('div', { class: 'sub' }, 'named by templates only') : null),
+        h('td', {}, f.decks.length + ' deck(s)', h('div', { class: 'sub' }, f.decks.slice(0, 4).map((d) => d.deck + ((d.slides || []).length ? ' (slide ' + d.slides.slice(0, 6).join(', ') + (d.slides.length > 6 ? '…' : '') + ')' : '')).join(' · ') + (f.decks.length > 4 ? ' …' : ''))),
+        h('td', {}, badge(st[0], st[1]), f.installed_here && f.state !== 'here' ? h('span', { class: 'sub' }, ' also on this computer') : null),
+        h('td', {}, f.state === 'here' ? h('button', { class: 'small', onclick: () => add({ family: f.name }, f.name + ' added to the font library') }, 'Add to library') : f.state === 'missing' ? h('span', { class: 'sub' }, 'get the font files and add them') : null)); })))
+      : h('div', { class: 'card' }, 'No fonts yet: they are listed once decks have been inspected.'),
+    h('h2', {}, `Font library (${r.library.length} file(s))`),
+    r.library.length ? h('table', {}, h('tbody', {}, r.library.map((l) => h('tr', {}, h('td', { class: 'mono' }, l.file_name), h('td', {}, ((f) => f.slice(0, 4).join(', ') + (f.length > 4 ? ` and ${f.length - 4} more faces` : ''))([...new Set(l.families)])),
+      h('td', {}, h('button', { class: 'small danger', onclick: guard(async () => { await api('POST', `/api/shows/${id}/fonts/remove`, { file_name: l.file_name }); render(); }) }, 'Remove'))))))
+      : h('div', { class: 'card' }, 'Empty. Add the fonts the decks need, and they are copied to a "_Fonts" folder on each show machine with the decks, ready to install.'),
+    h('p', { class: 'dimtext' }, `${r.installed_count} font families are installed on this computer. Fonts are copied to show machines, not installed there: install them from the _Fonts folder before the show.`),
+  ];
+};
+
+// ------------------------------------------------------------------ presentation: delivery
+PAGES.delivery = async () => {
+  const id = S.show.id;
+  const [dl, data, locs] = await Promise.all([get(`/api/shows/${id}/delivery`), get(`/api/shows/${id}/decks`), get('/api/t/storage_locations')]);
+  const ready = data.decks.filter((d) => d.session_id && d.approved_version_id && d.needs_delivery && !d.ahead);
+  return [
+    head('Delivery', 'Put each space\'s decks on its show machine, in running order, with the fonts and downloaded video they need. A space\'s target is any storage location: a shared folder on the show machine, a stick, or an rclone remote. Wyvern stops there: PowerPoint, Keynote or Presentation Commander does the presenting.',
+      h('button', { onclick: guard(async () => { const r = await api('POST', `/api/shows/${id}/delivery/collect`); toast(r.collected ? r.collected + ' deck(s) had been changed on a show machine and came back as new versions' : 'Nothing on the show machines has changed'); render(); }) }, 'Collect changes made on show machines'),
+      h('button', { class: 'primary', disabled: !ready.length, onclick: () => deckAct(ready.map((d) => d.id), 'deliver') }, `Deliver ${ready.length} approved`)),
+    !locs.length ? h('div', { class: 'note' }, 'There are no storage locations yet. Add one for each show machine under ', h('a', { href: `#/s/${id}/storage` }, 'Storage'), '.') : null,
+    dl.spaces.map((sp) => {
+      const loc = fieldInput({ type: 'select', options: [[null, 'No target'], ...locs.map((l) => [l.id, `${l.name} (${l.path})`])] }, sp.delivery_location_id);
+      const sub = h('input', { class: 'mono', value: sp.delivery_path || '', placeholder: 'subfolder (optional)', style: 'width:220px' });
+      const asp = h('input', { value: sp.aspect || '', placeholder: '16:9', style: 'width:80px' });
+      const save = guard(async () => { await api('PUT', '/api/t/spaces/' + sp.id, { delivery_location_id: loc.value === '' ? null : Number(loc.value), delivery_path: sub.value, aspect: asp.value }); toast('Saved'); render(); });
+      const mine = data.decks.filter((d) => d.place_id === sp.id && d.session_id);
+      return [h('h2', {}, sp.name, ' ', sp.location ? (sp.available ? badge('reachable', 'good') : badge('not reachable', 'bad')) : badge('no target', 'warn')),
+        h('div', { class: 'card' }, h('div', { class: 'row' }, 'Deliver to', loc, sub, 'screen', asp, h('button', { onclick: save }, 'Save')),
+          sp.location ? h('div', { class: 'sub mono', style: 'margin-top:8px' }, [sp.location.path, sp.delivery_path, S.show.delivery_template].filter(Boolean).join('/')) : null),
+        mine.length ? h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Session', 'Deck', 'Checks', 'On the show machine', ''].map((t) => h('th', {}, t)))),
+          h('tbody', {}, mine.map((d) => { const c = d.current || {}; return h('tr', { class: 'click', onclick: () => { location.hash = `#/s/${id}/decks`; setTimeout(() => openDeck(d.id), 300); } },
+            h('td', { class: 'mono' }, (d.date || '') + ' ' + (d.start_time || '')), h('td', {}, d.session_title, h('div', { class: 'sub' }, d.speakers)),
+            h('td', {}, d.name, h('div', { class: 'sub mono' }, c.file_name ? `${c.file_name} · v${c.version}` : '')), h('td', {}, verdictBadge({ verdict: c.verdict, kind: 'deck' })),
+            h('td', {}, deckStatus(d), d.delivered_at ? h('div', { class: 'sub' }, d.delivered_at.replace('T', ' ')) : null),
+            h('td', {}, h('button', { class: 'small', disabled: !sp.location, onclick: (e) => { e.stopPropagation(); deliverOne(d, render); } }, d.ahead ? 'Replace…' : d.approved_version_id ? 'Deliver' : 'Deliver unapproved'))); })))
+          : h('div', { class: 'dimtext', style: 'margin-top:8px' }, 'No decks matched to sessions in this space yet.')];
+    }),
+    !dl.spaces.length ? h('div', { class: 'card' }, 'No spaces yet.') : null,
+  ];
+};
+
 // ------------------------------------------------------------------ live updates
-let lastBusy = false;
+let lastBusy = false, lastDone = null;
 async function poll() {
   try {
     if (S.show && $('modal').hidden) {
       const r = route(), j = await get(`/api/shows/${S.show.id}/jobs`);
-      const busy = j.active.length > 0, changed = busy || lastBusy;
-      S.jobs = j; lastBusy = busy; sidebar();
+      // A small deck is inspected or delivered between two looks, so also notice what has just finished.
+      const done = S.show.id + ':' + j.recent.slice(0, 6).map((x) => x.id + x.status).join(',');
+      const busy = j.active.length > 0, changed = busy || lastBusy || (lastDone !== null && done !== lastDone);
+      S.jobs = j; lastBusy = busy; lastDone = done; sidebar();
       const typing = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
-      if (changed && !typing && ['activity', 'offload', 'recordings', 'overview'].includes(r.page)) await render();
+      if (changed && !typing && ['activity', 'offload', 'recordings', 'overview', 'intake', 'decks', 'fonts', 'delivery'].includes(r.page)) {
+        await render();
+        if (S.deck.open && r.page === 'decks') openDeck(S.deck.open);
+      }
     }
   } catch { /* server away; try again */ }
   setTimeout(poll, 1500);

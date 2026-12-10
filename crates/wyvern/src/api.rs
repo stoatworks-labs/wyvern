@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-type S = State<Arc<Ctx>>;
-type R = Result<Json<Value>, E>;
+pub type S = State<Arc<Ctx>>;
+pub type R = Result<Json<Value>, E>;
 
 pub struct E(anyhow::Error);
 
@@ -63,6 +63,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/shows/{id}/jobs/clear", post(jobs_clear))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/snapshot/{asset}/{name}", get(snapshot))
+        .merge(crate::deckapi::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }
@@ -155,8 +156,8 @@ fn after_change(conn: &rusqlite::Connection, table: &str, show_id: Option<i64>) 
 
 async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<Value>) -> R {
     let t = db::table(&table)?;
-    if table == "offloads" {
-        return Err(anyhow!("offloads are started from the Offload page").into());
+    if matches!(table.as_str(), "offloads" | "intakes" | "decks") {
+        return Err(anyhow!("{table} are started from their own page").into());
     }
     let conn = c.db();
     if table == "shows" {

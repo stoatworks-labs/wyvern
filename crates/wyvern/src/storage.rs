@@ -402,3 +402,83 @@ pub fn refile(ctx: &Ctx, job: &Job) -> Result<()> {
     }
     if problems.is_empty() { Ok(()) } else { Err(anyhow!(problems.join("; "))) }
 }
+
+/// Checksum of a file on this machine.
+pub fn hash_file(path: &Path, algo: &str) -> Result<String> {
+    let mut f = File::open(path).map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    let mut h = Hasher::new(algo);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.hex())
+}
+
+/// Copy one file to `dest` on a filesystem and read it back; errors if it differs.
+pub fn copy_verified(src: &Path, dest: &Path) -> Result<String> {
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d).map_err(|e| anyhow!("cannot create {}: {e}", d.display()))?;
+    }
+    let want = hash_file(src, "xxh64")?;
+    let tmp = dest.with_file_name(format!(".{}.wyvern-part", dest.file_name().unwrap_or_default().to_string_lossy()));
+    std::fs::copy(src, &tmp).map_err(|e| anyhow!("cannot write {}: {e}", dest.display()))?;
+    if hash_file(&tmp, "xxh64")? != want {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("verification failed writing {}", dest.display());
+    }
+    std::fs::rename(&tmp, dest)?;
+    Ok(want)
+}
+
+/// Put a small file (a deck, not a recording) through the show's cascade under `rel`.
+/// Returns one JSON object per step: location, path, status and any error.
+pub fn store_file(ctx: &Ctx, show: &Value, src: &Path, rel: &str) -> Result<Vec<Value>> {
+    let steps = cascade_steps(&ctx.db(), show)?;
+    if steps.is_empty() {
+        bail!("the show has no storage cascade: choose one under Storage");
+    }
+    let mut out = Vec::new();
+    for (_, loc) in steps {
+        let Some(loc) = loc.filter(|l| i(l, "enabled") != Some(0)) else {
+            out.push(json!({"location": "missing location", "status": "failed", "error": "storage location missing or disabled"}));
+            continue;
+        };
+        let (path, res) = match root_of(&loc) {
+            Root::Fs(root) => {
+                let dest = root.join(s(show, "folder_name")).join(rel);
+                let res = if !root.is_dir() { Err(anyhow!("{} is not mounted", root.display())) } else { copy_verified(src, &dest).map(|_| ()) };
+                (dest.to_string_lossy().to_string(), res)
+            }
+            Root::Rclone(remote) => {
+                let dest = format!("{remote}/{}/{rel}", s(show, "folder_name"));
+                let res = rclone_copy(src, &dest, "size").map(|_| ());
+                (dest, res)
+            }
+        };
+        out.push(json!({"location_id": loc["id"], "location": loc["name"], "kind": loc["kind"], "root": loc["path"], "path": path,
+                        "status": if res.is_ok() { "verified" } else { "failed" }, "error": res.err().map(|e| e.to_string())}));
+    }
+    Ok(out)
+}
+
+/// Run rclone for another module.
+pub fn rclone_run(args: &[&str]) -> Result<String> {
+    rclone(args)
+}
+
+/// The show folder on the first mounted filesystem location of the cascade: where
+/// derived files (optimised decks, conversions, downloads) are written.
+pub fn work_root(c: &rusqlite::Connection, show: &Value) -> Result<Option<PathBuf>> {
+    for (_, loc) in cascade_steps(c, show)? {
+        if let Some(Root::Fs(root)) = loc.as_ref().map(root_of) {
+            if root.is_dir() {
+                return Ok(Some(root.join(s(show, "folder_name"))));
+            }
+        }
+    }
+    Ok(None)
+}

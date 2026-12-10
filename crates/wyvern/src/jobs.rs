@@ -3,7 +3,7 @@
 //! "cpu" workers, so a long transcode never holds up getting footage off a card.
 
 use crate::db::{self, i, s};
-use crate::{inspect, probe, scheme, sort, storage, transcode, Ctx};
+use crate::{deckcheck, deckmedia, decks, inspect, probe, scheme, sort, storage, transcode, Ctx};
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -44,9 +44,12 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 2] = [
+    let pools: [(&'static [&'static str], usize); 4] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
+        // Decks are small and wanted quickly: they never queue behind footage.
+        (&["intake", "deck_deliver", "deck_web"], 2),
+        (&["deck_inspect", "deck_optimise", "deck_convert"], 2),
     ];
     for (kinds, n) in pools {
         for _ in 0..n {
@@ -90,6 +93,12 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "refile" => storage::refile(&ctx, &job),
             "inspect" => inspect::run(&ctx, &job),
             "transcode" => transcode::run(&ctx, &job),
+            "intake" => decks::scan_intake(&ctx, &job),
+            "deck_inspect" => deckcheck::run(&ctx, &job),
+            "deck_optimise" => deckmedia::optimise(&ctx, &job),
+            "deck_web" => deckmedia::web(&ctx, &job),
+            "deck_convert" => deckmedia::convert(&ctx, &job),
+            "deck_deliver" => decks::deliver(&ctx, &job),
             k => Err(anyhow!("unknown job kind {k}")),
         }))
         .unwrap_or_else(|_| Err(anyhow!("internal error: the job crashed")));

@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// Columns stored as JSON text and handed out parsed.
 const JSON_COLS: &[&str] = &[
-    "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail",
+    "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
+    "deck_options", "meta", "copies",
 ];
 
 pub struct Table {
@@ -26,14 +27,18 @@ pub const TABLES: &[Table] = &[
         cols: &[
             "name", "code", "venue", "venue_address", "start_date", "end_date", "dates",
             "folder_name", "standard_id", "cascade_id", "time_source", "unsorted_template",
-            "auto_inspect", "checks", "notes",
+            "auto_inspect", "checks", "notes", "deck_template", "delivery_template", "deck_checks",
+            "deck_options",
         ],
         by_show: false,
         order: "start_date DESC, id DESC",
     },
     Table {
         name: "spaces",
-        cols: &["show_id", "name", "code", "kind", "notes", "sort_order"],
+        cols: &[
+            "show_id", "name", "code", "kind", "notes", "sort_order", "aspect", "delivery_location_id",
+            "delivery_path",
+        ],
         by_show: true,
         order: "sort_order, name",
     },
@@ -41,7 +46,7 @@ pub const TABLES: &[Table] = &[
         name: "sessions",
         cols: &[
             "show_id", "space_id", "external_id", "title", "date", "start_time", "end_time",
-            "speakers", "summary", "requirements", "track", "record", "notes",
+            "speakers", "summary", "requirements", "track", "record", "notes", "deck_expected",
         ],
         by_show: true,
         order: "date, start_time, space_id",
@@ -79,6 +84,18 @@ pub const TABLES: &[Table] = &[
             "show_id", "name", "type_ids", "args", "ext", "folder_template", "name_template",
             "auto", "enabled",
         ],
+        by_show: true,
+        order: "id",
+    },
+    Table {
+        name: "intakes",
+        cols: &["label", "watch", "space_id", "note"],
+        by_show: true,
+        order: "id DESC",
+    },
+    Table {
+        name: "decks",
+        cols: &["name", "notes"],
         by_show: true,
         order: "id",
     },
@@ -181,12 +198,59 @@ INSERT INTO storage_standards (name, copies, verify, algo, notes) VALUES
   ('Three places, checksum verified', 3, 'checksum', 'xxh64', 'Three copies, each read back and compared by checksum.');
 "#;
 
+/// Version 2: the presentation strand.
+const SCHEMA_2: &str = r#"
+ALTER TABLE shows ADD COLUMN deck_template TEXT NOT NULL DEFAULT '03_PRESENTATIONS/Day{daynum}_{date}/{space}/{start}_{speakers}';
+ALTER TABLE shows ADD COLUMN delivery_template TEXT NOT NULL DEFAULT 'Day{daynum}_{date}/{start} {speakers} - {title}';
+ALTER TABLE shows ADD COLUMN deck_checks TEXT;
+ALTER TABLE shows ADD COLUMN deck_options TEXT;
+ALTER TABLE spaces ADD COLUMN aspect TEXT DEFAULT '16:9';
+ALTER TABLE spaces ADD COLUMN delivery_location_id INTEGER;
+ALTER TABLE spaces ADD COLUMN delivery_path TEXT DEFAULT '';
+ALTER TABLE sessions ADD COLUMN deck_expected INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE intakes (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'folder', label TEXT NOT NULL DEFAULT '',
+  watch INTEGER NOT NULL DEFAULT 0, space_id INTEGER, session_id INTEGER, status TEXT NOT NULL DEFAULT 'new',
+  note TEXT DEFAULT '', last_scan TEXT, created_at TEXT NOT NULL);
+CREATE TABLE decks (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL, space_id INTEGER,
+  kind TEXT NOT NULL DEFAULT 'deck', name TEXT NOT NULL, key TEXT NOT NULL, dir_rel TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'received', sort_status TEXT NOT NULL DEFAULT 'auto', sort_note TEXT DEFAULT '',
+  approved_version_id INTEGER, delivered_version_id INTEGER, delivered_hash TEXT, delivered_path TEXT,
+  delivered_at TEXT, notes TEXT DEFAULT '', created_at TEXT NOT NULL);
+CREATE INDEX decks_show ON decks(show_id);
+CREATE TABLE deck_versions (
+  id INTEGER PRIMARY KEY, deck_id INTEGER NOT NULL REFERENCES decks(id) ON DELETE CASCADE,
+  show_id INTEGER NOT NULL, intake_id INTEGER, version INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT 'intake',
+  source_path TEXT NOT NULL, file_name TEXT NOT NULL, format TEXT NOT NULL, size INTEGER NOT NULL,
+  mtime INTEGER NOT NULL, hash TEXT NOT NULL, stored_rel TEXT NOT NULL, copies TEXT,
+  status TEXT NOT NULL DEFAULT 'received', error TEXT, meta TEXT, verdict TEXT, inspect_summary TEXT,
+  inspected_at TEXT, created_at TEXT NOT NULL);
+CREATE INDEX deck_versions_deck ON deck_versions(deck_id);
+CREATE TABLE deck_findings (
+  id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES deck_versions(id) ON DELETE CASCADE,
+  check_id TEXT NOT NULL, confidence TEXT, slide INTEGER, detail TEXT);
+CREATE TABLE deck_outputs (
+  id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES deck_versions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', path TEXT, status TEXT NOT NULL, error TEXT,
+  detail TEXT, at TEXT, UNIQUE(version_id, kind, label));
+CREATE TABLE fonts (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  family TEXT NOT NULL, key TEXT NOT NULL, style TEXT DEFAULT '', file_name TEXT NOT NULL, path TEXT NOT NULL,
+  created_at TEXT NOT NULL, UNIQUE(show_id, file_name, family));
+"#;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v < 1 {
         c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version=1; COMMIT;"))?;
+    }
+    if v < 2 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_2} PRAGMA user_version=2; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

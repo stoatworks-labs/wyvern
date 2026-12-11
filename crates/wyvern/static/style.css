@@ -116,3 +116,6 @@ th.sortable { cursor: pointer; user-select: none; } th.sortable.on { color: var(
 .dsec { border-top: 1px solid var(--line); padding: 8px 0; display: flex; flex-direction: column; gap: 6px; }
 .dsec .snap { max-width: 100%; border-radius: 4px; }
 table.board td:nth-child(4) { min-width: 230px; }
+
+pre.filetext { max-height: 62vh; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin: 0; }
+td.nowrap { white-space: nowrap; }

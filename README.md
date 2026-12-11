@@ -269,7 +269,38 @@ what is made goes beside them, in the show folder.
    grey (not expected, or not done yet), and the row takes its worst. Sort by any
    column, search, filter by day, space or colour, download the table as CSV. Click a
    session for the recordings, findings (with their pictures) and files behind each
-   colour; recordings and finished files play in the page.
+   colour; recordings and finished files play in the page. The same table downloads as
+   a spreadsheet: an overview, and a page a space.
+8. **Hand-off** — what goes to whoever finishes the job. Each session gets a folder
+   with its recordings (clones: a second copy that takes no room until it leaves the
+   disk), its repaired sound, voice track and artwork, any finished file, and its
+   timeline: the programme with its sound, the camera and slide recordings and the
+   overlay in place above it but switched off, the repaired sound and the voice track
+   beneath, all at the time of day, with markers where the talk starts and ends, where
+   inspection found something and where a dropout was filled. For each burst of black
+   flashes in the slide box a *patch clip* is made (the programme's own frames with the
+   box held on its last good frame) and laid on a track of its own straight over the
+   programme. The timeline is written as FCPXML for **Final Cut Pro** (DaVinci Resolve
+   reads it too), as the older Final Cut XML that **Premiere Pro** reads, as a CMX 3600
+   cut list for each track, and as plain JSON. A `NOTES` file says in words what is on
+   each track, what was found, and where nothing was recorded. *One copy of every
+   recording* files each recording once under the session it mostly covers
+   (`<day>/<space>/<session>/<programme, camera…>`), again as clones; a recording
+   moves inside it if the schedule changes, and a day marked final is never touched.
+9. **DaVinci Resolve** — the same timeline built straight into a Resolve project
+   through Resolve's own scripting API. Nothing decides anything as it goes: Wyvern
+   works the timeline out, writes it down as a request, and one fixed script
+   (`static/resolve_link.py`, kept inside the program and run with Resolve's own
+   Python) carries it out and says what happened. The project can be in whichever
+   **project library** Resolve has open, in another local library by name, on a
+   **project server**, or in **Blackmagic Cloud**; it is opened if it is there and
+   created if it is not (optionally from a `.drp` project file with your settings and
+   grades, and in a folder of the library), and a `.drp` can be written afterwards for
+   a machine that is not on that library. Files are brought into bins by day, space and
+   session; a timeline that is already there is left alone unless you say to replace
+   it; a project whose frame rate does not match is refused, not built wrong. *Check
+   the link* asks Resolve which it is, which library it has open and which it knows,
+   and changes nothing.
 
 ### How finishing was checked
 
@@ -309,6 +340,33 @@ originals only read.
   voice track: 58,100 frames in ten minutes, the length asked for to the frame, sound at
   -17.4 LUFS. Its frames were looked at, not compared with the job's own export.
 
+- **Hand-off**: folders for all 40 sessions of the first day that have a programme
+  recording were made in 38 seconds, 195 patch clips among them. Every FCPXML passes
+  Final Cut Pro's own description of the format (its `FCPXMLv1_10.dtd`, with xmllint),
+  every Premiere XML is well formed, and every file a timeline names is in its folder.
+  For the sessions the job patched, Wyvern made the same patches: 140 and 49 in the
+  two worst, one each in three more, two in a sixth once its end was set by hand as
+  the job had set it; each starts within a second of the job's own. Two patches were
+  checked frame by frame: the slide box is black for 3 of 27 frames and 18 of 125 in
+  the programme and for none in the patch, and the camera box beside it is the
+  programme's own (37 dB or better). The job also made two "gap hold" clips over
+  breaks in a recording; Wyvern does not (its notes say where nothing was recorded).
+  The backup layout filed 50 recordings, and a second run changed nothing. The
+  spreadsheet opens in the system's own preview with its colours.
+- **Resolve link**: tested against a **stand-in** for Resolve's scripting module
+  (`tests/fake_resolve`), not against Resolve. The stand-in answers each call the way
+  Resolve's documentation says Resolve does, and keeps what it was asked to build so
+  tests can read it back: a local library, a switch to a project server (saving the
+  open project first), a Blackmagic Cloud project opened or made, a project started
+  from a `.drp` and written to one, a camera at 50 frames a second in a 25 timeline, a
+  still laid end to end and folded into one clip, a file that has gone, a frame-rate
+  mismatch, Resolve not running. All 40 sessions were then sent through it from their
+  editor's folders: 40 timelines, every clip placed. The calls and their order follow
+  the scripts that built this job's timelines in a real Resolve 21 (each clip's place
+  counted in its own frames, picture and sound laid separately, long stills tiled),
+  but the link itself has **not yet been run against a real Resolve**, and project
+  servers and Blackmagic Cloud cannot be tried on the machine it was built on.
+
 ## Layout
 
 ```
@@ -336,6 +394,9 @@ crates/wyvern/src
   talks.rs      where each talk starts and ends
   render.rs     layouts, and building a session from its parts
   board.rs      what there is for each session: the Deliverables table
+  timeline.rs   a session as a timeline: EDL, FCPXML, Premiere XML, JSON
+  handoff.rs    the editor's folders, slide patches, backup layout, status sheet
+  resolve.rs    the link to DaVinci Resolve
   finishapi.rs  HTTP API for finishing
   decks.rs      intake, matching, versions, delivery  (presentation)
   pptx.rs       reading .pptx files, notes sidecar
@@ -343,11 +404,25 @@ crates/wyvern/src
   deckmedia.rs  optimised copies, web video, conversion
   fonts.rs      fonts on this computer, the show's font library
   deckapi.rs    HTTP API for the presentation strand
-crates/wyvern/static   the UI (plain JS, no build step)
+crates/wyvern/static   the UI (plain JS, no build step), and resolve_link.py
+crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 ```
 
 ## Known gaps
 
+- Resolve link: not yet run against a real DaVinci Resolve (see *How finishing was
+  checked*). Until it has been, expect a first run to turn something up. Project
+  servers and Blackmagic Cloud go through the same calls but have had no real test at
+  all; a library must already be connected in Resolve's Project Manager, and for
+  Blackmagic Cloud Resolve must be signed in with the cloud library open. Resolve has to
+  be running on the same computer as Wyvern.
+- Final Cut Pro and Premiere Pro: the FCPXML is valid against Final Cut's own format
+  description but has not been imported into Final Cut; the Premiere XML has not been
+  opened in Premiere (it was not on the machine). Both carry tracks, clips, switched-off
+  tracks and markers; neither carries grades, levels or the output layouts.
+- Hand-off: no clip is made to cover a break between two recordings. Sidecar files do
+  not travel with their recording into the backup layout. Clones need a disk that can
+  make them (APFS, or reflinks on Linux); elsewhere each is a full copy.
 - Finishing, outputs: a layer's colour conversion can be set through the API but not yet
   on the page. Title cards are supplied pictures: text is not drawn. A mono voice track
   goes to both sides 3 dB down, so the file measures what the voice track did.

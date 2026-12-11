@@ -27,7 +27,34 @@ pub fn defaults() -> Value {
         // talk, how far outside its slot a talk may start and run, and how alike the
         // slide box must be to a holding slide to count as one
         "talks": {"handle": 5, "quiet_db": -58, "rel_db": 10, "bridge": 45, "min_block": 120, "look_before": 900, "look_after": 1200, "hold_match": 25},
+        // the editor's folders: where they go, whether each session's files are put in
+        // its folder (clone: a copy that takes no room until it is changed or moved to
+        // another disk; none: the timelines point at the files where they are), and
+        // whether patch clips are made for black flashes in the slide box
+        "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true},
+        // one copy of every recording, by session: where, and the days that are final
+        "backup": {"folder": "08_BACKUP", "final_days": []},
+        // the link to DaVinci Resolve: which project library (current: whichever Resolve
+        // has open; disk: a local one by name; server: a project server by name and
+        // address; cloud: a Blackmagic Cloud library, which Resolve must be signed in
+        // to), the project, the folder of the library it is in, a project file to start a
+        // new project from, one to write afterwards, and the Python to run the link with
+        "resolve": {"library": "current", "library_name": "", "server": "", "project": "", "folder": "", "cloud_media": "", "cloud_collab": false, "cloud_sync": "none",
+                    "template": "", "export": "", "python": "", "replace": false},
     })
+}
+
+/// One part of a show's finishing settings, each of its values over the default.
+pub fn section(show: &Value, key: &str) -> Value {
+    let mut out = defaults()[key].clone();
+    if let (Some(o), Some(own)) = (out.as_object_mut(), show["finish"][key].as_object()) {
+        for (k, v) in own {
+            if !v.is_null() {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// A show's finishing settings over the defaults.

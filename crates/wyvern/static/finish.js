@@ -1,9 +1,9 @@
 'use strict';
 // Finishing: what is done to recordings once they are safe.
-NAV.splice(2, 0, ['Finishing', [['finishing', 'Set-up'], ['graphics', 'Graphics'], ['bysound', 'Place by sound'], ['sound', 'Sound'], ['talks', 'Talks'], ['outputs', 'Outputs']]]);
+NAV.splice(2, 0, ['Finishing', [['finishing', 'Set-up'], ['graphics', 'Graphics'], ['bysound', 'Place by sound'], ['sound', 'Sound'], ['talks', 'Talks'], ['outputs', 'Outputs'], ['handoff', 'Hand-off']]]);
 LIVE_PAGES.push('bysound', 'sound', 'talks', 'outputs');
 NAV[0][1].splice(1, 0, ['deliverables', 'Deliverables']);
-LIVE_PAGES.push('deliverables');
+LIVE_PAGES.push('deliverables', 'handoff');
 
 const finishSave = (changes, msg) => guard(async () => { await api('PUT', `/api/shows/${S.show.id}/finish`, changes); toast(msg || 'Saved'); render(); })();
 
@@ -321,6 +321,7 @@ async function sessionDetail(row, cols) {
       it.status === 'done' ? h('button', { class: 'small', onclick: () => playOutput(row.title, `/api/outputs/${it.output_id}/file`, it.path) }, 'Play') : null),
     h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
     if (it.what === 'handoff') return h('div', {}, h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).files || []).map((n) => h('div', { class: 'sub mono' }, n)), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
+    if (it.what === 'resolve') return resolveWords(it);
     return null;
   };
   modal(row.title, h('div', { class: 'detail' },
@@ -361,5 +362,103 @@ PAGES.deliverables = async () => {
         h('td', {}, h('b', {}, x.title), h('div', { class: 'sub' }, x.speakers)),
         cols.map((c) => { const cell = x.cells[c.key] || { state: 'none', text: '' }; return h('td', { class: 'ragcell', title: cell.text }, dot(cell.state), h('span', { class: 'sub' }, cell.text)); }))))))
       : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
+  ];
+};
+
+// ------------------------------------------------------------------ what is handed on
+const LIBRARY = { current: 'the project library Resolve has open', disk: 'a local project library', server: 'a project server', cloud: 'Blackmagic Cloud' };
+const libWords = (d) => !d ? '' : `${d.DbType === 'PostgreSQL' ? 'project server' : 'local library'} “${d.DbName}”${d.IpAddress ? ' at ' + d.IpAddress : ''}`;
+// What Resolve said of one session's timeline.
+function resolveWords(o) {
+  const d = o.detail || {}, t = d.timeline || {};
+  if (o.status === 'failed') return h('div', { class: 'warn sub' }, o.error || 'failed');
+  if (o.status !== 'done') return h('div', { class: 'sub' }, o.status);
+  return h('div', {},
+    h('div', { class: 'sub' }, `Project “${d.project}” (${d.project_was}) in the ${libWords(d.library)}. Timeline “${t.name}”: ${t.status}` + (t.clips ? `, ${t.clips} clips, ${t.markers} markers, ${(t.tracks || {}).video} video and ${(t.tracks || {}).audio} sound tracks` : '') + `; from ${d.source}. ${d.saved ? 'Saved.' : 'NOT saved.'}` + (d.exported ? ` Project file written to ${d.exported}.` : '')),
+    (d.notes || []).map((n) => h('div', { class: 'warn sub' }, n)), h('div', { class: 'help' }, `Resolve ${d.version || ''} · ${o.at || ''}`));
+}
+PAGES.handoff = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/handoff`), ses = r.sessions, st = r.settings;
+  const H = S.hand = S.hand || { q: '', status: null };
+  const save = (key, v) => api('PUT', `/api/shows/${id}/finish`, { [key]: v });
+  const queue = (what, body, word) => guard(async () => { const q = await api('POST', `/api/shows/${id}/${what}`, body); toast(q.queued ? `${q.queued} ${word}` : 'Nothing to do'); render(); });
+  const folderSettings = () => formDialog('The editor\'s folders', [
+    { key: 'folder', label: 'Where', help: 'Inside the show folder; each session gets a folder of its own under it. {daynum}, {date}, {space} and {space_code} are filled in.' },
+    { key: 'media', label: 'The session\'s files', type: 'select', options: [['clone', 'Put them in its folder (clones: no more room is used on the same disk)'], ['none', 'Leave them where they are; the timelines point at them']] },
+    { key: 'patches', label: 'Slide patches', type: 'check', help: 'Make a short clip for each burst of black flashes in the slide box: the programme\'s own frames, with the box held on its last good frame.' }],
+  st.handoff, (v) => save('handoff', { ...v, patches: !!v.patches }));
+  const resolveSettings = () => formDialog('DaVinci Resolve', [
+    { key: 'library', label: 'Project library', type: 'select', options: [['current', 'Whichever Resolve has open'], ['disk', 'A local library, by name'], ['server', 'A project server'], ['cloud', 'Blackmagic Cloud']],
+      help: 'A library Resolve has not been connected to cannot be opened from here: connect once in Resolve\'s Project Manager. For Blackmagic Cloud, sign in and open the cloud library in Resolve first.' },
+    { key: 'library_name', label: 'Library name', help: 'For a local library or a project server: its name as the Project Manager shows it.' },
+    { key: 'server', label: 'Server address', placeholder: '10.0.0.20', help: 'For a project server.' },
+    { key: 'project', label: 'Project', placeholder: S.show.name, help: 'Empty: the show\'s name. {date}, {daynum} and {space} make a project a day or a room. It is opened if it is there and created if it is not.' },
+    { key: 'folder', label: 'Folder in the library', placeholder: '2026/Conferences', help: 'Made if it is not there. Not used for Blackmagic Cloud.' },
+    { key: 'template', label: 'Start a new project from', placeholder: '/path/to/house style.drp', help: 'A project file with your settings, bins and grades. Only used when the project does not exist yet.' },
+    { key: 'export', label: 'Write a project file to', placeholder: '07_HANDOFF/Resolve', help: 'A folder or a .drp file, for a machine that is not on this library. Inside the show folder unless it starts at the root.' },
+    { key: 'cloud_media', label: 'Cloud: media folder', help: 'Blackmagic Cloud projects need a folder on this computer for their media.' },
+    { key: 'cloud_collab', label: 'Cloud: collaboration', type: 'check' },
+    { key: 'cloud_sync', label: 'Cloud: sync', type: 'select', options: [['none', 'Nothing'], ['proxy', 'Proxies only'], ['all', 'Proxies and originals']] },
+    { key: 'replace', label: 'A timeline already there', type: 'check', help: 'Ticked: it is replaced. Not ticked: it is left as it is, with whatever the editor has done to it.' },
+    { key: 'python', label: 'Python', placeholder: r.python ? r.python.path : 'python3', help: r.python ? (r.python.own ? 'Resolve\'s own Python was found and is used.' : 'Resolve\'s own Python was not found: this one is told where Resolve\'s scripting module is.') : 'No Python was found on this computer.' }],
+  st.resolve, (v) => save('resolve', { ...v, cloud_collab: !!v.cloud_collab, replace: !!v.replace }));
+  const backupSettings = () => formDialog('One copy of every recording', [
+    { key: 'folder', label: 'Where', help: 'Inside the show folder.' },
+    { key: 'final', label: 'Days that are final', placeholder: 'Day 1, Day 2', help: 'A final day is never touched again, whatever changes in the schedule. ' + r.days.map((d) => `${d.day} is ${d.date}`).join(', ') + '.' }],
+  { folder: st.backup.folder, final: (st.backup.final_days || []).join(', ') }, (v) => save('backup', { folder: v.folder, final_days: v.final.split(',').map((x) => x.trim()).filter(Boolean) }));
+  const check = guard(async () => { H.status = { asking: true }; render(); try { H.status = await get(`/api/shows/${id}/resolve/status`); } catch (e) { H.status = { ok: false, error: e.message || String(e) }; } render(); });
+  const showFolder = (se) => {
+    const o = se.handoff, d = o.detail || {};
+    const view = (name) => guard(async () => { const t = await (await fetch(`/api/outputs/${o.id}/text?name=${encodeURIComponent(name)}`)).text(); modal(name, h('pre', { class: 'filetext' }, t), h('button', { class: 'primary', onclick: closeModal }, 'Close')); });
+    modal(se.name, h('div', { class: 'detail' },
+      h('div', { class: 'help mono' }, o.path || o.error || o.status),
+      (d.notes || []).map((n) => h('div', { class: 'warn sub' }, n)),
+      d.tracks ? h('p', { class: 'sub' }, d.tracks.map((t) => `${t.name} (${t.clips})`).join(' · ') + ` · ${d.markers} markers`) : null,
+      (d.files || []).map((n) => h('div', { class: 'row' }, h('button', { class: 'small', onclick: view(n) }, 'Read'), h('span', { class: 'mono sub' }, n)))),
+    h('button', { class: 'primary', onclick: closeModal }, 'Close'));
+  };
+  const stat = (o, good) => !o ? h('span', { class: 'dimtext' }, '—') : badge(o.status === 'done' ? good(o) : o.status, o.status === 'done' ? ((o.detail || {}).timeline || {}).not_placed && o.detail.timeline.not_placed.length ? 'warn' : 'good' : o.status === 'failed' ? 'bad' : 'info');
+  const q = H.q.toLowerCase(), shown = ses.filter((x) => !q || [x.title, x.speakers, x.name, x.date, spaceName(x.space_id)].join(' ').toLowerCase().includes(q));
+  const row = (se) => h('tr', {},
+    h('td', {}, h('b', {}, se.title), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))),
+    h('td', { class: 'mono sub' }, se.name),
+    h('td', { class: 'nowrap' }, se.programme ? [stat(se.handoff, (o) => (o.detail.patches ? `made, ${o.detail.patches} patch${o.detail.patches > 1 ? 'es' : ''}` : 'made')), ' ',
+      se.handoff && ['done', 'failed'].includes(se.handoff.status) ? h('button', { class: 'small', onclick: () => showFolder(se) }, 'Look') : null, ' ',
+      h('button', { class: 'small', onclick: queue('handoff', { session_ids: [se.id] }, 'queued') }, se.handoff ? 'Again' : 'Make')] : h('span', { class: 'dimtext' }, 'no programme recording')),
+    h('td', { class: 'nowrap' }, se.programme ? [stat(se.resolve, (o) => ((o.detail || {}).timeline || {}).status || 'built'), ' ',
+      se.resolve && ['done', 'failed'].includes(se.resolve.status) ? h('button', { class: 'small', onclick: () => modal(se.name, resolveWords(se.resolve), h('button', { class: 'primary', onclick: closeModal }, 'Close')) }, 'Look') : null, ' ',
+      h('button', { class: 'small', onclick: queue('resolve', { session_ids: [se.id] }, 'queued') }, se.resolve ? 'Again' : 'Send')] : null));
+  const rec = ses.filter((x) => x.programme), made = ses.filter((x) => x.handoff && x.handoff.status === 'done'), sent = ses.filter((x) => x.resolve && x.resolve.status === 'done');
+  const failed = ses.filter((x) => (x.handoff && x.handoff.status === 'failed') || (x.resolve && x.resolve.status === 'failed'));
+  const rs = st.resolve, S_ = H.status, b = r.backup, bd = (b || {}).detail || {};
+  const where = `${LIBRARY[rs.library] || rs.library}${rs.library_name ? ' “' + rs.library_name + '”' : ''}${rs.server ? ' at ' + rs.server : ''}, project “${rs.project || S.show.name}”${rs.folder ? ' in ' + rs.folder : ''}`;
+  return [
+    head('Hand-off', 'What goes to whoever finishes the job. Each session gets a folder with its recordings, repaired sound, voice track and artwork, patch clips for the black flashes in its slide box, notes on what was found, and its timeline for Final Cut Pro (which Resolve also reads), for Premiere Pro, and as cut lists. The same timeline can be built straight into a DaVinci Resolve project.',
+      h('a', { class: 'btn', href: `/api/shows/${id}/deliverables.xlsx` }, 'Status sheet (.xlsx)')),
+    h('div', { class: 'tiles' }, [[rec.length, 'sessions with a programme recording'], [made.length, 'folders made', made.length ? 'good' : ''], [sent.length, 'timelines in Resolve', sent.length ? 'good' : ''], [failed.length, 'failed', failed.length ? 'bad' : '']]
+      .map(([n, l, k]) => h('div', { class: 'tile ' + (k || '') }, h('b', {}, n), h('span', {}, l)))),
+    r.work_root ? null : h('div', { class: 'warn' }, 'No storage location of this show is mounted on this computer: there is nowhere to write folders.'),
+    h('h2', {}, 'The editor\'s folders'),
+    h('div', { class: 'card' }, h('div', { class: 'row' },
+      h('span', { class: 'grow sub' }, `${r.work_root || ''}/${st.handoff.folder}/<session> · ${st.handoff.media === 'none' ? 'files left where they are' : 'files put in the folder as clones'} · ${st.handoff.patches ? 'slide patches made' : 'no slide patches'}`),
+      h('button', { onclick: folderSettings }, 'Settings…'), h('button', { class: 'primary', onclick: queue('handoff', {}, 'folders queued') }, 'Make every folder not made yet'))),
+    h('h2', {}, 'DaVinci Resolve'),
+    h('div', { class: 'card' }, h('div', { class: 'row' },
+      h('span', { class: 'grow sub' }, `Timelines go to ${where}. ${rs.replace ? 'A timeline already there is replaced.' : 'A timeline already there is left as it is.'} Resolve must be running on this computer, with external scripting set to Local.`),
+      h('button', { onclick: resolveSettings }, 'Settings…'), h('button', { onclick: check }, 'Check the link'), h('button', { class: 'primary', onclick: queue('resolve', {}, 'timelines queued') }, 'Send every session not sent yet')),
+    !S_ ? null : S_.asking ? h('p', { class: 'sub' }, 'Asking Resolve…') : S_.ok
+      ? h('div', { class: 'sub', style: 'margin-top:10px' }, h('b', {}, `${S_.product} ${S_.version}`), ` answers. It has the ${libWords(S_.library)} open` + (S_.project ? `, with the project “${S_.project}”.` : ', with no project open.'),
+        h('div', {}, 'Libraries it knows: ' + (S_.libraries || []).map(libWords).join('; ') + '.'), h('div', { class: 'help' }, 'Asked through ' + S_.python))
+      : h('div', { class: 'warn', style: 'margin-top:10px' }, S_.error)),
+    h('h2', {}, 'Sessions'),
+    h('div', { class: 'row' }, (() => { const i = h('input', { placeholder: 'Search', value: H.q, oninput: () => { H.q = i.value; render(); } }); return i; })(), h('span', { class: 'sub' }, `${shown.length} shown`)),
+    ses.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Folder and timeline name', 'Editor\'s folder', 'Resolve'].map((t) => h('th', {}, t)))), h('tbody', {}, shown.map(row)))
+      : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
+    h('h2', {}, 'One copy of every recording'),
+    h('div', { class: 'card' }, h('div', { class: 'row' },
+      h('span', { class: 'grow sub' }, `${r.work_root || ''}/${st.backup.folder}/<day>/<space>/<session>/<programme, camera…>. ` + (b ? `${bd.files} files: ${bd.added} added, ${bd.moved} moved, ${bd.unchanged} as they were` + (bd.left_in_final_days ? `, ${bd.left_in_final_days} left alone in final days` : '') + ` (${b.at}).` : 'Not built yet.')
+        + ((st.backup.final_days || []).length ? ` Final: ${st.backup.final_days.join(', ')}.` : '')),
+      h('button', { onclick: backupSettings }, 'Settings…'), h('button', { class: 'primary', onclick: guard(async () => { await api('POST', `/api/shows/${id}/backup`, {}); toast('Queued'); render(); }) }, b ? 'Bring up to date' : 'Build'))),
+    h('p', { class: 'dimtext' }, 'Each recording is filed once, under the session it mostly covers; one outside every session goes to “not in a session”. Copies are clones where the disk can make them, so a second copy takes no room until it is moved to another disk. If the schedule changes, a recording moves inside the copy rather than being copied twice; a day marked final is left exactly as it is.'),
   ];
 };

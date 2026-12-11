@@ -3,7 +3,7 @@
 //! "cpu" workers, so a long transcode never holds up getting footage off a card.
 
 use crate::db::{self, i, s};
-use crate::{colourscan, deckcheck, deckmedia, decks, inspect, probe, scheme, render, sort, soundfix, storage, sync, talks, transcode, Ctx};
+use crate::{colourscan, deckcheck, deckmedia, decks, handoff, inspect, probe, render, resolve, scheme, sort, soundfix, storage, sync, talks, transcode, Ctx};
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -44,7 +44,7 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 7] = [
+    let pools: [(&'static [&'static str], usize); 9] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -52,6 +52,10 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         // Finishing reads sound and compares it: steady work that waits for nothing else.
         (&["sync", "soundfix", "voice", "talks"], 2),
         (&["render"], 1),
+        // Folders for the editor and the one copy of everything: clones and short patch clips.
+        (&["handoff", "backup"], 1),
+        // Resolve does one thing at a time.
+        (&["resolve"], 1),
         // Decks are small and wanted quickly: they never queue behind footage.
         (&["intake", "deck_deliver", "deck_web"], 2),
         (&["deck_inspect", "deck_optimise", "deck_convert"], 2),
@@ -104,6 +108,9 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "voice" => soundfix::run_voice(&ctx, &job),
             "talks" => talks::run(&ctx, &job),
             "render" => render::run(&ctx, &job),
+            "handoff" => handoff::run(&ctx, &job),
+            "backup" => handoff::backup(&ctx, &job),
+            "resolve" => resolve::run(&ctx, &job),
             "intake" => decks::scan_intake(&ctx, &job),
             "deck_inspect" => deckcheck::run(&ctx, &job),
             "deck_optimise" => deckmedia::optimise(&ctx, &job),

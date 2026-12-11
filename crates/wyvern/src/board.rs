@@ -123,6 +123,10 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
         columns.push(json!({"key": format!("out{}", i(l, "id").unwrap_or(0)), "label": s(l, "name"), "help": "The finished file built to this layout."}));
     }
     columns.push(json!({"key": "handoff", "label": "Hand-off", "help": "The editor's folder for the session: timelines and notes."}));
+    let any_resolve = outputs.iter().any(|o| s(o, "kind") == "resolve");
+    if any_resolve {
+        columns.push(json!({"key": "resolve", "label": "Resolve", "help": "The session's timeline, built in the DaVinci Resolve project."}));
+    }
     let mut rows = Vec::new();
     for se in &sessions {
         if i(se, "space_id").is_none() || s(se, "date").is_empty() {
@@ -262,12 +266,36 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
             });
         }
         // the editor's folder
-        let hand = outputs.iter().find(|o| s(o, "kind") == "handoff" && o["session_id"].as_i64() == sid);
+        let hand = outputs.iter().rev().find(|o| s(o, "kind") == "handoff" && o["session_id"].as_i64() == sid);
         cells.insert("handoff".into(), match hand {
             None => cell("none", "not made", vec![]),
-            Some(o) => cell(if s(o, "status") == "done" { "good" } else { "bad" }, if s(o, "status") == "done" { "made" } else { "failed" },
-                            vec![json!({"what": "handoff", "output_id": o["id"], "status": o["status"], "path": o["path"], "detail": o["detail"], "error": o["error"], "at": o["at"]})]),
+            Some(o) => {
+                let item = vec![json!({"what": "handoff", "output_id": o["id"], "status": o["status"], "path": o["path"], "detail": o["detail"], "error": o["error"], "at": o["at"]})];
+                let notes = o["detail"]["notes"].as_array().map(|a| a.len()).unwrap_or(0);
+                match s(o, "status").as_str() {
+                    "done" => cell("good", if notes > 0 { format!("made, {notes} note(s)") } else { "made".to_string() }, item),
+                    "failed" => cell("bad", "failed", item),
+                    other => cell("none", other.to_string(), item),
+                }
+            }
         });
+        // its timeline in Resolve
+        if any_resolve {
+            let sent = outputs.iter().rev().find(|o| s(o, "kind") == "resolve" && o["session_id"].as_i64() == sid);
+            cells.insert("resolve".into(), match sent {
+                None => cell("none", "not sent", vec![]),
+                Some(o) => {
+                    let item = vec![json!({"what": "resolve", "output_id": o["id"], "status": o["status"], "detail": o["detail"], "error": o["error"], "at": o["at"]})];
+                    let tl = &o["detail"]["timeline"];
+                    match s(o, "status").as_str() {
+                        "done" if tl["not_placed"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => cell("warn", "built, pieces missing", item),
+                        "done" => cell("good", s(tl, "status"), item),
+                        "failed" => cell("bad", "failed", item),
+                        other => cell("none", other.to_string(), item),
+                    }
+                }
+            });
+        }
         let state = cells.values().fold("none", |w, c| worst(w, c["state"].as_str().unwrap_or("none"))).to_string();
         let counts = |k: &str| cells.values().filter(|c| c["state"] == json!(k)).count();
         rows.push(json!({

@@ -2,7 +2,7 @@
 
 use crate::api::{R, S};
 use crate::db::{self, i, s};
-use crate::{finish, graphics, jobs, render, storage, sync, talks, Ctx};
+use crate::{finish, graphics, handoff, jobs, render, resolve, storage, sync, talks, timeline, Ctx};
 use anyhow::anyhow;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -34,6 +34,12 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/outputs/{id}", axum::routing::delete(output_forget))
         .route("/api/assets/{id}/file", get(asset_file))
         .route("/api/shows/{id}/deliverables", get(deliverables))
+        .route("/api/shows/{id}/deliverables.xlsx", get(status_sheet))
+        .route("/api/shows/{id}/handoff", get(handoff_list).post(handoff_queue))
+        .route("/api/shows/{id}/backup", post(backup_queue))
+        .route("/api/shows/{id}/resolve", post(resolve_queue))
+        .route("/api/shows/{id}/resolve/status", get(resolve_status))
+        .route("/api/outputs/{id}/text", get(output_text))
 }
 
 /// A file, or the part of it a player asked for.
@@ -436,4 +442,113 @@ async fn sync_all(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> 
         n += 1;
     }
     Ok(Json(json!({"queued": n})))
+}
+
+// ---------------------------------------------------------------- what is handed on
+
+/// The Deliverables table as a spreadsheet.
+async fn status_sheet(State(c): S, Path(id): Path<i64>) -> Result<Response, crate::api::E> {
+    let (bytes, name) = {
+        let conn = c.db();
+        let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+        (handoff::status_sheet(&conn, id)?, format!("{} status {}.xlsx", crate::scheme::slug(&s(&show, "name")), chrono::Local::now().format("%Y-%m-%d")))
+    };
+    Ok(([(header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))], bytes).into_response())
+}
+
+/// Every session with its editor's folder and its Resolve timeline, and the settings
+/// behind them.
+async fn handoff_list(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let outs = db::q(&conn, "SELECT * FROM outputs WHERE show_id=? AND kind IN ('handoff','resolve','backup') ORDER BY id", &[json!(id)])?;
+    let recs = crate::board::recordings(&conn, id)?;
+    let mut sessions = Vec::new();
+    for se in db::q(&conn, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL AND date<>'' ORDER BY date, start_time, space_id, id", &[json!(id)])? {
+        let of = |kind: &str| outs.iter().rev().find(|o| s(o, "kind") == kind && o["session_id"] == se["id"]).cloned().unwrap_or(Value::Null);
+        sessions.push(json!({"id": se["id"], "title": se["title"], "speakers": se["speakers"], "date": se["date"], "start_time": se["start_time"], "end_time": se["end_time"], "space_id": se["space_id"],
+                             "name": timeline::name_of(&conn, &se), "talk": talks::cut_of(&se).is_some(), "programme": !crate::board::of_session(&recs, &se, "programme").is_empty(),
+                             "handoff": of("handoff"), "resolve": of("resolve")}));
+    }
+    let opt = finish::section(&show, "resolve");
+    let py = resolve::python(&opt);
+    Ok(Json(json!({
+        "sessions": sessions,
+        "backup": outs.iter().rev().find(|o| s(o, "kind") == "backup").cloned().unwrap_or(Value::Null),
+        "settings": {"handoff": finish::section(&show, "handoff"), "backup": finish::section(&show, "backup"), "resolve": opt},
+        "defaults": {"handoff": finish::defaults()["handoff"], "backup": finish::defaults()["backup"], "resolve": finish::defaults()["resolve"]},
+        "python": py.as_ref().map(|p| json!({"path": p.program.to_string_lossy(), "own": p.own})),
+        "days": db::show_dates(&show).iter().enumerate().map(|(k, d)| json!({"day": format!("Day {}", k + 1), "date": d})).collect::<Vec<_>>(),
+        "work_root": storage::work_root(&conn, &show)?.map(|p| p.to_string_lossy().to_string()),
+    })))
+}
+
+/// The sessions a request names, or every one with a programme recording that has not
+/// had this made yet.
+fn sessions_for(conn: &rusqlite::Connection, show_id: i64, body: &Value, kind: &str) -> anyhow::Result<Vec<Value>> {
+    let named: Option<Vec<i64>> = body["session_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect());
+    let again = body["again"].as_bool().unwrap_or(false);
+    let made = db::q(conn, "SELECT session_id, status FROM outputs WHERE show_id=? AND kind=?", &[json!(show_id), json!(kind)])?;
+    let recs = crate::board::recordings(conn, show_id)?;
+    let mut out = Vec::new();
+    for se in db::q(conn, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL AND date<>'' ORDER BY date, start_time, id", &[json!(show_id)])? {
+        let sid = i(&se, "id").unwrap_or(0);
+        match &named {
+            Some(ids) => {
+                if !ids.contains(&sid) {
+                    continue;
+                }
+            }
+            None => {
+                let done = made.iter().any(|m| m["session_id"].as_i64() == Some(sid) && matches!(s(m, "status").as_str(), "done" | "queued" | "running"));
+                if crate::board::of_session(&recs, &se, "programme").is_empty() || (done && !again) {
+                    continue;
+                }
+            }
+        }
+        out.push(se);
+    }
+    Ok(out)
+}
+
+async fn handoff_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let list = sessions_for(&conn, id, &body, "handoff")?;
+    for se in &list {
+        handoff::queue(&conn, id, se)?;
+    }
+    Ok(Json(json!({"queued": list.len()})))
+}
+
+async fn resolve_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let list = sessions_for(&conn, id, &body, "resolve")?;
+    for se in &list {
+        resolve::queue(&conn, id, se)?;
+    }
+    Ok(Json(json!({"queued": list.len()})))
+}
+
+async fn backup_queue(State(c): S, Path(id): Path<i64>) -> R {
+    let job = jobs::enqueue(&c.db(), "backup", id, None, None, None, "one copy of every recording, by session")?;
+    Ok(Json(json!({"job": job})))
+}
+
+/// Ask Resolve what it is and what it has open. Changes nothing in Resolve.
+async fn resolve_status(State(c): S, Path(id): Path<i64>) -> R {
+    let show = db::must(&c.db(), "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let ctx = c.clone();
+    Ok(Json(tokio::task::spawn_blocking(move || resolve::status(&ctx, &show)).await??))
+}
+
+/// A text file of a folder that was made: its notes, or one of its timelines.
+async fn output_text(State(c): S, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Result<Response, crate::api::E> {
+    let row = db::must(&c.db(), "SELECT * FROM outputs WHERE id=?", &[json!(id)], "output")?;
+    let name = q.get("name").cloned().unwrap_or_default();
+    let listed = row["detail"]["files"].as_array().map(|a| a.iter().any(|f| f.as_str() == Some(name.as_str()))).unwrap_or(false);
+    if !listed {
+        return Err(anyhow!("{name} is not one of this folder's files").into());
+    }
+    let text = std::fs::read_to_string(PathBuf::from(s(&row, "path")).join(&name)).map_err(|e| anyhow!("{name}: {e}"))?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }

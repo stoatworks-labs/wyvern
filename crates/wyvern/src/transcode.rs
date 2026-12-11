@@ -123,7 +123,11 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             let _ = std::fs::remove_file(&tmp);
             bail!("ffmpeg: {}", err.lines().last().unwrap_or("failed").trim());
         }
-        std::fs::rename(&tmp, &out)?;
+        // a transcode made before is not written over: if this one is not the same, that one is kept beside it
+        let note = match (note, crate::keep::replace(&tmp, &out)?.said(&out.file_name().unwrap_or_default().to_string_lossy())) {
+            (Some(note), Some(said)) => Some(format!("{note} {said}")),
+            (note, said) => note.or(said),
+        };
         let _ = i(&asset, "id");
         Ok((out.to_string_lossy().to_string(), note))
     })();

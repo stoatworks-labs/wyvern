@@ -50,13 +50,100 @@ impl Hasher {
 
 const CHUNK: usize = 4 << 20;
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn fcntl(fd: std::os::raw::c_int, cmd: std::os::raw::c_int, ...) -> std::os::raw::c_int;
+}
+
+/// Read or write this file past the system's cache. A copy that is read back to prove
+/// it must come back from the disk: read through the cache, it comes back from memory,
+/// and a write the drive never took in would pass. (macOS; elsewhere nothing is done.)
+pub fn uncached(f: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const F_NOCACHE: std::os::raw::c_int = 48;
+        // SAFETY: fcntl on a descriptor this File owns, with an integer argument as F_NOCACHE takes.
+        unsafe {
+            fcntl(f.as_raw_fd(), F_NOCACHE, 1 as std::os::raw::c_int);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = f;
+    }
+}
+
+/// Where on the disk a file's bytes are: (place in the file, length, place on the
+/// device) for each stretch. None where that cannot be asked (not macOS, or refused).
+#[cfg(target_os = "macos")]
+fn stretches(path: &Path) -> Option<Vec<(i64, i64, i64)>> {
+    use std::os::fd::AsRawFd;
+    #[repr(C, packed(4))]
+    struct Log2Phys {
+        flags: u32,
+        contig: i64,
+        dev: i64,
+    }
+    const F_LOG2PHYS_EXT: std::os::raw::c_int = 65;
+    let f = File::open(path).ok()?;
+    let size = f.metadata().ok()?.len() as i64;
+    let (mut out, mut at) = (Vec::new(), 0i64);
+    while at < size {
+        let mut q = Log2Phys { flags: 0, contig: size - at, dev: at };
+        // SAFETY: fcntl on a descriptor this File owns; F_LOG2PHYS_EXT reads and fills one log2phys, which q is.
+        if unsafe { fcntl(f.as_raw_fd(), F_LOG2PHYS_EXT, &mut q as *mut Log2Phys) } != 0 {
+            return None;
+        }
+        let (contig, dev) = (q.contig, q.dev);
+        if contig <= 0 {
+            return None;
+        }
+        out.push((at, contig, dev));
+        at += contig;
+    }
+    Some(out)
+}
+
+/// Do two files share every one of their disk blocks: is one a clone of the other,
+/// untouched since? Then they are the same byte for byte, and saying so takes no
+/// reading. None if that cannot be told here; false if they are separate copies (which
+/// may still hold the same thing).
+pub fn same_blocks(a: &Path, b: &Path) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (ma, mb) = (std::fs::metadata(a).ok()?, std::fs::metadata(b).ok()?);
+        if ma.dev() != mb.dev() || ma.len() != mb.len() {
+            return Some(false);
+        }
+        if ma.len() == 0 {
+            return Some(true);
+        }
+        if ma.ino() == mb.ino() {
+            return Some(true);
+        }
+        Some(stretches(a)? == stretches(b)?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
 /// Read `src` once, hashing it, and write it to `dst` if given.
 fn stream(ctx: &Ctx, job: i64, src: &Path, dst: Option<&Path>, algo: &str, tick: &mut dyn FnMut(u64)) -> Result<String> {
     let mut f = File::open(src).map_err(|e| anyhow!("cannot read {}: {e}", src.display()))?;
+    // from the disk, not from memory: this is how a copy is proved
+    uncached(&f);
     let mut out = match dst {
         Some(d) => Some(File::create(d).map_err(|e| anyhow!("cannot write {}: {e}", d.display()))?),
         None => None,
     };
+    if let Some(o) = &out {
+        uncached(o);
+    }
     let mut h = Hasher::new(algo);
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -74,6 +161,7 @@ fn stream(ctx: &Ctx, job: i64, src: &Path, dst: Option<&Path>, algo: &str, tick:
         tick(n as u64);
     }
     if let Some(o) = out {
+        // all the way to the disk (on macOS a full flush, F_FULLFSYNC, not only to the drive's own cache)
         o.sync_all()?;
     }
     Ok(h.hex())
@@ -406,6 +494,7 @@ pub fn refile(ctx: &Ctx, job: &Job) -> Result<()> {
 /// Checksum of a file on this machine.
 pub fn hash_file(path: &Path, algo: &str) -> Result<String> {
     let mut f = File::open(path).map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    uncached(&f);
     let mut h = Hasher::new(algo);
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -426,6 +515,8 @@ pub fn copy_verified(src: &Path, dest: &Path) -> Result<String> {
     let want = hash_file(src, "xxh64")?;
     let tmp = dest.with_file_name(format!(".{}.wyvern-part", dest.file_name().unwrap_or_default().to_string_lossy()));
     std::fs::copy(src, &tmp).map_err(|e| anyhow!("cannot write {}: {e}", dest.display()))?;
+    // to the disk before it is read back from it
+    File::open(&tmp).and_then(|f| f.sync_all()).map_err(|e| anyhow!("cannot write {}: {e}", dest.display()))?;
     if hash_file(&tmp, "xxh64")? != want {
         let _ = std::fs::remove_file(&tmp);
         bail!("verification failed writing {}", dest.display());

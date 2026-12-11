@@ -422,6 +422,64 @@ PAGES.handoff = async () => {
     { key: 'final', label: 'Days that are final', placeholder: 'Day 1, Day 2', help: 'A final day is never touched again, whatever changes in the schedule. ' + r.days.map((d) => `${d.day} is ${d.date}`).join(', ') + '.' }],
   { folder: st.backup.folder, final: (st.backup.final_days || []).join(', ') }, (v) => save('backup', { folder: v.folder, final_days: v.final.split(',').map((x) => x.trim()).filter(Boolean) }));
   const check = guard(async () => { H.status = { asking: true }; render(); try { H.status = await get(`/api/shows/${id}/resolve/status`); } catch (e) { H.status = { ok: false, error: e.message || String(e) }; } render(); });
+  // ---- copies out to drives
+  const dv = st.deliver, drivesText = (dv.drives || []).map((d) => `${d.name} | ${d.path} | ${(d.what || ['backup', 'handoff']).join(', ')}`).join('\n');
+  const deliverSettings = () => formDialog('Copies out to drives', [
+    { key: 'drives', label: 'Drives', type: 'textarea', placeholder: 'Client A | /Volumes/CLIENT A/Example Show | backup, handoff\nEditor | /Volumes/EDIT 4TB/Example Show | handoff',
+      help: 'A line a drive: a name, the folder on the drive to copy into, and what goes there (backup: the one copy of every recording; handoff: the editor\'s folders). The folder must already be there: a drive that is not plugged in is never written to somewhere else.' },
+    { key: 'auto', label: 'Start a copy as soon as something is ready', type: 'check', help: 'Ticked: when the one-copy folder has been brought up to date and proved, or an editor\'s folder has been made, what is new goes to every drive that takes it, without being asked.' },
+    { key: 'quiet_s', label: 'Seconds of quiet before writing', type: 'number', help: 'If another program (OffShoot, Finder, a copy of yours) has files open where a copy is going, Wyvern waits until nothing has been open there for this long.' },
+    { key: 'small_mb', label: 'Send a changed note again up to (MB)', type: 'number', help: 'A note, a list or a timeline that has changed is sent again. Anything else on a drive that is another size from the file here is left alone and listed.' }],
+  { drives: drivesText, auto: dv.auto, quiet_s: dv.quiet_s, small_mb: dv.small_mb }, (v) => save('deliver', {
+    drives: String(v.drives || '').split('\n').map((l) => l.split('|').map((x) => x.trim())).filter((p) => p[0] && p[1]).map((p) => ({ name: p[0], path: p[1], what: (p[2] || 'backup, handoff').split(',').map((x) => x.trim().toLowerCase()).filter((x) => ['backup', 'handoff'].includes(x)) })),
+    auto: !!v.auto, quiet_s: Number(v.quiet_s) || 0, small_mb: Number(v.small_mb) || 8 }));
+  if (!H.deliver || H.deliverFor !== id) { H.deliver = { asking: true }; H.deliverFor = id; get(`/api/shows/${id}/deliver`).then((d) => { H.deliver = d; render(); }).catch((e) => { H.deliver = { error: e.message || String(e) }; render(); }); }
+  const again = () => { H.deliver = null; render(); };
+  const WHAT = { backup: 'the one copy of every recording', handoff: 'the editor\'s folders' };
+  const took = (s) => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 90 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`;
+  const sendTo = (name, what) => guard(async () => { const g = await api('POST', `/api/shows/${id}/deliver/send`, what ? { drive: name, what } : { drive: name }); toast(g.queued ? 'Copy queued' : 'Nothing has been made to send yet'); again(); });
+  const checkDrive = (name) => guard(async () => {
+    toast('Looking at the drive…');
+    const got = await api('POST', `/api/shows/${id}/deliver/check`, { drive: name });
+    modal(`Where ${name} stands`, h('div', { class: 'detail', style: 'overflow-wrap:anywhere' }, (got.checks || []).map((c) => h('div', { style: 'margin-bottom:14px' },
+      h('b', {}, WHAT[c.what] || c.what), h('div', { class: 'help mono', style: 'white-space:normal;overflow-wrap:anywhere' }, c.dst || ''),
+      !c.parts ? h('div', { class: 'sub' }, c.state) : [
+        h('div', { class: c.to_go_files ? 'sub' : (c.left || []).length ? 'warn sub' : 'sub good' }, c.to_go_files ? `${c.to_go_files} of ${c.files} files still to go, ${bytes(c.to_go_bytes)}` + (c.eta_s ? `: about ${took(c.eta_s)} at ${Math.round(c.rate / 1e6)} MB/s${c.rate_measured ? ', the rate last measured on this drive' : ', the most its link allows'}` : '') + '.' : (c.left || []).length ? `Nothing more to send: ${c.files - c.left.length} of ${c.files} files are on the drive at their own sizes. ${c.left.length === 1 ? 'One is' : c.left.length + ' are'} there at another size and ${c.left.length === 1 ? 'has' : 'have'} been left alone (below): what is on the drive under ${c.left.length === 1 ? 'that name is' : 'those names are'} not what is here.`
+          : `Complete: all ${c.files} files, ${bytes(c.bytes)}, are on the drive at their own sizes.`),
+        c.link && c.link.words ? h('div', { class: 'warn sub' }, c.link.words) : null,
+        h('table', {}, h('tbody', {}, c.parts.map((p) => h('tr', {}, h('td', {}, p.name), h('td', {}, badge(p.state, p.state === 'complete' ? 'good' : p.state === 'not started' ? 'info' : 'warn')),
+          h('td', { class: 'sub' }, p.to_go_files ? `${p.to_go_files} of ${p.files} files, ${bytes(p.to_go_bytes)} to go` + (p.eta_s ? `, about ${took(p.eta_s)}` : '') : `${p.files} files, ${bytes(p.bytes)}`),
+          h('td', { class: 'sub' }, (p.being_made || []).length ? `${p.being_made.length} folder${p.being_made.length > 1 ? 's' : ''} still being made` : ''))))),
+        (c.left || []).length ? h('div', { class: 'warn sub' }, 'On the drive at another size, and left alone:', h('ul', {}, c.left.slice(0, 20).map((l) => h('li', { class: 'mono', style: 'white-space:normal;overflow-wrap:anywhere' }, l)), c.left.length > 20 ? h('li', {}, `and ${c.left.length - 20} more`) : null)) : null]))),
+      h('button', { class: 'primary', onclick: closeModal }, 'Close'));
+  });
+  const sentWords = (o) => {
+    const d = o.detail || {}, w = WHAT[d.what] || d.what;
+    if (o.job_status === 'queued') return h('div', { class: 'sub' }, badge('queued', 'info'), ` ${w}`);
+    if (o.job_status === 'running' || o.status === 'running') return h('div', { class: 'sub' }, badge('copying', 'info'), ` ${w}: ${o.job_message || ''}`);
+    if (d.copied == null) return h('div', { class: 'sub' }, badge(o.status === 'cancelled' ? 'stopped' : o.status, o.status === 'failed' ? 'bad' : 'warn'), ` ${w}: ` + (o.status === 'cancelled' ? 'stopped before it finished. Every file that reached the drive under its name is whole; “Where it stands” says what is still to go.' : (o.error || '')) + ` · ${(o.at || '').replace('T', ' ')}`);
+    const lists = [[d.new_folders, 'Folders that are new on the drive', ''], [d.set_aside, 'Given their OLD name on the drive, as they were here', ''], [d.replaced, 'Sent again because they had changed, or were there empty', ''], [d.left, 'On the drive at another size, and left alone', 'warn'], [(d.failed || []).map((x) => `${x.file}: ${x.error}`), 'Could not be copied', 'warn'], [d.being_made, 'Passed over, still being made', 'warn']];
+    return h('div', { class: 'sub' }, badge(o.status === 'done' ? ((d.left || []).length ? 'sent, some left alone' : 'sent') : o.status, o.status === 'done' ? ((d.left || []).length ? 'warn' : 'good') : o.status === 'failed' ? 'bad' : 'info'),
+      ` ${w}: ` + (o.status === 'failed' && !d.files ? (o.error || '') : `${d.copied} copied and read back from the drive (${bytes(d.bytes)}${d.rate ? `, ${Math.round(d.rate / 1e6)} MB/s` : ''}), ${d.there} already there`) + ` · ${(o.at || '').replace('T', ' ')}`,
+      lists.filter(([l]) => (l || []).length).map(([l, t, k]) => h('details', { class: k }, h('summary', {}, `${t}: ${l.length}`), h('ul', {}, l.slice(0, 60).map((x) => h('li', { class: 'mono' }, x)), l.length > 60 ? h('li', {}, `and ${l.length - 60} more`) : null))));
+  };
+  const tonight = guard(async () => {
+    const g = await api('POST', `/api/shows/${id}/deliver/tonight`, {});
+    toast(`Queued: the one copy of every recording, then ${g.folders} editor's folder${g.folders === 1 ? '' : 's'}.` + (g.auto ? ' Each goes to the drives as it is ready.' : ' Copies to drives are started by hand.') + (g.waiting ? ` ${g.waiting} late file${g.waiting === 1 ? ' waits' : 's wait'} for a final day.` : ''));
+    again();
+  });
+  // ---- the one copy: a line a day
+  const addLate = (day) => guard(async () => {
+    const w = await get(`/api/shows/${id}/backup/waiting`), d = (w.days || []).find((x) => x.day === day);
+    if (!d || !d.files) { toast(`Nothing waits for ${day}`); return; }
+    const n = `${d.files} file${d.files > 1 ? 's' : ''}`;
+    modal(`${day} is final. Add what has come in since?`, h('div', { class: 'detail' },
+      h('p', {}, `${n} (${bytes(d.bytes)}) would be added. Nothing that is in ${day} now is moved, renamed or written over. The day is proved again afterwards, and stays final.`),
+      d.new_folders.length ? h('div', { class: 'sub' }, 'Folders that would be new:', h('ul', {}, d.new_folders.map((f) => h('li', { class: 'mono' }, f)))) : h('div', { class: 'sub' }, 'No folder would be new: the files go into folders that are already there.'),
+      h('details', {}, h('summary', {}, 'The files'), h('ul', {}, d.paths.slice(0, 80).map((p) => h('li', { class: 'mono' }, p)), d.paths.length > 80 ? h('li', {}, `and ${d.paths.length - 80} more`) : null))),
+    [h('button', { onclick: closeModal }, 'Not now'), h('button', { class: 'primary', onclick: guard(async () => { await api('POST', `/api/shows/${id}/backup/add`, { day, files: d.files }); closeModal(); toast('Queued'); render(); }) }, `Add ${n} to ${day}`)]);
+  });
+  const postB = (path, body, said) => guard(async () => { await api('POST', `/api/shows/${id}/backup/${path}`, body); toast(said); render(); });
   const showFolder = (se) => {
     const o = se.handoff, d = o.detail || {};
     const view = (name) => guard(async () => { const t = await (await fetch(`/api/outputs/${o.id}/text?name=${encodeURIComponent(name)}`)).text(); modal(name, h('pre', { class: 'filetext' }, t), h('button', { class: 'primary', onclick: closeModal }, 'Close')); });
@@ -483,9 +541,36 @@ PAGES.handoff = async () => {
       : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
     h('h2', {}, 'One copy of every recording'),
     h('div', { class: 'card' }, h('div', { class: 'row' },
-      h('span', { class: 'grow sub' }, `${r.work_root || ''}/${st.backup.folder}/<day>/<space>/<session>/<programme, camera…>. ` + (b ? `${bd.files} files: ${bd.added} added, ${bd.moved} moved, ${bd.unchanged} as they were` + (bd.left_in_final_days ? `, ${bd.left_in_final_days} left alone in final days` : '') + ` (${b.at}).` : 'Not built yet.')
-        + ((st.backup.final_days || []).length ? ` Final: ${st.backup.final_days.join(', ')}.` : '')),
-      h('button', { onclick: backupSettings }, 'Settings…'), h('button', { class: 'primary', onclick: guard(async () => { await api('POST', `/api/shows/${id}/backup`, {}); toast('Queued'); render(); }) }, b ? 'Bring up to date' : 'Build'))),
-    h('p', { class: 'dimtext' }, 'Each recording is filed once, under the session it mostly covers; one outside every session goes to “not in a session”. Copies are clones where the disk can make them, so a second copy takes no room until it is moved to another disk. If the schedule changes, a recording moves inside the copy rather than being copied twice; a day marked final is left exactly as it is.'),
+      h('span', { class: 'grow sub' }, `${r.work_root || ''}/${st.backup.folder}/<day>/<space>/<session>/<programme, camera…>. ` + (b ? `${bd.files} files: ${bd.added} added, ${bd.moved} moved, ${bd.unchanged} as they were` + (bd.left_in_final_days ? `, ${bd.left_in_final_days} waiting for a final day` : '') + ` (${(b.at || '').replace('T', ' ')}).` : 'Not built yet.')),
+      h('button', { onclick: backupSettings }, 'Settings…'), h('button', { onclick: postB('verify', {}, 'Queued: every day is read and compared') }, 'Prove every day'),
+      h('button', { class: 'primary', onclick: guard(async () => { await api('POST', `/api/shows/${id}/backup`, {}); toast('Queued'); render(); }) }, b ? 'Bring up to date' : 'Build')),
+    b && b.status === 'failed' ? h('div', { class: 'warn', style: 'margin-top:10px' }, b.error) : null,
+    Object.keys(bd.days || {}).length ? h('table', { style: 'margin-top:10px' }, h('tbody', {}, Object.keys(bd.days).sort().map((day) => {
+      const d = bd.days[day], fin = (st.backup.final_days || []).includes(day), wait = (bd.waiting || {})[day] || 0;
+      return h('tr', {}, h('td', { class: 'nowrap' }, h('b', {}, day), fin ? [' ', badge('final', 'good')] : null),
+        h('td', {}, badge(d.ok ? 'everything matches' : 'does not match', d.ok ? 'good' : 'bad'), h('div', { class: 'sub' }, `${day}: ${d.words}. Proved ${(d.at || '').replace('T', ' ')}.`),
+          wait ? h('div', { class: 'warn sub' }, `${wait} file${wait > 1 ? 's have' : ' has'} come in since ${day} was made final, and ${wait > 1 ? 'wait' : 'waits'} to be added.`) : null,
+          ['missing', 'extra', 'differ', 'unchecked'].filter((k) => (d[k] || []).length).map((k) => h('details', { class: k === 'unchecked' ? 'sub' : 'warn sub' }, h('summary', {}, `${{ missing: 'Missing', extra: 'There and not known', differ: 'Not the same as the recording', unchecked: 'Not compared' }[k]}: ${d[k].length}`), h('ul', {}, d[k].slice(0, 60).map((x) => h('li', { class: 'mono' }, x)))))),
+        h('td', { class: 'nowrap' }, wait ? h('button', { class: 'small primary', onclick: addLate(day) }, 'Add what has come in…') : null, ' ',
+          h('button', { class: 'small', onclick: postB('verify', { day }, `Queued: ${day} is read and compared`) }, 'Prove again'), ' ',
+          fin ? h('button', { class: 'small', title: 'The day can be rebuilt and rearranged again. Only do this if nobody has a copy of it yet.', onclick: postB('final', { day, final: false }, `${day} is no longer final`) }, 'Not final')
+            : h('button', { class: 'small', disabled: !d.ok, title: d.ok ? 'From now on nothing in this day is moved, renamed or rebuilt; footage that turns up later is added only when you say so.' : 'A day is marked final only when everything matches.', onclick: postB('final', { day, final: true }, `${day} is final`) }, 'Mark final')));
+    }))) : null,
+    (bd.last || {}).new_folders && bd.last.new_folders.length ? h('details', { class: 'sub', style: 'margin-top:8px' }, h('summary', {}, `Folders that were new in the last run (${(bd.last.at || '').replace('T', ' ')}): ${bd.last.new_folders.length}`), h('ul', {}, bd.last.new_folders.map((f) => h('li', { class: 'mono' }, f)))) : null,
+    (bd.unreadable || []).length ? h('details', { class: 'warn sub', style: 'margin-top:8px' }, h('summary', {}, `Filed in “could not be read”: ${bd.unreadable.length}`), h('ul', {}, bd.unreadable.map((f) => h('li', { class: 'mono' }, f)))) : null),
+    h('p', { class: 'dimtext' }, 'Each recording is filed once, under the session it mostly covers, with the files its camera wrote beside it; one outside every session goes to “not in a session”, one nothing could be read from to “could not be read”. Copies are clones where the disk can make them, so a second copy takes no room until it is moved to another disk. After every run each day that changed is proved: every recording there once at its own size, nothing else there, and each the same as its recording byte for byte. If the schedule changes, a recording moves inside the copy rather than being copied twice. A day marked final is never rebuilt or rearranged: footage that turns up later waits until you add it, and an add only adds.'),
+    h('h2', {}, 'Copies out to drives'),
+    h('div', { class: 'card' }, h('div', { class: 'row' },
+      h('span', { class: 'grow sub' }, (dv.drives || []).length ? `${dv.drives.length} drive${dv.drives.length > 1 ? 's' : ''}. ` + (dv.auto ? 'A copy starts by itself as soon as something is made and proved.' : 'Copies are started by hand.') + ' Only what a drive lacks is sent; every file is written under a temporary name, flushed to the disk, read back from the disk and compared before it is given its name. One copy at a time to a drive; drives side by side.' : 'No drives yet. Name the drives this show\'s folders go out on, and the folder on each to copy into.'),
+      h('button', { onclick: deliverSettings }, 'Settings…'), h('button', { onclick: again }, 'Look again'),
+      h('button', { class: 'primary', title: 'In the order it has to be ready: the one copy of every recording is brought up to date and proved, then every editor\'s folder not made yet is made. Nothing else is started.', onclick: tonight }, 'Get tonight\'s folders ready')),
+    !H.deliver || H.deliver.asking ? ((dv.drives || []).length ? h('p', { class: 'sub' }, 'Looking for the drives…') : null) : H.deliver.error ? h('div', { class: 'warn' }, H.deliver.error)
+      : (H.deliver.drives || []).length ? h('table', { style: 'margin-top:10px' }, h('tbody', {}, H.deliver.drives.map((d) => h('tr', {},
+        h('td', {}, h('b', {}, d.name), ' ', badge(d.there ? 'there' : 'not there', d.there ? 'good' : 'warn'), h('span', { class: 'sub' }, ' takes ' + (d.what || ['backup', 'handoff']).map((w) => WHAT[w] || w).join(' and ')), h('div', { class: 'help mono' }, d.path),
+          d.link && d.link.words ? h('div', { class: 'warn sub' }, d.link.words) : d.link ? h('div', { class: 'sub' }, `${d.link.device}, on a ${d.link.bps >= 1e9 ? d.link.bps / 1e9 + ' Gb/s' : d.link.bps / 1e6 + ' Mb/s'} link`) : null,
+          d.sent.length ? d.sent.map(sentWords) : h('div', { class: 'sub dimtext' }, d.there ? 'Nothing sent yet.' : 'The folder is not there: the drive is not plugged in, or the folder has not been made on it.')),
+        h('td', { class: 'nowrap' }, h('button', { class: 'small', title: 'Day by day: complete, not started, or how much is still to go. Writes nothing.', disabled: !d.there, onclick: checkDrive(d.name) }, 'Where it stands'), ' ',
+          h('button', { class: 'small primary', disabled: !d.there, onclick: sendTo(d.name) }, 'Send what it lacks')))))) : null),
+    h('p', { class: 'dimtext' }, 'A file is on a drive if it is at the same place there with the same size; a name counts as the same however the drive spells its accents and capitals, and the drive\'s own spelling of a folder is the one written into. A large file on the drive at another size is left alone and listed, never written over; a file that is there empty is replaced. Wyvern waits while another program has files open where it is going to write, passes over a folder that is still being made, and comes back for it. A folder is never remade while a copy is inside it.'),
   ];
 };

@@ -2,7 +2,7 @@
 
 use crate::api::{R, S};
 use crate::db::{self, i, s};
-use crate::{finish, graphics, handoff, jobs, render, report, resolve, storage, sync, talks, timeline, Ctx};
+use crate::{finish, graphics, handoff, jobs, onecopy, push, render, report, resolve, storage, sync, talks, timeline, Ctx};
 use anyhow::anyhow;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -37,6 +37,14 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/deliverables.xlsx", get(status_sheet))
         .route("/api/shows/{id}/handoff", get(handoff_list).post(handoff_queue))
         .route("/api/shows/{id}/backup", post(backup_queue))
+        .route("/api/shows/{id}/backup/waiting", get(backup_waiting))
+        .route("/api/shows/{id}/backup/add", post(backup_add))
+        .route("/api/shows/{id}/backup/verify", post(backup_verify))
+        .route("/api/shows/{id}/backup/final", post(backup_final))
+        .route("/api/shows/{id}/deliver", get(deliver_state))
+        .route("/api/shows/{id}/deliver/send", post(deliver_send))
+        .route("/api/shows/{id}/deliver/check", post(deliver_check))
+        .route("/api/shows/{id}/deliver/tonight", post(deliver_tonight))
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
         .route("/api/sessions/{id}/resolve/check", post(resolve_check))
@@ -483,8 +491,8 @@ async fn handoff_list(State(c): S, Path(id): Path<i64>) -> R {
     Ok(Json(json!({
         "sessions": sessions,
         "backup": outs.iter().rev().find(|o| s(o, "kind") == "backup").cloned().unwrap_or(Value::Null),
-        "settings": {"handoff": finish::section(&show, "handoff"), "backup": finish::section(&show, "backup"), "resolve": opt},
-        "defaults": {"handoff": finish::defaults()["handoff"], "backup": finish::defaults()["backup"], "resolve": finish::defaults()["resolve"]},
+        "settings": {"handoff": finish::section(&show, "handoff"), "backup": finish::section(&show, "backup"), "resolve": opt, "deliver": finish::section(&show, "deliver")},
+        "defaults": {"handoff": finish::defaults()["handoff"], "backup": finish::defaults()["backup"], "resolve": finish::defaults()["resolve"], "deliver": finish::defaults()["deliver"]},
         "python": py.as_ref().map(|p| json!({"path": p.program.to_string_lossy(), "own": p.own})),
         "days": db::show_dates(&show).iter().enumerate().map(|(k, d)| json!({"day": format!("Day {}", k + 1), "date": d})).collect::<Vec<_>>(),
         "work_root": storage::work_root(&conn, &show)?.map(|p| p.to_string_lossy().to_string()),
@@ -541,6 +549,175 @@ async fn resolve_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>
 async fn backup_queue(State(c): S, Path(id): Path<i64>) -> R {
     let job = jobs::enqueue(&c.db(), "backup", id, None, None, None, "one copy of every recording, by session")?;
     Ok(Json(json!({"job": job})))
+}
+
+/// What waits for each final day of the one-copy folder: the dry run. Changes nothing.
+async fn backup_waiting(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    Ok(Json(onecopy::waiting(&conn, &show)?))
+}
+
+fn day_index(conn: &rusqlite::Connection, show: &Value, day: &str) -> anyhow::Result<i64> {
+    onecopy::day_names(conn, show)?.iter().position(|d| d == day).map(|k| k as i64).ok_or_else(|| anyhow!("{day} is not a day of this show's one-copy folder"))
+}
+
+/// Add to a final day what has come in since. This is the person's say-so, and it is
+/// for what they were shown: the request names how many files the dry run gave.
+async fn backup_add(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let day = s(&body, "day");
+    let wait = onecopy::waiting(&conn, &show)?;
+    let n = wait["days"].as_array().into_iter().flatten().find(|d| s(d, "day") == day).and_then(|d| d["files"].as_i64()).unwrap_or(0);
+    if n == 0 {
+        return Err(anyhow!("nothing waits to be added to {day}").into());
+    }
+    if body["files"].as_i64() != Some(n) {
+        return Err(anyhow!("{n} files wait for {day} now, which is not what was shown: look again before adding").into());
+    }
+    let job = jobs::enqueue(&conn, "backup_add", id, None, None, Some(day_index(&conn, &show, &day)?), &format!("{n} late file{} added to {day}", if n == 1 { "" } else { "s" }))?;
+    Ok(Json(json!({"job": job, "files": n})))
+}
+
+/// Prove a day of the one-copy folder, or all of it. Changes nothing in it.
+async fn backup_verify(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let day = s(&body, "day");
+    let idx = if day.is_empty() { None } else { Some(day_index(&conn, &show, &day)?) };
+    let job = jobs::enqueue(&conn, "backup_verify", id, None, None, idx, &if day.is_empty() { "the one-copy folder proved".to_string() } else { format!("{day} of the one-copy folder proved") })?;
+    Ok(Json(json!({"job": job})))
+}
+
+/// Mark a day of the one-copy folder final, or no longer final. Only a day that has
+/// been proved can be marked final.
+async fn backup_final(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let (day, on) = (s(&body, "day"), body["final"] != json!(false));
+    let opt = finish::section(&show, "backup");
+    let mut finals: Vec<String> = opt["final_days"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect();
+    if on {
+        let proved = db::one(&conn, "SELECT detail FROM outputs WHERE show_id=? AND kind='backup' AND label=''", &[json!(id)])?.map(|o| o["detail"]["days"][&day].clone()).unwrap_or(Value::Null);
+        if proved["ok"] != json!(true) {
+            return Err(anyhow!("{day} has not been proved{}. Prove it first: a day is handed over as final only when everything matches.", if proved.is_null() { String::new() } else { format!(" ({})", s(&proved, "words")) }).into());
+        }
+        if !finals.contains(&day) {
+            finals.push(day.clone());
+            finals.sort();
+        }
+    } else {
+        finals.retain(|d| *d != day);
+    }
+    finish::save(&conn, id, &json!({"backup": {"folder": s(&opt, "folder"), "final_days": finals}}))?;
+    Ok(Json(json!({"final_days": finals})))
+}
+
+/// The drives a show's copies go out to: whether each is there, how it is plugged in,
+/// and what was last sent to it. Reads nothing from the drives but whether their
+/// folder is there.
+async fn deliver_state(State(c): S, Path(id): Path<i64>) -> R {
+    let (show, outs) = {
+        let conn = c.db();
+        let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+        let outs = db::q(&conn, "SELECT o.*, j.status AS job_status, j.progress AS job_progress, j.message AS job_message FROM outputs o LEFT JOIN jobs j ON j.kind='push' AND j.ref_id=o.id AND j.status IN ('queued','running') WHERE o.show_id=? AND o.kind='push' ORDER BY o.id", &[json!(id)])?;
+        (show, outs)
+    };
+    Ok(Json(tokio::task::spawn_blocking(move || {
+        let drives: Vec<Value> = push::drives(&show)
+            .iter()
+            .map(|d| {
+                let (name, path) = (s(d, "name"), s(d, "path").trim().to_string());
+                let there = !path.is_empty() && PathBuf::from(&path).is_dir();
+                json!({"name": name, "path": path, "what": d["what"], "there": there, "link": if there { push::link_of(std::path::Path::new(&path)) } else { None },
+                       "sent": outs.iter().filter(|o| s(&o["detail"], "drive") == name).cloned().collect::<Vec<_>>()})
+            })
+            .collect();
+        json!({"drives": drives, "settings": finish::section(&show, "deliver")})
+    })
+    .await?))
+}
+
+fn whats(drive: &Value, body: &Value) -> Vec<String> {
+    match body["what"].as_str() {
+        Some(w) => vec![w.to_string()],
+        None => drive["what"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["backup".into(), "handoff".into()]),
+    }
+}
+
+/// Queue a copy out to one drive: what it lacks of the one-copy folder, of the editor's
+/// folders, or of both.
+async fn deliver_send(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let name = s(&body, "drive");
+    let drive = push::drives(&show).into_iter().find(|d| s(d, "name") == name).ok_or_else(|| anyhow!("there is no drive named {name} in this show's copies out"))?;
+    let mut queued = Vec::new();
+    for w in whats(&drive, &body) {
+        // what has not been made yet is not something to send
+        if push::source(&conn, &show, &w).map(|p| p.is_dir()).unwrap_or(false) {
+            queued.push(push::queue(&conn, &show, &name, &w)?);
+        }
+    }
+    Ok(Json(json!({"queued": queued.len()})))
+}
+
+/// Where the copies on one drive stand, day by day: complete, not started, or how much
+/// is still to go and about how long that takes. Writes nothing anywhere.
+async fn deliver_check(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let plans = {
+        let conn = c.db();
+        let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+        let name = s(&body, "drive");
+        let drive = push::drives(&show).into_iter().find(|d| s(d, "name") == name).ok_or_else(|| anyhow!("there is no drive named {name} in this show's copies out"))?;
+        let mut plans = Vec::new();
+        for w in whats(&drive, &body) {
+            let src = push::source(&conn, &show, &w)?;
+            let rate = db::one(&conn, "SELECT detail FROM outputs WHERE show_id=? AND kind='push' AND label=?", &[json!(id), json!(format!("{w} > {name}"))])?.and_then(|o| o["detail"]["rate"].as_f64()).unwrap_or(0.0);
+            plans.push((w, push::dest(&drive, &src), src, rate));
+        }
+        plans
+    };
+    Ok(Json(tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let mut out = Vec::new();
+        for (what, dst, src, measured) in plans {
+            let home = dst.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let mut v = if !home.is_dir() {
+                json!({"state": "the drive is not there", "dst": dst.to_string_lossy()})
+            } else if !src.is_dir() {
+                json!({"state": "nothing made yet", "dst": dst.to_string_lossy()})
+            } else {
+                // a rate measured on this drive, or what its link allows at best if that is slow
+                let link = push::link_of(&home);
+                let rate = if measured > 0.0 { measured } else { link.as_ref().and_then(|l| l["bps"].as_f64()).filter(|b| *b > 0.0 && *b <= 480e6).map(|_| 35e6).unwrap_or(0.0) };
+                let mut v = push::survey(&src, &dst, rate)?;
+                v["rate"] = json!(rate);
+                v["rate_measured"] = json!(measured > 0.0);
+                v["link"] = link.unwrap_or(Value::Null);
+                v
+            };
+            v["what"] = json!(what);
+            out.push(v);
+        }
+        Ok(json!({"checks": out}))
+    })
+    .await??))
+}
+
+/// What has to leave tonight, in the order it has to be ready: the one copy of every
+/// recording first, then the editor's folders. Each goes to the drives as it is ready,
+/// if copies start by themselves. Nothing else is started: the rest can wait.
+async fn deliver_tonight(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let job = jobs::enqueue(&conn, "backup", id, None, None, None, "one copy of every recording, by session")?;
+    let list = sessions_for(&conn, id, &json!({}), "handoff")?;
+    for se in &list {
+        handoff::queue(&conn, id, se)?;
+    }
+    let waiting: i64 = onecopy::waiting(&conn, &show).ok().map(|w| w["days"].as_array().into_iter().flatten().filter_map(|d| d["files"].as_i64()).sum()).unwrap_or(0);
+    Ok(Json(json!({"backup_job": job, "folders": list.len(), "waiting": waiting, "auto": finish::section(&show, "deliver")["auto"] == json!(true), "drives": push::drives(&show).len()})))
 }
 
 /// Ask Resolve what it is and what it has open. Changes nothing in Resolve.

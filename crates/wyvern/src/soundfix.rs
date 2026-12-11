@@ -389,6 +389,11 @@ fn sound_path(c: &rusqlite::Connection, asset: &Value, show: &Value, suffix: &st
     Ok(root.join(folder).join(format!("{} {suffix}.wav", tok.get("stem").cloned().unwrap_or_default())))
 }
 
+/// Where a sound file is written until it is whole: beside its place, out of sight.
+fn part_of(dst: &Path) -> PathBuf {
+    dst.with_file_name(format!(".{}.part.wav", dst.file_stem().unwrap_or_default().to_string_lossy()))
+}
+
 pub fn run_fix(ctx: &Ctx, job: &Job) -> Result<()> {
     let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
     let (asset, show, src, dst) = {
@@ -404,14 +409,20 @@ pub fn run_fix(ctx: &Ctx, job: &Job) -> Result<()> {
         jobs::progress(ctx, job.id, frac, "looking for dropouts in its sound");
         !ctx.cancelled(job.id)
     };
-    let res = repair(&src, &dst, &opt, &mut tick);
+    // made beside its place and put there when it is whole: a repair made before is not written over (if
+    // this one is not the same, that one is kept as "... OLD.wav"), and is never lost to a run that fails
+    let part = part_of(&dst);
+    let res = repair(&src, &part, &opt, &mut tick).and_then(|(log, picked)| {
+        let put = if log.is_empty() { None } else { crate::keep::replace(&part, &dst)?.said(&dst.file_name().unwrap_or_default().to_string_lossy()) };
+        Ok((log, picked, put))
+    });
     let c = ctx.db();
     let show_id = i(&asset, "show_id").unwrap_or(0);
     match res {
-        Ok((log, picked)) => {
+        Ok((log, picked, put)) => {
             let done = !log.is_empty();
             finish::put_output(&c, show_id, Some(asset_id), None, "soundfix", "", done.then(|| dst.to_string_lossy().to_string()), if done { "done" } else { "none" }, None,
-                               json!({"patched": log, "fault_ms": picked.fault_ms, "period": picked.period}))?;
+                               json!({"patched": log, "fault_ms": picked.fault_ms, "period": picked.period, "kept": put}))?;
             Ok(())
         }
         Err(e) => {
@@ -543,7 +554,18 @@ pub fn run_voice(ctx: &Ctx, job: &Job) -> Result<()> {
         jobs::progress(ctx, job.id, frac, msg);
         !ctx.cancelled(job.id)
     };
-    let res = voice(&src, &dst, &finish::settings(&show), &mut tick);
+    let part = part_of(&dst);
+    let res = voice(&src, &part, &finish::settings(&show), &mut tick).and_then(|mut d| {
+        if d["lufs_out"].is_number() {
+            d["kept"] = json!(crate::keep::replace(&part, &dst)?.said(&dst.file_name().unwrap_or_default().to_string_lossy()));
+        } else {
+            let _ = std::fs::remove_file(&part);
+        }
+        Ok(d)
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
     let c = ctx.db();
     let show_id = i(&asset, "show_id").unwrap_or(0);
     match res {

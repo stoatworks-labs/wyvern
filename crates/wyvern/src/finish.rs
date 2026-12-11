@@ -34,6 +34,12 @@ pub fn defaults() -> Value {
         "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true},
         // one copy of every recording, by session: where, and the days that are final
         "backup": {"folder": "08_BACKUP", "final_days": []},
+        // copies out: the drives (each a name, the folder on the drive to copy into, and what goes
+        // there: "backup", "handoff"); whether a copy starts by itself as soon as something is made
+        // and proved; how long another program must have had nothing open where a copy is going,
+        // once it has been seen at work there; and the size up to which a note, a list or a timeline
+        // that has changed is sent again (anything else on a drive that differs is left alone)
+        "deliver": {"drives": [], "auto": false, "quiet_s": 120, "small_mb": 8},
         // reports of what was recorded and received: where they are written, and a
         // Chromium browser to print them to PDF with (empty: the first one found)
         "reports": {"folder": "09_REPORTS", "browser": ""},

@@ -646,8 +646,10 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             let _ = std::fs::remove_file(&tmp);
             bail!("ffmpeg: {}", err.lines().last().unwrap_or("failed").trim());
         }
-        std::fs::rename(&tmp, &out)?;
-        let detail = json!({"layout_id": layout["id"], "seconds": (total * 100.0).round() / 100.0, "from": talks::hms(p.t0.round() as i64), "parts": p.parts, "notes": p.notes,
+        // a file built before is not written over: if this one is not the same, that one is kept beside it
+        let mut notes = p.notes.clone();
+        notes.extend(crate::keep::replace(&tmp, &out)?.said(&out.file_name().unwrap_or_default().to_string_lossy()));
+        let detail = json!({"layout_id": layout["id"], "seconds": (total * 100.0).round() / 100.0, "from": talks::hms(p.t0.round() as i64), "parts": p.parts, "notes": notes,
                             "size": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0)});
         Ok((out, detail))
     })();

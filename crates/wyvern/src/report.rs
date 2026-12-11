@@ -1233,7 +1233,7 @@ pub fn browser(named: &str) -> Option<PathBuf> {
 pub fn print_pdf(ctx: &Ctx, job: i64, with: &Path, page: &Path, pdf: &Path) -> Result<()> {
     let profile = ctx.data_dir.join("browser-profile");
     std::fs::create_dir_all(&profile)?;
-    let _ = std::fs::remove_file(pdf);
+    let _ = crate::keep::aside(pdf);
     let mut cmd = Command::new(with);
     cmd.args(["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--no-pdf-header-footer"])
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -1326,9 +1326,10 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         let groups = tree(&r);
         let made = chrono::Local::now().format("%a %-d %b %Y at %H:%M").to_string();
         let page = dir.join(format!("{stem}.html"));
-        std::fs::write(&page, html(&r, &groups, &made))?;
+        // a report already at this name is not written over
+        crate::keep::write(&page, html(&r, &groups, &made).as_bytes())?;
         let sheet = dir.join(format!("{stem}.csv"));
-        std::fs::write(&sheet, csv(&r, &groups)?)?;
+        crate::keep::write(&sheet, &csv(&r, &groups)?)?;
         let mut files = json!({"html": page.to_string_lossy(), "csv": sheet.to_string_lossy()});
         let mut notes: Vec<String> = Vec::new();
         if r.opts.pdf {

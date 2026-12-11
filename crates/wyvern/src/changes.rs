@@ -161,7 +161,12 @@ pub fn read_me(old: &Path, new: &Path, said: Option<&str>) -> Result<()> {
         from_here(old, new),
         db::now().replace('T', " "),
     );
-    std::fs::write(old.join(READ_ME), text)?;
+    // the same word, but for when it was written, is not written again; other word does not write over it
+    let body = |t: &str| t.split("Written by Wyvern").next().unwrap_or("").to_string();
+    if std::fs::read_to_string(old.join(READ_ME)).map(|have| body(&have) == body(&text)).unwrap_or(false) {
+        return Ok(());
+    }
+    crate::keep::write(&old.join(READ_ME), text.as_bytes())?;
     Ok(())
 }
 

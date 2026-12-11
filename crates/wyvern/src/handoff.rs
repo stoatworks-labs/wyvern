@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Put a copy of `src` at `dst`: a clone where the disk can make one, else a copy.
-/// A file of the same size already there is left.
+/// A file of the same size already there is left; one of another size is set aside
+/// under a name that says so (`name OLD.ext`), never removed.
 pub fn place(src: &Path, dst: &Path) -> Result<&'static str> {
     let size = std::fs::metadata(src)?.len();
     if std::fs::metadata(dst).map(|m| m.is_file() && m.len() == size).unwrap_or(false) {
@@ -27,7 +28,7 @@ pub fn place(src: &Path, dst: &Path) -> Result<&'static str> {
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let _ = std::fs::remove_file(dst);
+    crate::keep::aside(dst)?;
     let flag = if cfg!(target_os = "macos") { "-c" } else { "--reflink=auto" };
     if Command::new("cp").arg(flag).arg(src).arg(dst).status().map(|st| st.success()).unwrap_or(false) && dst.is_file() {
         return Ok("placed");
@@ -87,7 +88,7 @@ pub fn place_new(src: &Path, dst: &Path) -> Result<(PathBuf, u32)> {
 
 /// A folder name every system will take: cut to length first, and its end tidied after
 /// (a name cut at "Jr." or at a space would not open on Windows).
-fn safe(v: &str) -> String {
+pub(crate) fn safe(v: &str) -> String {
     let t: String = v.chars().map(|ch| if "/\\:*?\"<>|".contains(ch) || ch.is_control() { '-' } else { ch }).collect();
     let cut: String = t.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches('.').trim().chars().take(90).collect();
     scheme::segment(&cut)
@@ -332,15 +333,21 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if tl.tracks.iter().all(|t| t.clips.is_empty()) {
             bail!("there is no recording for this session");
         }
-        std::fs::create_dir_all(&dir)?;
+        // marked while it is made, so that a copy out passes it over until it is whole; and it is not
+        // made again while a copy is inside it
+        let _making = crate::push::making(&dir, &mut |m| {
+            jobs::progress(ctx, job.id, 0.0, m);
+            !ctx.cancelled(job.id)
+        })?;
         let opt = finish::section(&show, "handoff");
         let mut extra: Vec<String> = Vec::new();
         let mut files: Vec<String> = Vec::new();
         if let Some(said) = &changed {
             extra.push(said.clone());
         }
-        // this folder is the session's own again (a change put back): word left in it that pointed elsewhere no longer holds
-        let _ = std::fs::remove_file(dir.join(crate::changes::READ_ME));
+        // this folder is the session's own again (a change put back): word left in it that pointed elsewhere no
+        // longer holds. It is set aside, not removed.
+        let _ = crate::keep::aside(&dir.join(crate::changes::READ_ME));
         // made before under another name: that folder is left as it is, with word of what happened and where to look
         let old = PathBuf::from(&before);
         if !before.is_empty() && old != dir && old.is_dir() {
@@ -421,8 +428,12 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             extra.push("There is no camera recording for this session.".into());
         }
         // the timeline, in each form
+        // a timeline or a note that comes out differently from the one already here does not write over it
+        let mut superseded: Vec<String> = Vec::new();
         let mut write = |name: String, text: String| -> Result<()> {
-            std::fs::write(dir.join(&name), text)?;
+            if let crate::keep::Put::Replaced(old) = crate::keep::write(&dir.join(&name), text.as_bytes())? {
+                superseded.push(format!("{name} (the one before is “{}”)", old.file_name().unwrap_or_default().to_string_lossy()));
+            }
             files.push(name);
             Ok(())
         };
@@ -434,6 +445,9 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         write(format!("{}.timeline.json", tl.name), serde_json::to_string_pretty(&tl.to_json())?)?;
         let handle = f(&finish::settings(&show)["talks"], "handle").unwrap_or(5.0);
         write(format!("NOTES - {}.txt", tl.name), notes(&tl, &session, &space, talks::cut_of(&session), handle, &extra))?;
+        if !superseded.is_empty() {
+            extra.push(format!("Made again, and not the same as before; the ones before are kept beside them: {}.", superseded.join("; ")));
+        }
         let detail = json!({"files": files, "notes": extra, "timeline": format!("{}.timeline.json", tl.name), "tracks": tl.tracks.iter().map(|t| json!({"name": t.name, "clips": t.clips.len()})).collect::<Vec<_>>(),
                             "patches": tl.tracks.iter().find(|t| t.name == "Slide patches").map(|t| t.clips.len()).unwrap_or(0), "markers": tl.markers.len()});
         Ok((dir, detail))
@@ -441,6 +455,11 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     match res {
         Ok((dir, detail)) => {
             set("done", Some(&dir.to_string_lossy()), None, Some(detail));
+            // a folder that is ready goes to the drives at once, if that is asked for
+            let c = ctx.db();
+            if let Ok(show) = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show") {
+                let _ = crate::push::queue_ready(&c, &show, "handoff");
+            }
             Ok(())
         }
         Err(e) => {
@@ -461,118 +480,6 @@ pub fn queue(c: &Connection, show_id: i64, session: &Value) -> Result<i64> {
         .unwrap_or_default();
     let out = finish::put_output(c, show_id, None, i(session, "id"), "handoff", "", None, "queued", None, json!({"before": before}))?;
     jobs::enqueue(c, "handoff", show_id, None, None, Some(out), &format!("hand-off folder for {}", s(session, "title")))
-}
-
-// ---------------------------------------------------------------- one copy of everything
-
-/// Build, or bring up to date, one copy of every recording filed by the session it
-/// mostly covers: `<Day n>/<space>/<HH.MM session - speakers>/<programme|camera|...>/`.
-/// A recording outside every session goes to "not in a session". Days marked final are
-/// left exactly as they are.
-pub fn backup(ctx: &Ctx, job: &Job) -> Result<()> {
-    let (show, root, wanted) = {
-        let c = ctx.db();
-        let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
-        let opt = finish::section(&show, "backup");
-        let root = storage::work_root(&c, &show)?.ok_or_else(|| anyhow!("no storage location of this show is mounted on this machine to write to"))?.join(s(&opt, "folder"));
-        let dates = db::show_dates(&show);
-        let recs = board::recordings(&c, job.show_id)?;
-        let sessions = db::q(&c, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL AND cancelled=0 ORDER BY date, start_time, id", &[json!(job.show_id)])?;
-        let spaces = db::q(&c, "SELECT id, name FROM spaces WHERE show_id=?", &[json!(job.show_id)])?;
-        let mut wanted: Vec<(i64, PathBuf, String, String, Option<String>)> = Vec::new(); // recording, where it is, the day, where it goes under the day, what changed about its session
-        for r in &recs {
-            let Some(src) = storage::readable(&c, &r.asset)? else { continue };
-            let day = dates.iter().position(|d| *d == r.date).map(|k| format!("Day {}", k + 1)).unwrap_or_else(|| r.date.clone());
-            let space = spaces.iter().find(|sp| sp["id"] == r.asset["space_id"]).map(|sp| s(sp, "name")).unwrap_or_default();
-            // the session it shares most time with
-            let mut best: Option<(f64, &Value)> = None;
-            for se in sessions.iter().filter(|se| se["space_id"] == r.asset["space_id"] && s(se, "date") == r.date) {
-                if let Some((a, b, _)) = board::window(se) {
-                    let shared = (r.start + r.dur).min(b) - r.start.max(a);
-                    if shared > 0.0 && best.map(|x| shared > x.0).unwrap_or(true) {
-                        best = Some((shared, se));
-                    }
-                }
-            }
-            let folder = match best {
-                Some((_, se)) => safe(&format!("{} {} - {}", s(se, "start_time").chars().take(5).collect::<String>().replace(':', "."), s(se, "title"), s(se, "speakers"))),
-                None => "not in a session".to_string(),
-            };
-            let said = best.and_then(|(_, se)| crate::changes::words(&c, se));
-            wanted.push((i(&r.asset, "id").unwrap_or(0), src, day, format!("{}/{}/{}/{}", safe(&space), scheme::segment(folder.trim_end_matches(" -")), r.content, s(&r.asset, "file_name")), said));
-        }
-        (show, root, wanted)
-    };
-    let finals: Vec<String> = finish::section(&show, "backup")["final_days"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect();
-    std::fs::create_dir_all(&root)?;
-    let book = root.join("backup.json");
-    let mut held: serde_json::Map<String, Value> = std::fs::read(&book).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let (mut added, mut moved, mut kept, mut left) = (0, 0, 0, 0);
-    let total = wanted.len().max(1);
-    // the session folders recordings were moved out of: what went, where to, and why
-    let mut went: std::collections::BTreeMap<String, (Vec<String>, Option<String>)> = Default::default();
-    for (n, (id, src, day, rel, said)) in wanted.iter().enumerate() {
-        if ctx.cancelled(job.id) {
-            bail!("cancelled");
-        }
-        jobs::progress(ctx, job.id, n as f64 / total as f64, &format!("{day}: {}", rel.rsplit('/').next().unwrap_or("")));
-        if finals.contains(day) {
-            left += 1;
-            continue;
-        }
-        let want = format!("{day}/{rel}");
-        let dst = root.join(&want);
-        let was = held.get(&id.to_string()).and_then(|v| v.as_str()).map(String::from);
-        match was {
-            Some(w) if w == want && dst.is_file() => kept += 1,
-            // its session changed: it moves inside the backup, and is not copied twice
-            Some(w) if root.join(&w).is_file() && !finals.iter().any(|d| w.starts_with(&format!("{d}/"))) => {
-                if let Some(d) = dst.parent() {
-                    std::fs::create_dir_all(d)?;
-                }
-                std::fs::rename(root.join(&w), &dst)?;
-                moved += 1;
-                let folder = |p: &str| p.split('/').take(3).collect::<Vec<_>>().join("/");
-                if folder(&w) != folder(&want) {
-                    let e = went.entry(folder(&w)).or_insert_with(|| (Vec::new(), said.clone()));
-                    e.0.push(format!("{}  ->  {want}", w.split('/').skip(3).collect::<Vec<_>>().join("/")));
-                }
-            }
-            _ => {
-                place(src, &dst)?;
-                added += 1;
-            }
-        }
-        held.insert(id.to_string(), json!(want));
-    }
-    std::fs::write(&book, serde_json::to_vec_pretty(&Value::Object(held.clone()))?)?;
-    // a folder made under a session's old name is left where it is, with word of where its recordings went
-    for (folder, (lines, said)) in &went {
-        if root.join(folder).is_dir() {
-            let _ = crate::changes::moved_out(&root.join(folder), lines, said.as_deref());
-        }
-    }
-    // what each day holds, written beside it
-    let mut days: Vec<String> = held.values().filter_map(|v| v.as_str()).filter_map(|v| v.split('/').next().map(String::from)).collect();
-    days.sort();
-    days.dedup();
-    for day in &days {
-        if finals.contains(day) && root.join(day).join("CONTENTS.txt").is_file() {
-            continue;
-        }
-        let mut lines: Vec<String> = held.values().filter_map(|v| v.as_str()).filter(|v| v.starts_with(&format!("{day}/"))).map(|v| {
-            let size = std::fs::metadata(root.join(v)).map(|m| m.len()).unwrap_or(0);
-            format!("{:>10.1} MB  {}", size as f64 / 1e6, &v[day.len() + 1..])
-        }).collect();
-        lines.sort_by(|a, b| a[15..].cmp(&b[15..]));
-        let mut fh = std::fs::File::create(root.join(day).join("CONTENTS.txt"))?;
-        write!(fh, "{} - {day}\r\nOne copy of every recording, under the session it mostly covers.\r\n{} files, written {}\r\n\r\n{}\r\n", s(&show, "name"), lines.len(), db::now(), lines.join("\r\n"))?;
-    }
-    let c = ctx.db();
-    finish::put_output(&c, job.show_id, None, None, "backup", "", Some(root.to_string_lossy().to_string()), "done", None, json!({"files": held.len(), "added": added, "moved": moved, "unchanged": kept, "left_in_final_days": left, "days": days, "final_days": finals}))?;
-    drop(c);
-    jobs::progress(ctx, job.id, 1.0, &format!("{added} added, {moved} moved, {kept} as they were"));
-    Ok(())
 }
 
 // ---------------------------------------------------------------- the status sheet

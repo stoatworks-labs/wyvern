@@ -3,7 +3,7 @@
 //! "cpu" workers, so a long transcode never holds up getting footage off a card.
 
 use crate::db::{self, i, s};
-use crate::{colourscan, deckcheck, deckmedia, decks, handoff, inspect, probe, render, resolve, scheme, sort, soundfix, storage, sync, talks, transcode, Ctx};
+use crate::{colourscan, deckcheck, deckmedia, decks, handoff, inspect, onecopy, probe, push, render, resolve, scheme, sort, soundfix, storage, sync, talks, transcode, Ctx};
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -22,8 +22,8 @@ pub struct Job {
 pub fn enqueue(c: &Connection, kind: &str, show_id: i64, asset_id: Option<i64>, offload_id: Option<i64>, ref_id: Option<i64>, label: &str) -> Result<i64> {
     if let Some(j) = db::one(
         c,
-        "SELECT id FROM jobs WHERE kind=? AND asset_id IS ? AND offload_id IS ? AND ref_id IS ? AND status IN ('queued','running')",
-        &[json!(kind), json!(asset_id), json!(offload_id), json!(ref_id)],
+        "SELECT id FROM jobs WHERE kind=? AND show_id=? AND asset_id IS ? AND offload_id IS ? AND ref_id IS ? AND status IN ('queued','running')",
+        &[json!(kind), json!(show_id), json!(asset_id), json!(offload_id), json!(ref_id)],
     )? {
         return Ok(i(&j, "id").unwrap_or(0));
     }
@@ -44,7 +44,7 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 10] = [
+    let pools: [(&'static [&'static str], usize); 11] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -53,7 +53,9 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         (&["sync", "soundfix", "voice", "talks"], 2),
         (&["render"], 1),
         // Folders for the editor and the one copy of everything: clones and short patch clips.
-        (&["handoff", "backup"], 1),
+        (&["handoff", "backup", "backup_add", "backup_verify"], 1),
+        // Copies out to drives: drives side by side, and one writer to a drive (a second waits its turn).
+        (&["push"], 4),
         // A report reads a few frames of each recording: it waits for nothing.
         (&["report"], 1),
         // Resolve does one thing at a time.
@@ -111,7 +113,10 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "talks" => talks::run(&ctx, &job),
             "render" => render::run(&ctx, &job),
             "handoff" => handoff::run(&ctx, &job),
-            "backup" => handoff::backup(&ctx, &job),
+            "backup" => onecopy::run(&ctx, &job),
+            "backup_add" => onecopy::add(&ctx, &job),
+            "backup_verify" => onecopy::check(&ctx, &job),
+            "push" => push::run(&ctx, &job),
             "report" => crate::report::run(&ctx, &job),
             "resolve" => resolve::run(&ctx, &job),
             "intake" => decks::scan_intake(&ctx, &job),

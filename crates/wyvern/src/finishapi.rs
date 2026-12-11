@@ -219,7 +219,8 @@ async fn render_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>)
     let layout = db::must(&conn, "SELECT * FROM layouts WHERE id=? AND show_id=?", &[body["layout_id"].clone(), json!(id)], "layout")?;
     let named: Option<Vec<i64>> = body["session_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect());
     let again = body["again"].as_bool().unwrap_or(false);
-    let built = db::q(&conn, "SELECT session_id, status FROM outputs WHERE show_id=? AND kind='render' AND label=?", &[json!(id), layout["name"].clone()])?;
+    // what has been built to this layout, whatever the layout was called at the time
+    let built: Vec<Value> = db::q(&conn, "SELECT session_id, status, detail FROM outputs WHERE show_id=? AND kind='render'", &[json!(id)])?.into_iter().filter(|o| o["detail"]["layout_id"] == layout["id"]).collect();
     let mut n = 0;
     for se in db::q(&conn, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL ORDER BY date, start_time, id", &[json!(id)])? {
         let sid = i(&se, "id").unwrap_or(0);

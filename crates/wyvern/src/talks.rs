@@ -18,8 +18,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Opt {
-    /// seconds kept before the start and after the end when a talk is cut out
-    pub handle: i64,
     /// a second at or below this is silence
     pub quiet_db: f64,
     /// ... or this far below the talk's own level (rooms with an open ambience mic)
@@ -37,7 +35,6 @@ impl Opt {
     pub fn of(settings: &Value) -> Opt {
         let t = &settings["talks"];
         Opt {
-            handle: i(t, "handle").unwrap_or(5),
             quiet_db: f(t, "quiet_db").unwrap_or(-58.0),
             rel_db: f(t, "rel_db").unwrap_or(10.0),
             bridge: i(t, "bridge").unwrap_or(45),

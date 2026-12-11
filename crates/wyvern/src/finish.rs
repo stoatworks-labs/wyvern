@@ -21,6 +21,12 @@ pub fn defaults() -> Value {
         "dropouts": {"min_ms": 15, "max_ms": 90, "fault_ms": 0, "floor": 3, "signal": 20},
         // the voice track: loudness to reach, rumble cut below, hiss taken off, evened out, ceiling
         "voice": {"target": -17, "highpass": 80, "denoise": 12, "even": true, "limit": -1.5},
+        // finding a talk in the programme's sound: seconds kept either side of it, the
+        // level under which a second is silent, how far under the talk's own level counts
+        // as quiet, the longest pause that does not end it, the shortest block that is a
+        // talk, how far outside its slot a talk may start and run, and how alike the
+        // slide box must be to a holding slide to count as one
+        "talks": {"handle": 5, "quiet_db": -58, "rel_db": 10, "bridge": 45, "min_block": 120, "look_before": 900, "look_after": 1200, "hold_match": 25},
     })
 }
 
@@ -100,11 +106,18 @@ pub struct Win {
     pub bbox: [f64; 4],
 }
 
-/// The show's boxes, scaled to a recording `width` x `height` pixels.
+/// The show's boxes, scaled to a recording `width` x `height` pixels and drawn in by the
+/// show's margin, for looking at.
 pub fn windows_of(show: &Value, width: i64, height: i64) -> Vec<Win> {
+    windows_at(show, width, height, None)
+}
+
+/// The same, drawn in by `inset` pixels of the show's frame (0: the boxes whole, for
+/// taking a picture out of).
+pub fn windows_at(show: &Value, width: i64, height: i64, inset: Option<f64>) -> Vec<Win> {
     let st = settings(show);
     let (fw, fh) = (st["frame"][0].as_f64().unwrap_or(1920.0).max(1.0), st["frame"][1].as_f64().unwrap_or(1080.0).max(1.0));
-    let inset = f(&st, "inset").unwrap_or(10.0).max(0.0);
+    let inset = inset.unwrap_or_else(|| f(&st, "inset").unwrap_or(10.0)).max(0.0);
     let mut out = Vec::new();
     for w in st["windows"].as_array().into_iter().flatten() {
         let g = |k: &str| f(w, k).unwrap_or(0.0);

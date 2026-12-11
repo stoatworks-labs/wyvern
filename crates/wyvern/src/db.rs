@@ -10,7 +10,7 @@ use std::path::Path;
 /// Columns stored as JSON text and handed out parsed.
 const JSON_COLS: &[&str] = &[
     "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
-    "deck_options", "meta", "copies", "colour", "finish", "sync",
+    "deck_options", "meta", "copies", "colour", "finish", "sync", "bounds", "layers", "options",
 ];
 
 pub struct Table {
@@ -47,6 +47,7 @@ pub const TABLES: &[Table] = &[
         cols: &[
             "show_id", "space_id", "external_id", "title", "date", "start_time", "end_time",
             "speakers", "summary", "requirements", "track", "record", "notes", "deck_expected",
+            "cut_start", "cut_end", "cut_note",
         ],
         by_show: true,
         order: "date, start_time, space_id",
@@ -110,6 +111,18 @@ pub const TABLES: &[Table] = &[
         cols: &["label", "note"],
         by_show: true,
         order: "id DESC",
+    },
+    Table {
+        name: "graphics",
+        cols: &["role", "space_id", "session_id", "name", "note"],
+        by_show: true,
+        order: "role, space_id, name, id",
+    },
+    Table {
+        name: "layouts",
+        cols: &["show_id", "name", "width", "height", "fps", "layers", "options", "enabled"],
+        by_show: true,
+        order: "id",
     },
 ];
 
@@ -296,6 +309,27 @@ CREATE INDEX outputs_asset ON outputs(asset_id);
 CREATE INDEX outputs_session ON outputs(session_id);
 "#;
 
+/// Version 8: where each talk starts and ends, the show's graphics, and the layouts
+/// finished sessions are built to.
+const SCHEMA_8: &str = r#"
+ALTER TABLE sessions ADD COLUMN bounds TEXT;
+ALTER TABLE sessions ADD COLUMN cut_start TEXT;
+ALTER TABLE sessions ADD COLUMN cut_end TEXT;
+ALTER TABLE sessions ADD COLUMN cut_note TEXT;
+CREATE TABLE graphics (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'other',
+  space_id INTEGER REFERENCES spaces(id) ON DELETE SET NULL,
+  session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+  name TEXT NOT NULL, path TEXT NOT NULL, width INTEGER, height INTEGER, duration REAL,
+  note TEXT DEFAULT '', at TEXT);
+CREATE INDEX graphics_show ON graphics(show_id, role);
+CREATE TABLE layouts (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, width INTEGER NOT NULL DEFAULT 1920, height INTEGER NOT NULL DEFAULT 1080,
+  fps REAL NOT NULL DEFAULT 25, layers TEXT, options TEXT, enabled INTEGER NOT NULL DEFAULT 1);
+"#;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
@@ -320,6 +354,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 7 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_7} PRAGMA user_version=7; COMMIT;"))?;
+    }
+    if v < 8 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_8} PRAGMA user_version=8; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

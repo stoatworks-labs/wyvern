@@ -143,15 +143,49 @@ pub fn find(hay: &[f32], needle: &[f32], rate: u32) -> Option<(usize, f64)> {
     Some((k, best as f64 / (*p as f64 + 1e-12)))
 }
 
-/// Loudness of each second of a stretch of samples, in dB below full scale.
-pub fn per_second_db(x: &[f32], rate: u32) -> Vec<f64> {
-    x.chunks(rate as usize)
-        .filter(|c| c.len() == rate as usize)
-        .map(|c| {
-            let ms = c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / c.len() as f64;
-            20.0 * (ms.sqrt() + 1e-9).log10()
-        })
-        .collect()
+/// How loud one second of 16-bit samples is, in dB below full scale. Digital silence
+/// comes out at -150.
+pub fn second_db(x: &[i16]) -> f32 {
+    let ms = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len().max(1) as f64;
+    (20.0 * (ms.sqrt() + 1e-3).log10() - 90.3) as f32
+}
+
+/// The loudness of each whole second of a file's first audio stream, folded to one
+/// channel. The sound is read as it comes, so a long recording costs no memory.
+pub fn levels(path: &Path, tick: &mut dyn FnMut(usize) -> bool) -> Result<Vec<f32>> {
+    use std::io::Read;
+    const RATE: usize = 8000;
+    let mut child = crate::tool_cmd("ffmpeg")?
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no output from ffmpeg"))?;
+    let (mut buf, mut have, mut lv) = (vec![0u8; RATE * 2], 0usize, Vec::new());
+    loop {
+        let n = out.read(&mut buf[have..])?;
+        if n == 0 {
+            break;
+        }
+        have += n;
+        if have == buf.len() {
+            let x: Vec<i16> = buf.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            lv.push(second_db(&x));
+            have = 0;
+            if lv.len() % 60 == 0 && !tick(lv.len()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("stopped"));
+            }
+        }
+    }
+    let _ = child.wait();
+    if lv.is_empty() {
+        return Err(anyhow!("{} has no sound that could be read", path.display()));
+    }
+    Ok(lv)
 }
 
 #[cfg(test)]
@@ -212,11 +246,8 @@ mod tests {
 
     #[test]
     fn seconds_are_measured_in_db() {
-        let mut x = vec![0.5f32; 4000];
-        x.extend(vec![0.0f32; 4000]);
-        x.extend(vec![0.25f32; 100]);
-        let db = per_second_db(&x, 4000);
-        assert_eq!(db.len(), 2);
-        assert!((db[0] + 6.02).abs() < 0.01 && db[1] < -170.0);
+        assert!((second_db(&[16384i16; 8000]) + 6.02).abs() < 0.02);
+        assert!((second_db(&[33i16; 8000]) + 59.9).abs() < 0.1);
+        assert!(second_db(&[0i16; 8000]) < -149.0);
     }
 }

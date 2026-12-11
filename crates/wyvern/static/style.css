@@ -93,3 +93,26 @@ td .sub { color: var(--dim); font-size: 12px; word-break: break-all; }
 .framedraw .fbox { position: absolute; border: 1px solid var(--info); background: rgba(90,162,229,.16); color: var(--text); font-size: 11px; padding: 2px 4px; overflow: hidden; box-sizing: border-box; }
 .framedraw .fbox.camera { border-color: var(--accent); background: rgba(224,162,58,.16); }
 .framedraw .fbox.art { border-color: var(--dim); background: rgba(154,163,178,.12); }
+.artthumb { width: 96px; height: 54px; object-fit: contain; border-radius: 4px; display: block;
+  background: repeating-conic-gradient(#2a2a30 0% 25%, #1c1c20 0% 50%) 0 0 / 12px 12px; }
+.artbig { grid-column: 1 / -1; width: 100%; max-height: 300px; object-fit: contain; border-radius: 6px;
+  background: repeating-conic-gradient(#2a2a30 0% 25%, #1c1c20 0% 50%) 0 0 / 16px 16px; }
+.tile.click { cursor: pointer; } .tile.on { border-color: var(--accent); }
+
+.player { width: 100%; max-height: 62vh; background: #000; border-radius: 6px; }
+.previewbox { min-height: 120px; display: flex; align-items: center; justify-content: center; background: var(--panel2, #0002); border-radius: 6px; margin-bottom: 10px; }
+.previewimg { width: 100%; border-radius: 6px; display: block; }
+a.btn { display: inline-block; text-decoration: none; }
+span.bad { color: var(--bad); } div.warn { color: var(--warn); }
+.fbox.art, .fbox.programme, .fbox.colour { border-style: dashed; }
+
+.rag { display: inline-block; width: 11px; height: 11px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; background: var(--line); flex: none; }
+.rag.good { background: var(--good); } .rag.warn { background: var(--warn); } .rag.bad { background: var(--bad); }
+.boardwrap { overflow-x: auto; }
+table.board td.ragcell { max-width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.board td.ragcell .sub { display: inline; }
+th.sortable { cursor: pointer; user-select: none; } th.sortable.on { color: var(--text); }
+.detail { max-height: 68vh; overflow-y: auto; min-width: min(760px, 80vw); }
+.dsec { border-top: 1px solid var(--line); padding: 8px 0; display: flex; flex-direction: column; gap: 6px; }
+.dsec .snap { max-width: 100%; border-radius: 4px; }
+table.board td:nth-child(4) { min-width: 230px; }

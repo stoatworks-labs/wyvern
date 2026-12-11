@@ -4,6 +4,7 @@
 //! strand is `decks`, `pptx`, `deckcheck`, `fonts` and `deckmedia`. `jobs` drives both.
 
 mod api;
+mod board;
 mod colour;
 mod colourapi;
 mod colourscan;
@@ -18,15 +19,18 @@ mod dsp;
 mod finish;
 mod finishapi;
 mod fonts;
+mod graphics;
 mod inspect;
 mod jobs;
 mod pptx;
 mod probe;
+mod render;
 mod scheme;
 mod sort;
 mod soundfix;
 mod storage;
 mod sync;
+mod talks;
 mod transcode;
 #[cfg(feature = "tray")]
 mod tray;

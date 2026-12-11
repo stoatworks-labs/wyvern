@@ -240,6 +240,36 @@ what is made goes beside them, in the show folder.
    hiss taken off, quiet and loud speakers evened out, brought to one loudness under a
    true-peak ceiling. Both are WAV files of the recording's own length, so they drop into
    an edit where its sound is. A recording with no dropouts gets no repaired file.
+4. **Graphics** — the artwork that goes over, under and around the pictures. Read a
+   folder of it: each file is given a role from its folder and name (overlay, title
+   card, background, header, footer, holding slide), a space where a folder names one,
+   and a session where its name names a speaker or where it is numbered in the day's
+   running order. Where a name and a number disagree the name wins, and says so.
+5. **Talks** — where each talk really starts and ends, from the programme's sound: the
+   level of every second, and the main block of continuous sound around the session's
+   slot, with pauses bridged. Break music is kept out by the holding slides: while the
+   slide box shows one, that second is not the talk. An edge that falls at the very
+   start or end of a recording is marked, because sound cannot tell a speaker from
+   walk-in music there. A start or end set by hand wins, with its reason kept.
+6. **Outputs** — a finished session built from its parts. A layout is a list of layers,
+   bottom to top: a colour, artwork (background, overlay, header, footer), the camera in
+   one box, the slides in another, the programme. A new layout starts from the show's
+   boxes. For each session the camera and slide recordings are taken where their sound
+   placed them on the day's clock (or, where there is none, that box of the programme
+   picture is used instead), cut to the talk with a few seconds either side, laid under
+   the session's own artwork, given a title card ahead and the voice track beneath, and
+   written by one ffmpeg command. Where the recorder was restarted mid-talk the files
+   are joined with black for what is missing. Black flashes that inspection found in
+   the slide box are hidden by holding the last good frame. *Look* builds one frame of
+   a session, to set a layout up without waiting for a whole one.
+7. **Deliverables** — every session against everything it needs: programme recording,
+   what inspection found inside the talk, camera and slide recordings, repaired sound,
+   voice track, the talk's start and end, artwork, each finished output. A cell is
+   green (there, nothing found), amber (there, but look), red (missing or failed) or
+   grey (not expected, or not done yet), and the row takes its worst. Sort by any
+   column, search, filter by day, space or colour, download the table as CSV. Click a
+   session for the recordings, findings (with their pictures) and files behind each
+   colour; recordings and finished files play in the page.
 
 ### How finishing was checked
 
@@ -266,6 +296,18 @@ originals only read.
   figure in six of the seven, and 0.4 dB from it in the seventh, where the job measured
   one channel and Wyvern folds two. Every track came out between -17.0 and -17.3 LUFS
   with a true peak of -1.3 to -1.5 dBFS and a loudness range of 5 to 8 LU.
+- **Graphics**: the job's 91 overlays and 91 title cards were each placed on a session,
+  166 by speaker name and running-order number together and 16 by number alone; its
+  four holding slides were told apart from them.
+- **Talks**: all 43 programme recordings of the first day, 39 sessions in the job's own
+  list. 36 came out the same to the second with the same edges, one within two seconds;
+  the other two are the sessions the job had set by hand, where the sound alone gives
+  what it gave the job. Listening to 43 recordings and looking for holding slides took
+  seven minutes.
+- **Outputs**: one 39-minute session built whole from a camera recording placed by its
+  sound, the slide box of the programme, the speaker's overlay and title card and the
+  voice track: 58,100 frames in ten minutes, the length asked for to the frame, sound at
+  -17.4 LUFS. Its frames were looked at, not compared with the job's own export.
 
 ## Layout
 
@@ -290,6 +332,10 @@ crates/wyvern/src
   dsp.rs        sound as samples: decoding, FFT, cross-correlation
   sync.rs       placing a recording by its sound
   soundfix.rs   dropout repair, voice track
+  graphics.rs   artwork: roles, and which session each piece is for
+  talks.rs      where each talk starts and ends
+  render.rs     layouts, and building a session from its parts
+  board.rs      what there is for each session: the Deliverables table
   finishapi.rs  HTTP API for finishing
   decks.rs      intake, matching, versions, delivery  (presentation)
   pptx.rs       reading .pptx files, notes sidecar
@@ -301,6 +347,12 @@ crates/wyvern/static   the UI (plain JS, no build step)
 ```
 
 ## Known gaps
+
+- Finishing, outputs: a layer's colour conversion can be set through the API but not yet
+  on the page. Title cards are supplied pictures: text is not drawn. A mono voice track
+  goes to both sides 3 dB down, so the file measures what the voice track did.
+- Finishing, talks: the job this was checked against also moved a start to clear a
+  wrong overlay left up from the session before. That is not done: set it by hand.
 
 - Presentation: reading and optimising were tested on decks saved by PowerPoint for Mac
   and exported from Canva. Two optimised copies were opened in PowerPoint for Mac: both

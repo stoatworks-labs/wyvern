@@ -2,12 +2,15 @@
 
 use crate::api::{R, S};
 use crate::db::{self, i, s};
-use crate::{finish, jobs, sync, Ctx};
+use crate::{finish, graphics, jobs, render, storage, sync, talks, Ctx};
 use anyhow::anyhow;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,6 +20,220 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/finish/boxes", post(boxes))
         .route("/api/shows/{id}/finish/sync", get(sync_list).post(sync_all))
         .route("/api/shows/{id}/finish/sound", get(sound_list).post(sound_all))
+        .route("/api/shows/{id}/finish/talks", get(talks_list).post(talks_find))
+        .route("/api/shows/{id}/graphics", get(graphics_list))
+        .route("/api/shows/{id}/graphics/scan", post(graphics_scan))
+        .route("/api/graphics/{id}", axum::routing::put(graphics_set))
+        .route("/api/graphics/{id}/image", get(graphics_image))
+        .route("/api/shows/{id}/layouts", get(layouts_list))
+        .route("/api/shows/{id}/layouts/start", post(layout_start))
+        .route("/api/layouts/{id}/plan", get(layout_plan))
+        .route("/api/layouts/{id}/preview", get(layout_preview))
+        .route("/api/shows/{id}/render", post(render_queue))
+        .route("/api/outputs/{id}/file", get(output_file))
+        .route("/api/outputs/{id}", axum::routing::delete(output_forget))
+        .route("/api/assets/{id}/file", get(asset_file))
+        .route("/api/shows/{id}/deliverables", get(deliverables))
+}
+
+/// A file, or the part of it a player asked for.
+pub async fn serve(path: PathBuf, headers: &HeaderMap) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "edl" | "txt" | "csv" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes=")).and_then(|v| {
+        let (a, b) = v.split_once('-')?;
+        match (a.trim().parse::<u64>().ok(), b.trim().parse::<u64>().ok()) {
+            (Some(a), b) => Some((a, b.unwrap_or(u64::MAX))),
+            // the last so many bytes
+            (None, Some(n)) => Some((size.saturating_sub(n), u64::MAX)),
+            _ => None,
+        }
+    });
+    let (from, len, part) = match range {
+        Some((a, b)) if a < size && b >= a => (a, b.min(size - 1) - a + 1, true),
+        Some(_) => return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{size}"))]).into_response(),
+        None => (0, size, false),
+    };
+    if file.seek(std::io::SeekFrom::Start(from)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    // read a little at a time, as fast as it is taken
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(4);
+    tokio::spawn(async move {
+        let mut left = len;
+        while left > 0 {
+            let mut buf = vec![0u8; left.min(256 << 10) as usize];
+            match file.read_exact(&mut buf).await {
+                Ok(_) => {
+                    left -= buf.len() as u64;
+                    if tx.send(Ok(buf.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let mut res = Response::new(axum::body::Body::from_stream(Chunks(rx)));
+    let hd = res.headers_mut();
+    let val = |v: String| header::HeaderValue::from_str(&v).unwrap_or(header::HeaderValue::from_static(""));
+    hd.insert(header::ACCEPT_RANGES, val("bytes".into()));
+    hd.insert(header::CONTENT_TYPE, val(mime.into()));
+    hd.insert(header::CONTENT_LENGTH, val(len.to_string()));
+    if part {
+        hd.insert(header::CONTENT_RANGE, val(format!("bytes {from}-{}/{size}", from + len - 1)));
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    res
+}
+
+/// Pieces of a file as they are read.
+struct Chunks(tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>);
+
+impl futures_core::Stream for Chunks {
+    type Item = std::io::Result<axum::body::Bytes>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+async fn output_file(State(c): S, Path(id): Path<i64>, headers: HeaderMap) -> Response {
+    let path = match db::one(&c.db(), "SELECT path FROM outputs WHERE id=? AND status='done'", &[json!(id)]) {
+        Ok(Some(o)) => PathBuf::from(s(&o, "path")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    serve(path, &headers).await
+}
+
+/// Forget something that was made. Its file stays where it is.
+async fn output_forget(State(c): S, Path(id): Path<i64>) -> R {
+    db::exec(&c.db(), "DELETE FROM outputs WHERE id=?", &[json!(id)])?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn asset_file(State(c): S, Path(id): Path<i64>, headers: HeaderMap) -> Response {
+    let path = {
+        let conn = c.db();
+        match db::one(&conn, "SELECT * FROM assets WHERE id=?", &[json!(id)]) {
+            Ok(Some(a)) => storage::readable(&conn, &a).ok().flatten(),
+            _ => None,
+        }
+    };
+    match path {
+        Some(p) => serve(p, &headers).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// What there is for each session: the table behind the Deliverables page.
+async fn deliverables(State(c): S, Path(id): Path<i64>) -> R {
+    Ok(Json(crate::board::build(&c.db(), id)?))
+}
+
+/// The show's layouts, each with its options filled in, and what has been built.
+async fn layouts_list(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let mut rows = db::q(&conn, "SELECT * FROM layouts WHERE show_id=? ORDER BY id", &[json!(id)])?;
+    for r in rows.iter_mut() {
+        r["all_options"] = render::options(r);
+    }
+    let built = db::q(&conn, "SELECT id, session_id, label, path, status, error, detail, at FROM outputs WHERE show_id=? AND kind='render' ORDER BY id", &[json!(id)])?;
+    let sessions = db::q(&conn, "SELECT id, space_id, title, speakers, date, start_time, end_time, bounds, cut_start, cut_end FROM sessions WHERE show_id=? AND space_id IS NOT NULL AND IFNULL(date,'')<>'' ORDER BY date, start_time, space_id, id", &[json!(id)])?;
+    let sessions: Vec<Value> = sessions.into_iter().map(|mut se| {
+        se["cut"] = match talks::cut_of(&se) { Some((a, b, _, _)) => json!({"start": a, "end": b}), None => Value::Null };
+        se.as_object_mut().map(|m| m.remove("bounds"));
+        se
+    }).collect();
+    Ok(Json(json!({"layouts": rows, "built": built, "sessions": sessions, "defaults": render::default_options()})))
+}
+
+/// A new layout made from the show's boxes: the camera and the slides in theirs, under
+/// the show's artwork.
+async fn layout_start(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let st = finish::settings(&show);
+    let name = Some(s(&body, "name")).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Finished session".into());
+    let new = db::insert(&conn, "INSERT INTO layouts (show_id, name, width, height, fps, layers, options) VALUES (?,?,?,?,?,?,?)",
+                         &[json!(id), json!(name), st["frame"][0].clone(), st["frame"][1].clone(), json!(25), render::starting_layers(&show), json!({})])?;
+    Ok(Json(db::must(&conn, "SELECT * FROM layouts WHERE id=?", &[json!(new)], "layout")?))
+}
+
+fn layout_and(c: &Ctx, layout_id: i64, q: &HashMap<String, String>) -> anyhow::Result<(Value, Value, Value)> {
+    let conn = c.db();
+    let layout = db::must(&conn, "SELECT * FROM layouts WHERE id=?", &[json!(layout_id)], "layout")?;
+    let session = db::must(&conn, "SELECT * FROM sessions WHERE id=?", &[json!(q.get("session").and_then(|v| v.parse::<i64>().ok()))], "session")?;
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[layout["show_id"].clone()], "show")?;
+    Ok((show, session, layout))
+}
+
+/// What a session would be built from in a layout, without building it.
+async fn layout_plan(State(c): S, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> R {
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let (show, session, layout) = layout_and(&c, id, &q)?;
+        let p = render::plan(&c, &show, &session, &layout, None)?;
+        Ok(json!({"seconds": p.spec.seconds, "from": talks::hms(p.t0.round() as i64), "card": p.spec.card.as_ref().map(|c| c.1), "parts": p.parts, "notes": p.notes}))
+    })
+    .await??;
+    Ok(Json(res))
+}
+
+/// One frame of a session in a layout.
+async fn layout_preview(State(c): S, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let at = q.get("at").and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
+    let Some(session) = q.get("session").and_then(|v| v.parse::<i64>().ok()) else { return StatusCode::BAD_REQUEST.into_response() };
+    match tokio::task::spawn_blocking(move || render::preview(&c, id, session, at)).await {
+        Ok(Ok(b)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-cache")], b).into_response(),
+        Ok(Err(e)) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Queue sessions to be built to a layout: those named, or every session whose talk
+/// has a start and an end and that has not been built to it yet.
+async fn render_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let layout = db::must(&conn, "SELECT * FROM layouts WHERE id=? AND show_id=?", &[body["layout_id"].clone(), json!(id)], "layout")?;
+    let named: Option<Vec<i64>> = body["session_ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect());
+    let again = body["again"].as_bool().unwrap_or(false);
+    let built = db::q(&conn, "SELECT session_id, status FROM outputs WHERE show_id=? AND kind='render' AND label=?", &[json!(id), layout["name"].clone()])?;
+    let mut n = 0;
+    for se in db::q(&conn, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL ORDER BY date, start_time, id", &[json!(id)])? {
+        let sid = i(&se, "id").unwrap_or(0);
+        match &named {
+            Some(ids) => {
+                if !ids.contains(&sid) {
+                    continue;
+                }
+            }
+            None => {
+                let done = built.iter().any(|b| b["session_id"].as_i64() == Some(sid) && matches!(s(b, "status").as_str(), "done" | "queued" | "running"));
+                if talks::cut_of(&se).is_none() || (done && !again) {
+                    continue;
+                }
+            }
+        }
+        render::queue(&conn, id, &se, &layout)?;
+        n += 1;
+    }
+    Ok(Json(json!({"queued": n})))
 }
 
 /// What has been made from recordings and for sessions, keyed by "kind:asset" or
@@ -118,6 +335,92 @@ async fn sound_all(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) ->
         n += 1;
     }
     Ok(Json(json!({"queued": n})))
+}
+
+/// Every session with a space and a time, with where its talk was found and what has
+/// been set by hand.
+async fn talks_list(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let mut rows = db::q(
+        &conn,
+        "SELECT id, space_id, external_id, title, speakers, date, start_time, end_time, bounds, cut_start, cut_end, cut_note FROM sessions
+         WHERE show_id=? AND space_id IS NOT NULL AND IFNULL(date,'')<>'' ORDER BY date, start_time, space_id, id",
+        &[json!(id)],
+    )?;
+    for r in rows.iter_mut() {
+        r["cut"] = match talks::cut_of(r) {
+            Some((a, b, how_a, how_b)) => json!({"start": a, "end": b, "start_edge": how_a, "end_edge": how_b}),
+            None => Value::Null,
+        };
+    }
+    let holding = db::q(&conn, "SELECT id FROM graphics WHERE show_id=? AND role='holding'", &[json!(id)])?.len();
+    Ok(Json(json!({"sessions": rows, "settings": finish::settings(&show)["talks"], "holding_slides": holding})))
+}
+
+async fn talks_find(State(c): S, Path(id): Path<i64>) -> R {
+    let job = jobs::enqueue(&c.db(), "talks", id, None, None, Some(id), "find where each talk starts and ends")?;
+    Ok(Json(json!({"job": job})))
+}
+
+async fn graphics_list(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let rows = db::q(&conn, "SELECT * FROM graphics WHERE show_id=? ORDER BY role, space_id, name, id", &[json!(id)])?;
+    Ok(Json(json!({"graphics": rows, "roles": graphics::ROLES.iter().map(|r| json!([r.0, r.1])).collect::<Vec<_>>()})))
+}
+
+/// Read a folder of artwork into the show.
+async fn graphics_scan(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let folder = PathBuf::from(s(&body, "path"));
+    let role = Some(s(&body, "role")).filter(|r| !r.is_empty());
+    let res = tokio::task::spawn_blocking(move || graphics::scan(&c.db(), id, &folder, role.as_deref())).await??;
+    Ok(Json(res))
+}
+
+/// Set a piece of artwork's role, space or session by hand: it then keeps them when its
+/// folder is read again.
+async fn graphics_set(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let g = db::must(&conn, "SELECT * FROM graphics WHERE id=?", &[json!(id)], "artwork")?;
+    let pick = |k: &str| if body.get(k).is_some() { body[k].clone() } else { g[k].clone() };
+    let role = pick("role");
+    if !graphics::ROLES.iter().any(|r| Some(r.0) == role.as_str()) {
+        return Err(anyhow!("{role} is not a role").into());
+    }
+    db::exec(&conn, "UPDATE graphics SET role=?, space_id=?, session_id=?, note='set by hand' WHERE id=?", &[role, pick("space_id"), pick("session_id"), json!(id)])?;
+    Ok(Json(db::must(&conn, "SELECT * FROM graphics WHERE id=?", &[json!(id)], "artwork")?))
+}
+
+/// A piece of artwork as a picture the page can show: a still as it is, the first frame
+/// of a moving one.
+async fn graphics_image(State(c): S, Path(id): Path<i64>) -> Response {
+    let path = match db::one(&c.db(), "SELECT path FROM graphics WHERE id=?", &[json!(id)]) {
+        Ok(Some(g)) => PathBuf::from(s(&g, "path")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "",
+    };
+    if !mime.is_empty() {
+        return match tokio::fs::read(&path).await {
+            Ok(b) => ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "max-age=60")], b).into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    let shot = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let out = crate::tool_cmd("ffmpeg")?.args(["-v", "error", "-i"]).arg(&path).args(["-frames:v", "1", "-vf", "scale=960:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-"]).output()?;
+        Ok(out.stdout)
+    })
+    .await;
+    match shot {
+        Ok(Ok(b)) if !b.is_empty() => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=60")], b).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Queue every recording that has not been placed yet (`again`: all of them).

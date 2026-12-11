@@ -1,7 +1,9 @@
 'use strict';
 // Finishing: what is done to recordings once they are safe.
-NAV.splice(2, 0, ['Finishing', [['finishing', 'Set-up'], ['bysound', 'Place by sound'], ['sound', 'Sound']]]);
-LIVE_PAGES.push('bysound', 'sound');
+NAV.splice(2, 0, ['Finishing', [['finishing', 'Set-up'], ['graphics', 'Graphics'], ['bysound', 'Place by sound'], ['sound', 'Sound'], ['talks', 'Talks'], ['outputs', 'Outputs']]]);
+LIVE_PAGES.push('bysound', 'sound', 'talks', 'outputs');
+NAV[0][1].splice(1, 0, ['deliverables', 'Deliverables']);
+LIVE_PAGES.push('deliverables');
 
 const finishSave = (changes, msg) => guard(async () => { await api('PUT', `/api/shows/${S.show.id}/finish`, changes); toast(msg || 'Saved'); render(); })();
 
@@ -109,5 +111,255 @@ PAGES.sound = async () => {
       : h('div', { class: 'card dimtext' }, 'No programme recordings in the show yet.'),
     h('p', { class: 'dimtext' }, `A dropout is ${st.dropouts.min_ms} to ${st.dropouts.max_ms} ms of digital silence with sound right before and after it and no other silence within two seconds, or a hole of the fault's own length that falls on the steady rhythm the fault recurs at. Muted microphones and gated pauses are left alone. The voice track is made from the repaired sound where there is some. Files go to ${st.sound_folder} in the show folder.`),
     h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => queue('soundfix', true) }, 'Repair them all again'), h('button', { class: 'small', onclick: () => queue('voice', true) }, 'Make all voice tracks again')),
+  ];
+};
+
+// ------------------------------------------------------------------ where each talk starts and ends
+const sodTime = (t) => (t == null ? '' : [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60].map((x) => String(x).padStart(2, '0')).join(':'));
+const signed = (n) => (n > 0 ? '+' : n < 0 ? '−' : '±') + dur(Math.abs(n));
+const edgeBadge = (e) => (e === 'clean' ? badge('clean', 'good') : e === 'set by hand' ? badge('set by hand', 'info') : e ? badge(e, 'warn') : null);
+PAGES.talks = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/finish/talks`), ses = r.sessions;
+  const find = guard(async () => { await api('POST', `/api/shows/${id}/finish/talks`, {}); toast('Queued'); render(); });
+  const byHand = (se) => formDialog('Start and end of ' + (se.title || 'the session'), [
+    { key: 'cut_start', label: 'Starts at', placeholder: 'HH:MM:SS', help: 'Time of day. Leave empty to use what the sound says' + (se.bounds && se.bounds.start != null ? ': ' + sodTime(se.bounds.start) + '.' : '.') },
+    { key: 'cut_end', label: 'Ends at', placeholder: 'HH:MM:SS', help: se.bounds && se.bounds.end != null ? 'The sound says ' + sodTime(se.bounds.end) + '.' : '' },
+    { key: 'cut_note', label: 'Why', placeholder: 'the programme sound stops early; taken from the camera' }],
+  se, (v) => api('PUT', '/api/t/sessions/' + se.id, v));
+  const withRec = ses.filter((x) => x.bounds), found = ses.filter((x) => x.cut), look = found.filter((x) => [x.cut.start_edge, x.cut.end_edge].includes('at recording edge'));
+  const hand = ses.filter((x) => x.cut_start || x.cut_end), none = withRec.filter((x) => !x.cut);
+  const row = (se) => {
+    const b = se.bounds || {}, c = se.cut, vs = c ? [c.start - tsod(se.start_time), c.end - tsod(se.end_time)] : null;
+    return h('tr', { class: 'click', onclick: () => byHand(se) },
+      h('td', {}, h('b', {}, se.title), h('div', { class: 'sub' }, [se.date, spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))),
+      h('td', { class: 'mono' }, `${(se.start_time || '').slice(0, 5)}–${(se.end_time || '').slice(0, 5)}`),
+      h('td', { class: 'mono' }, c ? sodTime(c.start) : '—', vs ? h('div', { class: 'sub' }, signed(vs[0])) : null),
+      h('td', { class: 'mono' }, c ? sodTime(c.end) : '—', vs ? h('div', { class: 'sub' }, signed(vs[1])) : null),
+      h('td', { class: 'mono' }, c ? dur(c.end - c.start) : ''),
+      h('td', {}, c ? [edgeBadge(c.start_edge), ' ', edgeBadge(c.end_edge)] : se.bounds ? badge('not found', 'bad') : h('span', { class: 'dimtext' }, 'no programme recording')),
+      h('td', { class: 'sub' }, [se.cut_note, b.note, (b.recording_breaks || []).length ? 'the recording breaks at ' + b.recording_breaks.map(sodTime).join(', ') : ''].filter(Boolean).join(' · ')));
+  };
+  const tsod = (t) => { const p = (t || '').split(':').map(Number); return (p[0] || 0) * 3600 + (p[1] || 0) * 60 + (p[2] || 0); };
+  return [
+    head('Talks', 'Where each talk really starts and ends, from the programme\'s sound: the main block of continuous sound around the session\'s slot, with pauses bridged and holding slides ruled out. It cannot tell a speaker from walk-in music, so an edge that falls at the very start or end of a recording is marked and wants a look. Click a session to set its start or end by hand.',
+      h('button', { class: 'primary', onclick: find }, withRec.length ? 'Find them again' : 'Find them')),
+    h('div', { class: 'tiles' }, [[ses.length, 'sessions with a space and a time'], [found.length, 'with a start and an end', found.length ? 'good' : ''], [look.length, 'at a recording\'s edge: look', look.length ? 'warn' : ''], [hand.length, 'set by hand'], [none.length, 'recorded, but no talk found', none.length ? 'bad' : '']]
+      .map(([n, l, k]) => h('div', { class: 'tile ' + (k || '') }, h('b', {}, n), h('span', {}, l)))),
+    ses.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Scheduled', 'Starts', 'Ends', 'Length', 'Edges', 'Notes'].map((t) => h('th', {}, t)))), h('tbody', {}, ses.map(row)))
+      : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
+    h('p', { class: 'dimtext' }, `A second at or below ${r.settings.quiet_db} dB is silence, as is one more than ${r.settings.rel_db} dB under the talk's own level. Pauses up to ${r.settings.bridge} s do not end a talk, and a block under ${r.settings.min_block} s is not one. A talk may start up to ${Math.round(r.settings.look_before / 60)} minutes before its slot and run ${Math.round(r.settings.look_after / 60)} past it. ${r.holding_slides ? r.holding_slides + ' holding slide(s) are known: while one is in the slide box, it is not the talk.' : 'No holding slides are known: add them under Graphics, and set the slide box under Set-up, to keep break music out of a talk.'} When a talk is cut out, ${r.settings.handle} s are kept either side.`),
+  ];
+};
+
+// ------------------------------------------------------------------ the show's artwork
+PAGES.graphics = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/graphics`), gs = r.graphics, roles = r.roles;
+  const G = S.gfx = S.gfx || { role: '', q: '' };
+  const roleName = (k) => ((roles.find((x) => x[0] === k) || [])[1] || k).split(':')[0];
+  const read = () => pickFolder('', (path) => formDialog('Read ' + path, [{ key: 'role', label: 'These are', type: 'select', options: [['', 'Tell each one from its folder and name'], ...roles.map(([k, l]) => [k, l])] }], {},
+    async (v) => { const q = await api('POST', `/api/shows/${id}/graphics/scan`, { path, role: v.role }); toast(`${q.found} found, ${q.added} new`); }));
+  const boxes = (g) => guard(async () => { const b = await api('POST', `/api/shows/${id}/finish/boxes`, { path: g.path }); await api('PUT', `/api/shows/${id}/finish`, { frame: b.frame, windows: b.windows }); closeModal(); toast(b.windows.length + ' boxes taken: see Set-up'); render(); })();
+  const edit = (g) => {
+    const f = formDialog(g.name, [
+      { key: 'role', label: 'It is', type: 'select', options: roles.map(([k, l]) => [k, l]) },
+      { key: 'space_id', label: 'For the space', type: 'select', numeric: true, options: [['', 'every space'], ...S.spaces.map((x) => [x.id, x.name])] },
+      { key: 'session_id', label: 'For the session', type: 'select', numeric: true, options: [['', 'every session'], ...S.sessions.map((x) => [x.id, sessionLabel(x)])] }],
+    g, (v) => api('PUT', '/api/graphics/' + g.id, v),
+    [g.role === 'overlay' ? h('button', { onclick: () => boxes(g) }, 'Take the boxes from it') : null,
+      h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/graphics/' + g.id); closeModal(); render(); }) }, 'Forget it')]);
+    f.grid.prepend(h('img', { src: `/api/graphics/${g.id}/image`, class: 'artbig' }), h('div', { class: 'help mono' }, g.path));
+  };
+  const q = G.q.toLowerCase();
+  const shown = gs.filter((g) => (!G.role || g.role === G.role) && (!q || [g.name, spaceName(g.space_id), g.note].join(' ').toLowerCase().includes(q)));
+  const sess = (sid) => S.sessions.find((x) => x.id === sid);
+  const search = h('input', { placeholder: 'Search', value: G.q, oninput: () => { G.q = search.value; render(); } });
+  return [
+    head('Graphics', 'The artwork that goes over, under and around the pictures, and the holding slides that stand between sessions. Read a folder of it: each file is given a role from its folder and name, a space where a folder names one, and a session where its name does or where it is numbered in the day\'s running order.',
+      h('button', { class: 'primary', onclick: read }, 'Read a folder…')),
+    h('div', { class: 'tiles' }, [['', gs.length, 'pieces of artwork'], ...roles.filter(([k]) => gs.some((g) => g.role === k)).map(([k]) => [k, gs.filter((g) => g.role === k).length, roleName(k).toLowerCase() + 's'])]
+      .map(([k, n, l]) => h('div', { class: 'tile click' + (G.role === k ? ' on' : ''), onclick: () => { G.role = k; render(); } }, h('b', {}, n), h('span', {}, l)))),
+    gs.length ? [h('div', { class: 'row' }, search, h('span', { class: 'dimtext' }, `${shown.length} shown`)),
+      h('table', {}, h('thead', {}, h('tr', {}, ['', 'Artwork', 'It is', 'For', 'Size', 'How it was placed'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, shown.slice(0, 400).map((g) => { const se = sess(g.session_id); return h('tr', { class: 'click', onclick: () => edit(g) },
+          h('td', {}, h('img', { src: `/api/graphics/${g.id}/image`, class: 'artthumb', loading: 'lazy' })),
+          h('td', {}, h('b', {}, g.name)), h('td', {}, roleName(g.role)),
+          h('td', {}, se ? [h('div', {}, se.title), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))] : g.space_id ? spaceName(g.space_id) : h('span', { class: 'dimtext' }, 'the whole show')),
+          h('td', { class: 'mono' }, g.width ? `${g.width}×${g.height}` : '', g.duration ? h('div', { class: 'sub' }, dur(g.duration)) : null),
+          h('td', { class: 'sub' }, g.note)); })))]
+      : h('div', { class: 'card dimtext' }, 'No artwork yet. Read the folder the designers sent: overlays, title cards, backgrounds, holding slides.'),
+  ];
+};
+
+// ------------------------------------------------------------------ finished sessions built from their parts
+const LAYER_KIND = { colour: 'A flat colour', art: 'Artwork', camera: 'The camera', slides: 'The slides', programme: 'The programme' };
+const ART_ROLE = [['background', 'the background'], ['overlay', 'the overlay (over the pictures)'], ['header', 'the header'], ['footer', 'the footer'], ['other', 'other artwork']];
+const FROM = [['auto', 'its own recording where there is one, else its box of the programme'], ['iso', 'its own recording only'], ['programme', 'its box of the programme only']];
+const FIT = [['cover', 'fill the box, trimming what does not fit'], ['contain', 'all of it inside the box'], ['stretch', 'stretched to the box']];
+function layerWords(l, lay) {
+  const where = l.box ? `${l.box[2]}×${l.box[3]} at ${l.box[0]}, ${l.box[1]}` : l.kind === 'art' && l.role === 'header' ? 'along the top' : l.kind === 'art' && l.role === 'footer' ? 'along the bottom' : 'the whole picture';
+  if (l.kind === 'colour') return ['A flat colour', l.colour || '#000000', 'the whole picture'];
+  if (l.kind === 'art') return ['Artwork', (ART_ROLE.find((x) => x[0] === l.role) || [0, l.role])[1], where];
+  if (l.kind === 'programme') return ['The programme', 'the programme recording', where];
+  return [LAYER_KIND[l.kind] || l.kind, (FROM.find((x) => x[0] === (l.from || 'auto')) || [])[1] + (l.mend ? '; black flashes held over' : ''), where];
+}
+function playOutput(title, src, path, audioOnly) {
+  modal(title, [h(audioOnly ? 'audio' : 'video', { src, controls: true, autoplay: true, class: 'player' }), h('div', { class: 'help mono' }, path)],
+    [h('a', { href: src, download: (path || '').split('/').pop(), class: 'btn' }, 'Download'), h('button', { class: 'primary', onclick: closeModal }, 'Close')]);
+}
+PAGES.outputs = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/layouts`);
+  const O = S.out = S.out || { layout: null, q: '' };
+  const lay = r.layouts.find((x) => x.id === O.layout) || r.layouts[0];
+  const start = () => formDialog('New layout', [{ key: 'name', label: 'Name', placeholder: 'Finished session', help: 'It starts with the show\'s boxes (Finishing → Set-up) filled from the camera and slide recordings, under the show\'s artwork. Change it from there.' }], { name: r.layouts.length ? '' : 'Finished session' },
+    async (v) => { const n = await api('POST', `/api/shows/${id}/layouts/start`, v); O.layout = n.id; });
+  if (!lay) {
+    return [head('Outputs', 'Finished sessions built from their parts: a background, the camera in one box and the slides in another, the session\'s own artwork over them, a title card ahead and its sound beneath. Each session is cut to its talk and put together by one written-out ffmpeg command.', h('button', { class: 'primary', onclick: start }, 'New layout')),
+      h('div', { class: 'card dimtext' }, 'No layouts yet. Set the boxes of the programme picture under Set-up, read the artwork under Graphics, find the talks under Talks; then make a layout here.')];
+  }
+  const layers = lay.layers || [], opt = lay.all_options;
+  const saveLayers = (ls) => api('PUT', '/api/t/layouts/' + lay.id, { layers: ls });
+  const NUM = (k, label, help) => ({ key: k, label, type: 'number', help });
+  const BOXF = (need) => [NUM('x', 'Left'), NUM('y', 'Top'), NUM('w', 'Width'), NUM('h', 'Height', `In pixels of the ${lay.width}×${lay.height} picture.` + (need ? '' : ' Leave all four empty for its usual place.'))];
+  const fieldsFor = (kind) => kind === 'colour' ? [{ key: 'colour', label: 'Colour', placeholder: '#000000' }]
+    : kind === 'art' ? [{ key: 'role', label: 'Which artwork', type: 'select', options: ART_ROLE, help: 'The session\'s own where it has one, else its space\'s, else the show\'s: see Graphics.' }, ...BOXF(false), { key: 'fit', label: 'Fitted', type: 'select', options: [['', 'as usual'], ...FIT] }]
+      : kind === 'programme' ? [...BOXF(false), { key: 'fit', label: 'Fitted', type: 'select', options: FIT }]
+        : [{ key: 'from', label: 'Taken from', type: 'select', options: FROM }, ...BOXF(true), { key: 'fit', label: 'Fitted', type: 'select', options: FIT },
+          ...(kind === 'slides' ? [{ key: 'mend', label: 'Hold the last good frame over the black flashes that inspection found (when taken from the programme)', type: 'check' }] : [])];
+  const editLayer = (l, k) => {
+    const init = { ...l, x: l.box ? l.box[0] : '', y: l.box ? l.box[1] : '', w: l.box ? l.box[2] : '', h: l.box ? l.box[3] : '' };
+    formDialog(k == null ? 'Add: ' + LAYER_KIND[l.kind].toLowerCase() : LAYER_KIND[l.kind], fieldsFor(l.kind), init, (v) => {
+      const n = { kind: l.kind };
+      for (const f of ['colour', 'role', 'from', 'fit']) if (v[f]) n[f] = v[f];
+      if (v.mend) n.mend = true;
+      if ([v.x, v.y, v.w, v.h].every((q) => q !== '' && q != null && !Number.isNaN(Number(q)))) n.box = [v.x, v.y, v.w, v.h].map(Number);
+      return saveLayers(k == null ? [...layers, n] : layers.map((o, i) => (i === k ? n : o)));
+    }, k == null ? null : h('button', { class: 'danger', onclick: guard(async () => { await saveLayers(layers.filter((_o, i) => i !== k)); closeModal(); render(); }) }, 'Remove'));
+  };
+  const move = (k, d) => guard(async (e) => { e.stopPropagation(); const ls = layers.slice(); [ls[k], ls[k + d]] = [ls[k + d], ls[k]]; await saveLayers(ls); render(); });
+  const settings = () => formDialog('Layout', [
+    { key: 'name', label: 'Name' }, NUM('width', 'Width'), NUM('height', 'Height'), NUM('fps', 'Frames a second'),
+    { key: 'audio', label: 'Sound', type: 'select', options: [['voice', 'the voice track; else the repaired sound; else the recording\'s own'], ['repaired', 'the repaired sound; else the recording\'s own'], ['programme', 'the recording\'s own']] },
+    NUM('card_seconds', 'Title card, seconds', 'The session\'s title card (Graphics) ahead of the talk. 0: none.'), NUM('fade', 'Fade at each end, seconds'),
+    NUM('handle', 'Kept either side of the talk, seconds', 'Empty: the show\'s own setting.'),
+    { key: 'folder', label: 'Folder', help: 'Under the show\'s storage. {layout} {daynum} {date} {space} {space_code}' }, { key: 'file', label: 'File name', help: '{start} {space_code} {speakers} {title} {session}' },
+    { key: 'args', label: 'ffmpeg output options', type: 'textarea' }, { key: 'ext', label: 'File type' }],
+  { ...opt, file: opt.name, name: lay.name, width: lay.width, height: lay.height, fps: lay.fps, handle: opt.handle == null ? '' : opt.handle },
+  (v) => api('PUT', '/api/t/layouts/' + lay.id, { name: v.name, width: Number(v.width) || 1920, height: Number(v.height) || 1080, fps: Number(v.fps) || 25,
+    options: { audio: v.audio, card_seconds: Number(v.card_seconds) || 0, fade: Number(v.fade) || 0, handle: v.handle === '' || v.handle == null ? null : Number(v.handle), folder: v.folder, name: v.file, args: v.args, ext: v.ext } }),
+  h('button', { class: 'danger', onclick: () => confirmDialog('Remove this layout?', 'The files already built stay where they are.', 'Remove', async () => { await api('DELETE', '/api/t/layouts/' + lay.id); O.layout = null; }) }, 'Remove'));
+  const look = (se) => {
+    const pic = h('div', { class: 'previewbox dimtext' }, 'Building one frame…'), words = h('div', { class: 'sub' });
+    const at = h('input', { type: 'number', value: 60, style: 'width:90px' });
+    const show = guard(async () => {
+      fill(pic, 'Building one frame…');
+      const q = await fetch(`/api/layouts/${lay.id}/preview?session=${se.id}&at=${Number(at.value) || 0}`);
+      if (!q.ok) { fill(pic, h('span', { class: 'bad' }, await q.text())); return; }
+      fill(pic, h('img', { src: URL.createObjectURL(await q.blob()), class: 'previewimg' }));
+    });
+    modal(`${se.title}: a look`, [pic, h('div', { class: 'row' }, 'Seconds into the talk', at, h('button', { onclick: show }, 'Show')), words], h('button', { class: 'primary', onclick: closeModal }, 'Close'));
+    show();
+    guard(async () => {
+      const p = await get(`/api/layouts/${lay.id}/plan?session=${se.id}`);
+      fill(words, h('p', {}, `From ${p.from} for ${dur(p.seconds)}${p.card ? `, after ${p.card} s of title card` : ''}.`),
+        p.parts.map((x) => h('div', {}, h('b', {}, x.kind === 'sound' ? 'Sound' : x.kind === 'art' ? 'Artwork (' + x.role + ')' : LAYER_KIND[x.kind] || x.kind), ': ', x.kind === 'sound' ? (x.from.join(', ') || 'none') : x.kind === 'art' ? x.from : `${x.from}: ${(x.files || []).join(', ') || 'nothing'}${x.black_flashes_held ? `; ${x.black_flashes_held} black flash(es) held over` : ''}`)),
+        p.notes.map((n) => h('div', { class: 'warn' }, n)));
+    })();
+  };
+  const build = (ids, again) => guard(async () => { const q = await api('POST', `/api/shows/${id}/render`, { layout_id: lay.id, session_ids: ids, again }); toast(q.queued + ' queued'); render(); });
+  const built = r.built.filter((b) => (b.detail || {}).layout_id === lay.id), of = (sid) => built.find((b) => b.session_id === sid);
+  const q = O.q.toLowerCase();
+  const ses = r.sessions.filter((se) => !q || [se.title, se.speakers, spaceName(se.space_id), se.date].join(' ').toLowerCase().includes(q));
+  const ready = r.sessions.filter((se) => se.cut), done = built.filter((b) => b.status === 'done'), bad = built.filter((b) => b.status === 'failed');
+  const search = h('input', { placeholder: 'Search', value: O.q, oninput: () => { O.q = search.value; render(); } });
+  const boxes = layers.map((l, k) => l.box ? { x: l.box[0], y: l.box[1], w: l.box[2], h: l.box[3], content: l.kind === 'art' ? 'art' : l.kind, name: layerWords(l, lay)[0] } : null).filter(Boolean);
+  const stat = (b) => !b ? null : b.status === 'done' ? badge('built', 'good') : b.status === 'failed' ? badge('failed', 'bad') : b.status === 'running' ? badge('building', 'info') : badge(b.status, '');
+  return [
+    head('Outputs', 'Finished sessions built from their parts, bottom layer first. Each session is cut to its talk (Talks), every recording is put where its sound placed it on the day\'s clock, and one written-out ffmpeg command makes the file: the same parts give the same file.',
+      r.layouts.length > 1 ? h('select', { onchange: (e) => { O.layout = Number(e.target.value); render(); } }, r.layouts.map((x) => h('option', { value: x.id, selected: x.id === lay.id }, x.name))) : null,
+      h('button', { onclick: start }, 'New layout'), h('button', { onclick: settings }, 'Settings…'), h('button', { class: 'primary', onclick: build(null, false) }, 'Build every talk not built yet')),
+    h('div', { class: 'row', style: 'align-items:flex-start;gap:24px' },
+      frameDrawing([lay.width, lay.height], boxes),
+      h('div', { style: 'flex:1' },
+        h('table', {}, h('thead', {}, h('tr', {}, ['', 'Layer', 'What', 'Where', ''].map((t) => h('th', {}, t)))),
+          h('tbody', {}, layers.map((l, k) => { const w = layerWords(l, lay); return h('tr', { class: 'click', onclick: () => editLayer(l, k) }, h('td', { class: 'dimtext' }, k + 1), h('td', {}, h('b', {}, w[0])), h('td', {}, w[1]), h('td', { class: 'mono' }, w[2]),
+            h('td', {}, k > 0 ? h('button', { class: 'small', title: 'Lower', onclick: move(k, -1) }, '↑') : null, k < layers.length - 1 ? h('button', { class: 'small', title: 'Higher', onclick: move(k, 1) }, '↓') : null)); }))),
+        h('div', { class: 'row' }, h('span', { class: 'dimtext' }, 'Add on top:'), Object.keys(LAYER_KIND).map((k) => h('button', { class: 'small', onclick: () => editLayer({ kind: k, from: 'auto', fit: k === 'slides' ? 'contain' : 'cover' }, null) }, LAYER_KIND[k].toLowerCase()))),
+        h('p', { class: 'dimtext' }, `${lay.width}×${lay.height} at ${lay.fps} frames a second. Sound: ${opt.audio === 'voice' ? 'the voice track where there is one' : opt.audio === 'repaired' ? 'the repaired sound where there is one' : 'the recording\'s own'}. ${opt.card_seconds > 0 ? opt.card_seconds + ' s of title card ahead. ' : ''}Written to ${opt.folder}/${opt.name}.${opt.ext}`))),
+    h('div', { class: 'tiles' }, [[r.sessions.length, 'sessions'], [ready.length, 'with a talk found', ready.length ? 'good' : ''], [done.length, 'built', done.length ? 'good' : ''], [bad.length, 'failed', bad.length ? 'bad' : '']].map(([n, l, k]) => h('div', { class: 'tile ' + (k || '') }, h('b', {}, n), h('span', {}, l)))),
+    h('div', { class: 'row' }, search, h('span', { class: 'dimtext' }, `${ses.length} shown`)),
+    h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Talk', 'Built', 'Notes', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, ses.map((se) => { const b = of(se.id), d = (b || {}).detail || {};
+        return h('tr', {}, h('td', {}, h('b', {}, se.title), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))),
+          h('td', { class: 'mono' }, se.cut ? [sodTime(se.cut.start), '–', sodTime(se.cut.end), h('div', { class: 'sub' }, dur(se.cut.end - se.cut.start))] : h('span', { class: 'dimtext' }, 'not found: the slot')),
+          h('td', {}, stat(b), b && b.status === 'done' ? h('div', { class: 'sub' }, `${dur(d.seconds)} · ${bytes(d.size)}`) : null),
+          h('td', { class: 'sub' }, b && b.status === 'failed' ? h('span', { class: 'bad' }, b.error) : (d.notes || []).join(' · ')),
+          h('td', { class: 'row' }, h('button', { class: 'small', onclick: () => look(se) }, 'Look'),
+            b && b.status === 'done' ? h('button', { class: 'small', onclick: () => playOutput(se.title, `/api/outputs/${b.id}/file`, b.path) }, 'Play') : null,
+            h('button', { class: 'small', onclick: build([se.id], true) }, b ? 'Again' : 'Build'))); }))),
+  ];
+};
+
+// ------------------------------------------------------------------ what there is for each session
+const RAG = { good: 'Green', warn: 'Amber', bad: 'Red', none: 'Grey' }, RAGRANK = { bad: 3, warn: 2, good: 1, none: 0 };
+const dot = (state, title) => h('span', { class: 'rag ' + (state || 'none'), title: title || RAG[state] || '' });
+let CHECKNAMES = null;
+async function sessionDetail(row, cols) {
+  CHECKNAMES = CHECKNAMES || Object.fromEntries((await get('/api/checks')).map((c) => [c.id, c.name]));
+  const rec = (it) => h('button', { class: 'small', onclick: () => { closeModal(); openAsset(it.asset_id); } }, it.name);
+  const item = (it) => {
+    if (it.what === 'recording') return h('div', { class: 'row' }, rec(it), h('span', { class: 'sub' }, `${it.from}–${it.to}, placed ${it.placed}; ${dur(it.covers)} of the session`), h('button', { class: 'small', onclick: () => playOutput(it.name, `/api/assets/${it.asset_id}/file`, it.name) }, 'Play'));
+    if (it.what === 'finding') return h('div', {}, h('div', { class: 'row' }, badge(it.confidence, it.confidence === 'high' ? 'bad' : 'warn'), h('b', {}, CHECKNAMES[it.check] || it.check), h('span', { class: 'sub' }, `${it.at} for ${it.seconds} s${it.window ? ', in the ' + it.window + ' box' : ''}`), rec(it)),
+      it.snapshot ? h('img', { class: 'snap', src: '/api/snapshot/' + it.snapshot, title: 'before | during | after' }) : null);
+    if (it.what === 'sound') return h('div', { class: 'row' }, h('span', {}, it.of), badge(it.status, it.status === 'failed' ? 'bad' : it.status === 'done' ? 'good' : ''),
+      it.detail && it.detail.patched ? h('span', { class: 'sub' }, `${it.detail.patched.length} dropouts of ${it.detail.fault_ms} ms filled`) : null,
+      it.detail && it.detail.lufs_out != null ? h('span', { class: 'sub' }, `${lufs(it.detail.lufs_in)} in, ${lufs(it.detail.lufs_out)} out, peak ${it.detail.peak_out} dBTP`) : null,
+      it.status === 'done' ? h('button', { class: 'small', onclick: () => playOutput(baseName(it.path), `/api/outputs/${it.output_id}/file`, it.path, true) }, 'Play') : null);
+    if (it.what === 'talk') return h('div', { class: 'sub' }, it.start != null ? `Starts ${sodTime(it.start)} (${it.start_edge || 'found'}), ends ${sodTime(it.end)} (${it.end_edge || 'found'}).` : '', it.note ? ' ' + it.note : '', it.found && it.found.note ? ' ' + it.found.note : '',
+      it.found && it.found.quiet_below_db != null ? ` Silence is below ${it.found.quiet_below_db} dB.` : '');
+    if (it.what === 'artwork') return h('div', { class: 'row' }, h('img', { src: `/api/graphics/${it.graphic_id}/image`, class: 'artthumb' }), h('span', {}, it.name), h('span', { class: 'sub' }, it.role));
+    if (it.what === 'output') return h('div', {}, h('div', { class: 'row' }, badge(it.status, it.status === 'failed' ? 'bad' : it.status === 'done' ? 'good' : 'info'), it.detail && it.detail.seconds ? h('span', { class: 'sub' }, `${dur(it.detail.seconds)} · ${bytes(it.detail.size)} · ${it.at || ''}`) : null,
+      it.status === 'done' ? h('button', { class: 'small', onclick: () => playOutput(row.title, `/api/outputs/${it.output_id}/file`, it.path) }, 'Play') : null),
+    h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
+    if (it.what === 'handoff') return h('div', {}, h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).files || []).map((n) => h('div', { class: 'sub mono' }, n)), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
+    return null;
+  };
+  modal(row.title, h('div', { class: 'detail' },
+    h('p', { class: 'sub' }, [row.date, `${(row.start_time || '').slice(0, 5)}–${(row.end_time || '').slice(0, 5)}`, spaceName(row.space_id), row.speakers].filter(Boolean).join(' · '), h('br'), row.talk_found ? `The talk: ${row.from}–${row.to} (${dur(row.seconds)}).` : `The talk has not been found: judged on its slot, ${row.from}–${row.to}.`),
+    cols.map((c) => { const cell = row.cells[c.key] || { state: 'none', text: '', items: [] }; return h('div', { class: 'dsec' }, h('div', { class: 'row' }, dot(cell.state), h('b', {}, c.label), h('span', { class: 'sub' }, cell.text || (cell.state === 'none' ? 'nothing' : ''))), (cell.items || []).map(item)); })),
+  h('button', { class: 'primary', onclick: closeModal }, 'Close'));
+}
+PAGES.deliverables = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/deliverables`), cols = r.columns;
+  const B = S.board = S.board || { q: '', day: '', space: '', state: '', sort: 'when', dir: 1 };
+  const q = B.q.toLowerCase();
+  const rows = r.sessions.filter((x) => (!B.day || x.date === B.day) && (!B.space || String(x.space_id) === B.space) && (!B.state || x.state === B.state)
+    && (!q || [x.title, x.speakers, spaceName(x.space_id), x.date, ...Object.values(x.cells).map((c) => c.text)].join(' ').toLowerCase().includes(q)));
+  const key = (x) => B.sort === 'when' ? `${x.date} ${x.start_time} ${spaceName(x.space_id)}` : B.sort === 'session' ? (x.title || '').toLowerCase() : B.sort === 'space' ? spaceName(x.space_id) + x.date + x.start_time : B.sort === 'state' ? RAGRANK[x.state] : RAGRANK[(x.cells[B.sort] || {}).state || 'none'] * 1000 + ((x.cells[B.sort] || {}).text || '').length;
+  rows.sort((a, b) => { const ka = key(a), kb = key(b); return (ka < kb ? -1 : ka > kb ? 1 : 0) * B.dir || (`${a.date} ${a.start_time}` < `${b.date} ${b.start_time}` ? -1 : 1); });
+  const th = (k, label, help) => h('th', { class: 'sortable' + (B.sort === k ? ' on' : ''), title: help || '', onclick: () => { if (B.sort === k) B.dir = -B.dir; else { B.sort = k; B.dir = k === 'when' || k === 'session' || k === 'space' ? 1 : -1; } render(); } }, label, B.sort === k ? (B.dir > 0 ? ' ▲' : ' ▼') : '');
+  const sel = (k, opts) => { const s = h('select', { onchange: () => { B[k] = s.value; render(); } }, opts.map(([v, l]) => h('option', { value: v, selected: B[k] === String(v) }, l))); return s; };
+  const days = [...new Set(r.sessions.map((x) => x.date))].sort();
+  const count = (st) => r.sessions.filter((x) => x.state === st).length;
+  const search = h('input', { placeholder: 'Search sessions, speakers, findings', value: B.q, class: 'grow', oninput: () => { B.q = search.value; const p = search.selectionStart; render().then(() => { const n = document.querySelector('#boardsearch'); if (n) { n.focus(); n.setSelectionRange(p, p); } }); }, id: 'boardsearch' });
+  const csv = () => {
+    const esc = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+    const lines = [['Date', 'Start', 'End', 'Space', 'Session', 'Speakers', 'Talk from', 'Talk to', 'Overall', ...cols.flatMap((c) => [c.label, c.label + ' (detail)'])].map(esc).join(',')];
+    for (const x of rows) lines.push([x.date, x.start_time, x.end_time, spaceName(x.space_id), x.title, x.speakers, x.from, x.to, RAG[x.state], ...cols.flatMap((c) => { const cell = x.cells[c.key] || {}; return [RAG[cell.state || 'none'], cell.text || '']; })].map(esc).join(','));
+    const a = h('a', { href: URL.createObjectURL(new Blob([lines.join('\r\n')], { type: 'text/csv' })), download: `${S.show.name || 'show'} deliverables.csv` }); document.body.append(a); a.click(); a.remove();
+  };
+  return [
+    head('Deliverables', 'Every session and what there is for it. Green: there, and nothing found. Amber: there, but something wants a look. Red: missing or failed. Grey: not expected, or not done yet. Click a column to sort by it, a session to see each recording, finding and file behind its colours.',
+      h('button', { onclick: csv }, 'Download as CSV')),
+    h('div', { class: 'tiles' }, [['', r.sessions.length, 'sessions'], ['good', count('good'), 'all green'], ['warn', count('warn'), 'want a look'], ['bad', count('bad'), 'missing something']]
+      .map(([k, n, l]) => h('div', { class: 'tile click ' + (k || '') + (B.state === k ? ' on' : ''), onclick: () => { B.state = k; render(); } }, h('b', {}, n), h('span', {}, l)))),
+    h('div', { class: 'row' }, search, sel('day', [['', 'Every day'], ...days.map((d) => [d, d])]), sel('space', [['', 'Every space'], ...S.spaces.map((x) => [x.id, x.name])]),
+      sel('state', [['', 'Every colour'], ['bad', 'Red'], ['warn', 'Amber'], ['good', 'Green'], ['none', 'Grey']]), h('span', { class: 'dimtext' }, `${rows.length} shown`)),
+    r.sessions.length ? h('div', { class: 'boardwrap' }, h('table', { class: 'board' },
+      h('thead', {}, h('tr', {}, th('state', ''), th('when', 'When'), th('space', 'Space'), th('session', 'Session'), cols.map((c) => th(c.key, c.label, c.help)))),
+      h('tbody', {}, rows.map((x) => h('tr', { class: 'click', onclick: () => sessionDetail(x, cols) },
+        h('td', {}, dot(x.state)), h('td', { class: 'mono' }, x.date.slice(5), ' ', (x.start_time || '').slice(0, 5)), h('td', {}, spaceName(x.space_id)),
+        h('td', {}, h('b', {}, x.title), h('div', { class: 'sub' }, x.speakers)),
+        cols.map((c) => { const cell = x.cells[c.key] || { state: 'none', text: '' }; return h('td', { class: 'ragcell', title: cell.text }, dot(cell.state), h('span', { class: 'sub' }, cell.text)); }))))))
+      : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
   ];
 };

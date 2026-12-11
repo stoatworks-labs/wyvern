@@ -1,0 +1,310 @@
+//! What there is for each session, at a glance.
+//!
+//! One row a session, one cell a thing it needs: the programme recording, what
+//! inspection found inside the talk, the camera and slide recordings, the repaired
+//! sound, the voice track, where the talk starts and ends, its artwork, and each
+//! finished output. A cell is green (there, and nothing found), amber (there, but look),
+//! red (missing or failed) or grey (nothing expected, or not done yet), and carries what
+//! it was judged on, so that the page can show the recording, the finding or the file
+//! behind it.
+
+use crate::db::{self, f, i, s};
+use crate::{finish, talks};
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+/// A recording with a place on a day's clock.
+pub struct Rec {
+    pub asset: Value,
+    pub content: String,
+    pub date: String,
+    /// seconds of that day
+    pub start: f64,
+    pub dur: f64,
+}
+
+/// Every live recording of a show that has a space, a type and a start.
+pub fn recordings(c: &Connection, show_id: i64) -> Result<Vec<Rec>> {
+    let mut out = Vec::new();
+    for a in db::q(
+        c,
+        "SELECT a.*, t.content AS content FROM assets a JOIN recording_types t ON t.id=a.type_id
+         WHERE a.show_id=? AND a.space_id IS NOT NULL AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.id",
+        &[json!(show_id)],
+    )? {
+        let (Some(start), Some(dur)) = (finish::start_of(&a), f(&a, "duration")) else { continue };
+        if dur <= 0.0 {
+            continue;
+        }
+        use chrono::Timelike;
+        let secs = start.time().num_seconds_from_midnight() as f64 + start.time().nanosecond() as f64 / 1e9;
+        out.push(Rec { content: s(&a, "content"), date: start.date().format("%Y-%m-%d").to_string(), start: secs, dur, asset: a });
+    }
+    Ok(out)
+}
+
+/// The recordings of one kind made in a session's space on its day.
+pub fn of_session<'a>(recs: &'a [Rec], session: &Value, content: &str) -> Vec<&'a Rec> {
+    let (space, date) = (i(session, "space_id"), s(session, "date"));
+    recs.iter().filter(|r| r.content == content && i(&r.asset, "space_id") == space && r.date == date).collect()
+}
+
+/// The stretch of its day a session takes: its talk where that is known, else its
+/// slot. With whether it is the talk.
+pub fn window(session: &Value) -> Option<(f64, f64, bool)> {
+    if let Some((a, b, _, _)) = talks::cut_of(session) {
+        return Some((a as f64, b as f64, true));
+    }
+    let (a, b) = (talks::sod(&s(session, "start_time"))?, talks::sod(&s(session, "end_time"))?);
+    (b > a).then_some((a as f64, b as f64, false))
+}
+
+/// How much of `a`..`b` the recordings cover between them (0 to 1), and the gaps.
+pub fn coverage(recs: &[&Rec], a: f64, b: f64) -> (f64, Vec<(f64, f64)>) {
+    let mut spans: Vec<(f64, f64)> = recs.iter().map(|r| (r.start.max(a), (r.start + r.dur).min(b))).filter(|x| x.1 > x.0).collect();
+    spans.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (mut at, mut have, mut gaps) = (a, 0.0, Vec::new());
+    for (x, y) in spans {
+        if x > at + 0.5 {
+            gaps.push((at, x));
+        }
+        if y > at {
+            have += y - x.max(at);
+            at = y;
+        }
+    }
+    if b > at + 0.5 {
+        gaps.push((at, b));
+    }
+    (if b > a { (have / (b - a)).min(1.0) } else { 0.0 }, gaps)
+}
+
+const ORDER: [&str; 4] = ["none", "good", "warn", "bad"];
+fn worst<'a>(a: &'a str, b: &'a str) -> &'a str {
+    let rank = |x: &str| ORDER.iter().position(|o| *o == x).unwrap_or(0);
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn cell(state: &str, text: impl Into<String>, items: Vec<Value>) -> Value {
+    json!({"state": state, "text": text.into(), "items": items})
+}
+
+fn rec_item(r: &Rec, a: f64, b: f64) -> Value {
+    json!({"what": "recording", "asset_id": r.asset["id"], "name": r.asset["file_name"], "from": talks::hms(r.start.round() as i64), "to": talks::hms((r.start + r.dur).round() as i64),
+           "covers": ((r.start + r.dur).min(b) - r.start.max(a)).max(0.0).round(), "placed": if r.asset["sync"]["confident"] == json!(true) { "by its sound" } else if finish::has_clock(&r.asset) { "by its clock" } else { "by its file's date" }})
+}
+
+/// The table: its columns, and a row a session.
+pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
+    let recs = recordings(c, show_id)?;
+    let sessions = db::q(c, "SELECT * FROM sessions WHERE show_id=? ORDER BY date, start_time, space_id, id", &[json!(show_id)])?;
+    let events = db::q(c, "SELECT e.id, e.asset_id, e.check_id, e.start, e.end, e.confidence, e.detail, e.snapshot FROM events e JOIN assets a ON a.id=e.asset_id WHERE a.show_id=? ORDER BY e.asset_id, e.start", &[json!(show_id)])?;
+    let outputs = db::q(c, "SELECT * FROM outputs WHERE show_id=? ORDER BY id", &[json!(show_id)])?;
+    let art = db::q(c, "SELECT id, role, space_id, session_id, name FROM graphics WHERE show_id=? ORDER BY id", &[json!(show_id)])?;
+    let layouts = db::q(c, "SELECT id, name FROM layouts WHERE show_id=? AND enabled=1 ORDER BY id", &[json!(show_id)])?;
+    let any = |content: &str| recs.iter().any(|r| r.content == content);
+    let (any_cam, any_slides, any_art) = (any("camera"), any("slides"), art.iter().any(|g| matches!(s(g, "role").as_str(), "overlay" | "card")));
+    let mut columns = vec![
+        json!({"key": "programme", "label": "Programme", "help": "A programme recording that covers the session."}),
+        json!({"key": "picture", "label": "Picture", "help": "What inspection found in the programme recording inside the session."}),
+        json!({"key": "camera", "label": "Camera", "help": "A camera recording that covers the session, placed on the day's clock."}),
+        json!({"key": "slides", "label": "Slides", "help": "A slide recording that covers the session."}),
+        json!({"key": "repair", "label": "Sound repair", "help": "The programme sound, with its dropouts filled."}),
+        json!({"key": "voice", "label": "Voice", "help": "The levelled voice track."}),
+        json!({"key": "talk", "label": "Talk", "help": "Where the talk starts and ends."}),
+        json!({"key": "art", "label": "Artwork", "help": "The session's overlay and title card."}),
+    ];
+    for l in &layouts {
+        columns.push(json!({"key": format!("out{}", i(l, "id").unwrap_or(0)), "label": s(l, "name"), "help": "The finished file built to this layout."}));
+    }
+    columns.push(json!({"key": "handoff", "label": "Hand-off", "help": "The editor's folder for the session: timelines and notes."}));
+    let mut rows = Vec::new();
+    for se in &sessions {
+        if i(se, "space_id").is_none() || s(se, "date").is_empty() {
+            continue;
+        }
+        let Some((a, b, found)) = window(se) else { continue };
+        let sid = i(se, "id");
+        let hm = |t: f64| talks::hms(t.round() as i64);
+        let mut cells = serde_json::Map::new();
+        // the programme
+        let pgm = of_session(&recs, se, "programme");
+        let used: Vec<&Rec> = pgm.iter().copied().filter(|r| r.start < b && r.start + r.dur > a).collect();
+        let (cov, gaps) = coverage(&used, a, b);
+        let gap_words = |g: &[(f64, f64)]| g.iter().map(|(x, y)| format!("{}–{}", hm(*x), hm(*y))).collect::<Vec<_>>().join(", ");
+        cells.insert("programme".into(), if used.is_empty() {
+            cell("bad", "none", vec![])
+        } else if cov < 0.995 {
+            cell("warn", format!("{:.0}%: missing {}", cov * 100.0, gap_words(&gaps)), used.iter().map(|r| rec_item(r, a, b)).collect())
+        } else {
+            cell("good", if used.len() > 1 { format!("{} files", used.len()) } else { "there".into() }, used.iter().map(|r| rec_item(r, a, b)).collect())
+        });
+        // what inspection found inside the session
+        let mut found_items = Vec::new();
+        let (mut high, mut medium, mut bad_secs) = (0, 0, 0.0);
+        let inspected = !used.is_empty() && used.iter().all(|r| !s(&r.asset, "inspected_at").is_empty());
+        for r in &used {
+            let (from, to) = (a - r.start, b - r.start);
+            for e in events.iter().filter(|e| e["asset_id"] == r.asset["id"]) {
+                let (es, ee) = (f(e, "start").unwrap_or(0.0), f(e, "end").unwrap_or(0.0));
+                let conf = s(e, "confidence");
+                if ee < from || es > to || conf == "low" {
+                    continue;
+                }
+                if conf == "high" {
+                    high += 1;
+                    bad_secs += ee - es;
+                } else {
+                    medium += 1;
+                }
+                found_items.push(json!({"what": "finding", "asset_id": r.asset["id"], "name": r.asset["file_name"], "check": e["check_id"], "at": hm(r.start + es), "in_file": es, "seconds": ((ee - es) * 100.0).round() / 100.0,
+                                        "confidence": conf, "window": e["detail"]["window"], "snapshot": e["snapshot"]}));
+            }
+        }
+        cells.insert("picture".into(), if used.is_empty() {
+            cell("none", "", vec![])
+        } else if !inspected {
+            cell("none", "not inspected", vec![])
+        } else if high + medium == 0 {
+            cell("good", "nothing found", vec![])
+        } else {
+            cell(if bad_secs > 30.0 { "bad" } else { "warn" }, format!("{} to look at", high + medium), found_items)
+        });
+        // the camera and the slides, where the show records them apart
+        for (kind, expected) in [("camera", any_cam), ("slides", any_slides)] {
+            let own = of_session(&recs, se, kind);
+            let used: Vec<&Rec> = own.iter().copied().filter(|r| r.start < b && r.start + r.dur > a).collect();
+            let (cov, gaps) = coverage(&used, a, b);
+            let loose = used.iter().any(|r| r.asset["sync"]["confident"] != json!(true) && !finish::has_clock(&r.asset));
+            let items: Vec<Value> = used.iter().map(|r| rec_item(r, a, b)).collect();
+            cells.insert(kind.into(), if used.is_empty() {
+                cell("none", if expected { "none" } else { "" }, vec![])
+            } else if cov < 0.995 {
+                cell("warn", format!("{:.0}%: missing {}", cov * 100.0, gap_words(&gaps)), items)
+            } else if loose {
+                cell("warn", "placed by its file's date only", items)
+            } else {
+                cell("good", "there", items)
+            });
+        }
+        // the sound made from the programme
+        for (kind, key) in [("soundfix", "repair"), ("voice", "voice")] {
+            let mut state = "none";
+            let mut words = Vec::new();
+            let mut items = Vec::new();
+            for r in used.iter().filter(|r| !s(&r.asset, "acodec").is_empty()) {
+                match outputs.iter().find(|o| s(o, "kind") == kind && o["asset_id"] == r.asset["id"]) {
+                    None => words.push("not done".to_string()),
+                    Some(o) => {
+                        let d = &o["detail"];
+                        let (st, w) = match (kind, s(o, "status").as_str()) {
+                            ("soundfix", "done") => ("good", format!("{} dropouts filled", d["patched"].as_array().map(|p| p.len()).unwrap_or(0))),
+                            ("soundfix", "none") => ("good", "no dropouts".to_string()),
+                            ("voice", "done") => ("good", format!("{:.1} LUFS", f(d, "lufs_out").unwrap_or(0.0))),
+                            ("voice", "none") => ("warn", "silent".to_string()),
+                            (_, "failed") => ("bad", format!("failed: {}", s(o, "error"))),
+                            (_, other) => ("none", other.to_string()),
+                        };
+                        state = worst(state, st);
+                        words.push(w);
+                        items.push(json!({"what": "sound", "output_id": o["id"], "status": o["status"], "path": o["path"], "of": r.asset["file_name"], "asset_id": r.asset["id"], "detail": d}));
+                    }
+                }
+            }
+            if words.iter().any(|w| w == "not done") && state == "good" {
+                state = "warn";
+            }
+            cells.insert(key.into(), cell(state, words.join("; "), items));
+        }
+        // the talk
+        let cut = talks::cut_of(se);
+        cells.insert("talk".into(), match &cut {
+            Some((x, y, how_a, how_b)) => {
+                let edge = how_a == "at recording edge" || how_b == "at recording edge";
+                cell(if edge { "warn" } else { "good" }, format!("{}–{}{}", talks::hms(*x), talks::hms(*y), if edge { ": at a recording's edge" } else if how_a == "set by hand" || how_b == "set by hand" { ": set by hand" } else { "" }),
+                     vec![json!({"what": "talk", "start": x, "end": y, "start_edge": how_a, "end_edge": how_b, "note": se["cut_note"], "found": se["bounds"]})])
+            }
+            None if used.is_empty() => cell("none", "", vec![]),
+            None if se["bounds"].is_object() => cell("bad", "not found in the sound", vec![json!({"what": "talk", "found": se["bounds"]})]),
+            None => cell("none", "not looked for", vec![]),
+        });
+        // its artwork
+        let mine = |role: &str| art.iter().find(|g| s(g, "role") == role && g["session_id"].as_i64() == sid);
+        let (overlay, card) = (mine("overlay"), mine("card"));
+        let items: Vec<Value> = [overlay, card].iter().flatten().map(|g| json!({"what": "artwork", "graphic_id": g["id"], "name": g["name"], "role": g["role"]})).collect();
+        cells.insert("art".into(), match (overlay.is_some(), card.is_some()) {
+            (true, true) => cell("good", "overlay and title card", items),
+            (true, false) => cell("warn", "no title card", items),
+            (false, true) => cell("warn", "no overlay", items),
+            (false, false) => cell(if any_art { "bad" } else { "none" }, if any_art { "none" } else { "" }, items),
+        });
+        // what has been built
+        for l in &layouts {
+            let o = outputs.iter().find(|o| s(o, "kind") == "render" && o["session_id"].as_i64() == sid && o["detail"]["layout_id"] == l["id"]);
+            cells.insert(format!("out{}", i(l, "id").unwrap_or(0)), match o {
+                None => cell("none", "not built", vec![]),
+                Some(o) => {
+                    let item = vec![json!({"what": "output", "output_id": o["id"], "status": o["status"], "path": o["path"], "layout": l["name"], "detail": o["detail"], "error": o["error"], "at": o["at"]})];
+                    match s(o, "status").as_str() {
+                        "done" => {
+                            let notes = o["detail"]["notes"].as_array().map(|n| n.len()).unwrap_or(0);
+                            cell(if notes > 0 { "warn" } else { "good" }, if notes > 0 { format!("built, {notes} note(s)") } else { "built".into() }, item)
+                        }
+                        "failed" => cell("bad", "failed", item),
+                        other => cell("none", other.to_string(), item),
+                    }
+                }
+            });
+        }
+        // the editor's folder
+        let hand = outputs.iter().find(|o| s(o, "kind") == "handoff" && o["session_id"].as_i64() == sid);
+        cells.insert("handoff".into(), match hand {
+            None => cell("none", "not made", vec![]),
+            Some(o) => cell(if s(o, "status") == "done" { "good" } else { "bad" }, if s(o, "status") == "done" { "made" } else { "failed" },
+                            vec![json!({"what": "handoff", "output_id": o["id"], "status": o["status"], "path": o["path"], "detail": o["detail"], "error": o["error"], "at": o["at"]})]),
+        });
+        let state = cells.values().fold("none", |w, c| worst(w, c["state"].as_str().unwrap_or("none"))).to_string();
+        let counts = |k: &str| cells.values().filter(|c| c["state"] == json!(k)).count();
+        rows.push(json!({
+            "id": se["id"], "title": se["title"], "speakers": se["speakers"], "date": se["date"], "start_time": se["start_time"], "end_time": se["end_time"], "space_id": se["space_id"],
+            "from": hm(a), "to": hm(b), "seconds": b - a, "talk_found": found, "state": state, "good": counts("good"), "warn": counts("warn"), "bad": counts("bad"), "cells": cells,
+        }));
+    }
+    Ok(json!({"columns": columns, "sessions": rows}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(start: f64, dur: f64) -> Rec {
+        Rec { asset: json!({}), content: "programme".into(), date: "2026-12-10".into(), start, dur }
+    }
+
+    #[test]
+    fn cover_is_counted_once_and_gaps_are_named() {
+        let (a, b) = (1000.0, 2000.0);
+        let (r1, r2, r3) = (rec(900.0, 500.0), rec(1300.0, 300.0), rec(1700.0, 1000.0));
+        let (cov, gaps) = coverage(&[&r1, &r2, &r3], a, b);
+        // 1000-1400, 1400-1600 (the overlap counted once), 1700-2000
+        assert!((cov - 0.9).abs() < 1e-9, "{cov}");
+        assert_eq!(gaps, vec![(1600.0, 1700.0)]);
+        let (cov, gaps) = coverage(&[], a, b);
+        assert_eq!((cov, gaps), (0.0, vec![(1000.0, 2000.0)]));
+        let whole = rec(0.0, 5000.0);
+        assert_eq!(coverage(&[&whole], a, b), (1.0, vec![]));
+    }
+
+    #[test]
+    fn the_worst_of_a_row_is_its_colour() {
+        assert_eq!(worst("none", "good"), "good");
+        assert_eq!(worst("good", "none"), "good");
+        assert_eq!(worst("good", "warn"), "warn");
+        assert_eq!(worst("bad", "warn"), "bad");
+    }
+}

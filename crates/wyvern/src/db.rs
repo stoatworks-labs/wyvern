@@ -10,7 +10,7 @@ use std::path::Path;
 /// Columns stored as JSON text and handed out parsed.
 const JSON_COLS: &[&str] = &[
     "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
-    "deck_options", "meta", "copies", "colour",
+    "deck_options", "meta", "copies", "colour", "finish", "sync",
 ];
 
 pub struct Table {
@@ -272,6 +272,30 @@ const SCHEMA_4: &str = r#"
 ALTER TABLE assets ADD COLUMN companion_of INTEGER;
 "#;
 
+/// Version 5: finishing. A show's settings for the work done after recordings are safe.
+const SCHEMA_5: &str = r#"
+ALTER TABLE shows ADD COLUMN finish TEXT;
+"#;
+
+/// Version 6: where a recording's sound was found against the programme.
+const SCHEMA_6: &str = r#"
+ALTER TABLE assets ADD COLUMN sync TEXT;
+"#;
+
+/// Version 7: files made from recordings and for sessions (repaired sound, voice tracks,
+/// patches, finished sessions, cut lists).
+const SCHEMA_7: &str = r#"
+CREATE TABLE outputs (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  asset_id INTEGER REFERENCES assets(id) ON DELETE CASCADE,
+  session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', path TEXT,
+  status TEXT NOT NULL DEFAULT 'done', error TEXT, detail TEXT, at TEXT);
+CREATE INDEX outputs_show ON outputs(show_id, kind);
+CREATE INDEX outputs_asset ON outputs(asset_id);
+CREATE INDEX outputs_session ON outputs(session_id);
+"#;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
@@ -287,6 +311,15 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 4 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_4} PRAGMA user_version=4; COMMIT;"))?;
+    }
+    if v < 5 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_5} PRAGMA user_version=5; COMMIT;"))?;
+    }
+    if v < 6 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_6} PRAGMA user_version=6; COMMIT;"))?;
+    }
+    if v < 7 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_7} PRAGMA user_version=7; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

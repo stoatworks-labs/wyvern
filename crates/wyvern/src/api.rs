@@ -41,6 +41,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
     Router::new()
         .route("/", get(file("index.html", include_str!("../static/index.html"), "text/html; charset=utf-8")))
         .route("/app.js", get(file("app.js", include_str!("../static/app.js"), "text/javascript; charset=utf-8")))
+        .route("/finish.js", get(file("finish.js", include_str!("../static/finish.js"), "text/javascript; charset=utf-8")))
         .route("/style.css", get(file("style.css", include_str!("../static/style.css"), "text/css; charset=utf-8")))
         .route("/api/meta", get(meta))
         .route("/api/fs", get(browse))
@@ -65,6 +66,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/snapshot/{asset}/{name}", get(snapshot))
         .merge(crate::deckapi::routes())
         .merge(crate::colourapi::routes())
+        .merge(crate::finishapi::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }
@@ -512,6 +514,19 @@ async fn assets_action(State(c): S, Json(body): Json<Value>) -> R {
                     continue;
                 }
                 jobs::enqueue(&conn, "transcode", show_id, Some(id), None, Some(pid), &format!("{name} → {}", s(&p, "name")))?;
+            }
+            "sync" => {
+                if s(&a, "kind") == "other" || matches!(s(&a, "status").as_str(), "duplicate" | "excluded") {
+                    continue;
+                }
+                jobs::enqueue(&conn, "sync", show_id, Some(id), None, None, &format!("place {name} by its sound"))?;
+            }
+            "soundfix" | "voice" => {
+                if s(&a, "acodec").is_empty() || matches!(s(&a, "status").as_str(), "duplicate" | "excluded") {
+                    continue;
+                }
+                let what = if action == "voice" { "voice track of" } else { "repair the sound of" };
+                jobs::enqueue(&conn, &action, show_id, Some(id), None, None, &format!("{what} {name}"))?;
             }
             "refile" => {
                 if !queue_refile(&conn, id)? {

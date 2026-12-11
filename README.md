@@ -205,6 +205,68 @@ download 65 points.
    verified. A deck edited on the show machine comes back as a new version and is never
    overwritten without being asked.
 
+## How finishing works
+
+Finishing is what is done to recordings once they are safe: everything between the
+offload and the edit. Each step is a fixed method with its settings on the show, so the
+same recordings give the same result every time, and nothing here writes to a recording:
+what is made goes beside them, in the show folder.
+
+1. **Boxes** — a programme recording is usually a picture of several things: a camera in
+   one box, the slides in another, artwork around them. Say where the boxes are
+   (Finishing → Set-up), by hand or from the artwork itself: a PNG made to sit over the
+   programme, whose fully see-through rectangles are the boxes. Inspection of a programme
+   recording then looks at each box by itself, in the same pass over the file. A slide
+   box that drops to black for a few frames with slides either side is reported as black
+   flashes, with the frame numbers (the fault of a failing HDMI link or switcher input,
+   which a whole-frame check cannot see behind the artwork). A camera box that stands
+   still for half a second or more while the recording runs on is reported as a freeze.
+2. **Place by sound** — a camera's clock says roughly when a clip started: seconds out,
+   sometimes an hour, and some clips have no clock at all. The room's sound is on the
+   camera and on the programme recording alike, so five minutes of the programme's sound
+   are looked for in each camera or slide recording by cross-correlation, within two
+   minutes of where the clock puts it (fifteen with no clock, and an hour either way).
+   The match figure is how far the best place stands above the rest: 4 or more is
+   trusted. A recording that is placed takes its true start, to the millisecond, and is
+   sorted again by it, so it lands on the right session.
+3. **Sound** — two things made from a programme recording's sound. *Dropouts*: a few
+   hundredths of a second of digital silence in the middle of speech, where a capture
+   device and a recorder drifted apart. A hole is a dropout when it stands alone in sound
+   (sound right before and after, no other silence within two seconds), or when it has
+   the fault's own length and falls on the steady rhythm the fault recurs at; muted
+   microphones and gated pauses are left alone. Each is filled by carrying the waveform
+   on from both sides (one pitch period, repeated) and cross-fading the two, as a phone
+   hides a lost packet. *Voice track*: the repaired sound as one channel, rumble cut,
+   hiss taken off, quiet and loud speakers evened out, brought to one loudness under a
+   true-peak ceiling. Both are WAV files of the recording's own length, so they drop into
+   an edit where its sound is. A recording with no dropouts gets no repaired file.
+
+### How finishing was checked
+
+Against a real two-day conference job, done by hand and by script before Wyvern had any
+of this, whose results were kept. Recordings were copied to a scratch show and the
+originals only read.
+
+- **Boxes**: seven programme recordings of 29 to 48 minutes. Black flashes in the slide
+  box were the same as the job's own list in every file, frame for frame (518 in one
+  recording, 231 in another, none found where none were listed). Camera-box freezes
+  were the same faults but not always the same frames: runs differ by two to four
+  frames at their ends where the picture is almost but not quite still, so one
+  recording lists 61 short freezes against the job's 28. Inspection with two boxes took
+  140 to 270 seconds a recording.
+- **Place by sound**: seven camera clips from five rooms, among them one whose clock was
+  an hour and 52 seconds out and one with no clock. All seven starts were the same as
+  the job's to the millisecond, with the same match figures.
+- **Dropouts**: the same seven programme recordings, six of them in the job's log. With
+  one setting for all of them, the holes filled were the same as the job's in five (8,
+  7, 7, 30, and none where it found none), and 18 against 17 in the sixth, a room whose
+  fault was 21 ms long rather than 70: the extra one is a hole of the fault's length on
+  its rhythm. The job had needed that room run apart with its own settings.
+- **Voice track**: measured loudness of the sources (-57 to -26 LUFS) was the job's own
+  figure in six of the seven, and 0.4 dB from it in the seventh, where the job measured
+  one channel and Wyvern folds two. Every track came out between -17.0 and -17.3 LUFS
+  with a true peak of -1.3 to -1.5 dBFS and a loudness range of 5 to 8 LU.
+
 ## Layout
 
 ```
@@ -224,6 +286,11 @@ crates/wyvern/src
   convert.rs    the ffmpeg chain for a preset's colour settings
   colourapi.rs  HTTP API for colour and the LUT library
   transcode.rs  ffmpeg presets
+  finish.rs     finishing settings, boxes, what has been made   (finishing)
+  dsp.rs        sound as samples: decoding, FFT, cross-correlation
+  sync.rs       placing a recording by its sound
+  soundfix.rs   dropout repair, voice track
+  finishapi.rs  HTTP API for finishing
   decks.rs      intake, matching, versions, delivery  (presentation)
   pptx.rs       reading .pptx files, notes sidecar
   deckcheck.rs  the deck checks
@@ -255,6 +322,16 @@ crates/wyvern/static   the UI (plain JS, no build step)
 - Recording times are read in this computer's time zone, not a per-show one.
 - Speakers are stored as names on the session, not as their own records.
 - Transcodes are not moved when a recording is re-filed.
+- Finishing: camera-box freezes are found where the box is still to within a twelfth
+  of its usual movement; where a picture is nearly still the ends of a run are a
+  judgement, and a few frames either way change how many short freezes are listed.
+- Finishing: the dropout repair fills holes of 15 to 90 ms. It was checked on one kind
+  of fault (a capture device dropping a block of fixed length every few minutes). Sound
+  that is gated, with no hole standing alone, needs the fault's length set by hand
+  unless eight or more holes of one length keep step through the recording.
+- Finishing: the voice track is ffmpeg's own filters (`afftdn`, `dynaudnorm`,
+  `alimiter`), not a speech-trained isolator. It evens out and cleans; it does not
+  remove a room.
 - Colour: the output transform is ACES 1.x for a 100-nit Rec.709 or sRGB screen. There is
   no ACES 2.0 and no HDR output; PQ (HDR10) recordings are recognised but cannot be
   transformed.

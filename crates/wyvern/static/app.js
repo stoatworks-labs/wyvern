@@ -113,6 +113,8 @@ const NAV = [
   ['Presentation', [['intake', 'Intake'], ['decks', 'Decks'], ['deckchecks', 'Deck checks'], ['fonts', 'Fonts'], ['delivery', 'Delivery']]],
   ['Signage', [['-', 'Not built yet']]],
 ];
+// Pages that are drawn again while work is going on.
+const LIVE_PAGES = ['activity', 'offload', 'recordings', 'colour', 'overview', 'intake', 'decks', 'fonts', 'delivery'];
 function route() {
   const m = location.hash.match(/^#\/s\/(\d+)\/(\w+)/);
   return m ? { show: Number(m[1]), page: m[2] } : { show: null, page: location.hash === '#/storage' ? 'gstorage' : 'shows' };
@@ -552,7 +554,9 @@ function colourSection(a, cat, one, act) {
 const DESCRIBE = (e) => {
   const d = e.detail || {}, out = [];
   if (d.bbox && d.area < 1) out.push(`${Math.round(d.area * 100)}% of frame, x ${Math.round(d.bbox[0] * 100)}–${Math.round(d.bbox[2] * 100)}% y ${Math.round(d.bbox[1] * 100)}–${Math.round(d.bbox[3] * 100)}%`);
+  if (d.window) out.push('in the ' + d.window + ' box');
   if (d.count > 1) out.push(d.count + ' flashes');
+  if (d.black_frames) out.push(d.black_frames + ' black frame(s)');
   if (d.repeated_frames) out.push(d.repeated_frames + ' repeated frame(s)');
   if (d.missing_frames) out.push(d.missing_frames + ' frame(s) missing');
   if (d.yuv) out.push('Y/U/V ' + d.yuv.join('/'));
@@ -1135,17 +1139,18 @@ async function poll() {
       const busy = j.active.length > 0, changed = busy || lastBusy || (lastDone !== null && done !== lastDone);
       S.jobs = j; lastBusy = busy; lastDone = done; sidebar();
       const typing = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
-      if (changed && !typing && ['activity', 'offload', 'recordings', 'colour', 'overview', 'intake', 'decks', 'fonts', 'delivery'].includes(r.page)) {
+      if (changed && !typing && LIVE_PAGES.includes(r.page)) {
         await render();
         if (S.deck.open && r.page === 'decks') openDeck(S.deck.open);
-        if (S.rec.open && (r.page === 'recordings' || r.page === 'colour')) openAsset(S.rec.open);
+        if (S.rec.open && r.page !== 'decks') openAsset(S.rec.open);
       }
     }
   } catch { /* server away; try again */ }
   setTimeout(poll, 1500);
 }
 
-(async () => {
+// Start once every script of the page has run: the later ones add pages of their own.
+window.addEventListener('load', async () => {
   await render();
   poll();
-})();
+});

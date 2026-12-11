@@ -302,6 +302,27 @@ fn a_library_lut_sees_the_levels_it_was_made_for() {
         assert!(plan.vf.ends_with("setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"), "{}", plan.vf);
         assert_eq!(plan.note.contains("at data levels"), levels == "data", "{}", plan.note);
     }
+    // A camera maker's log LUT as an editor uses it: code values in, a picture with black
+    // at 0 and white at 1 out. Half of each code value, written as a picture.
+    let spec = json!({"transform": "lut", "levels": "data", "levels_out": "video", "pix": "yuv422p10le", "matrix": "bt709", "range": "limited"});
+    let plan = build(&col("yuv422p10le", "bt709", "limited"), "slog3_sgamut3cine", &spec, &dir, lut()).unwrap().unwrap();
+    let got = through("yuv422p10le", &src, &plan.vf, "yuv422p10le", plan.cwd.as_deref());
+    let want: Vec<[f64; 3]> = src.iter().map(|v| ycc(rgb_of(*v, "bt709", false).map(|x| (64.0 + 876.0 * x) / 1023.0 / 2.0), "bt709", false)).collect();
+    let e = worst(&got, &want);
+    assert!(e <= 2.0, "code values in, picture out: {e:.2} codes of 1023 out\n{}\ngot {got:?}\nwant {want:?}", plan.vf);
+    assert!(plan.note.contains("given code values and gives a picture"), "{}", plan.note);
+    // ...and an offset ahead of it moves every code value by that much of full scale
+    let spec = json!({"transform": "lut", "levels": "data", "levels_out": "video", "offset": -0.02, "pix": "yuv422p10le", "matrix": "bt709", "range": "limited"});
+    let plan = build(&col("yuv422p10le", "bt709", "limited"), "slog3_sgamut3cine", &spec, &dir, lut()).unwrap().unwrap();
+    let got = through("yuv422p10le", &src, &plan.vf, "yuv422p10le", plan.cwd.as_deref());
+    let want: Vec<[f64; 3]> = src.iter().map(|v| ycc(rgb_of(*v, "bt709", false).map(|x| ((64.0 + 876.0 * x) / 1023.0 - 0.02) / 2.0), "bt709", false)).collect();
+    let e = worst(&got, &want);
+    assert!(e <= 2.0, "with an offset: {e:.2} codes of 1023 out\n{}\ngot {got:?}\nwant {want:?}", plan.vf);
+    assert!(plan.note.contains("after an offset of -0.020"), "{}", plan.note);
+    // no LUT, no offset: there is nothing for it to go ahead of
+    let plain = build(&col("yuv422p10le", "bt709", "limited"), "rec709", &json!({"offset": -0.02, "range": "full"}), &dir, None).unwrap().unwrap();
+    assert!(!plain.vf.contains("colorlevels"), "{}", plain.vf);
+
     let spec = json!({"transform": "lut", "tag": "keep", "pix": "yuv422p10le"});
     let plan = build(&col("yuv422p10le", "bt709", "limited"), "rec709", &spec, &dir, lut()).unwrap().unwrap();
     assert!(plan.vf.ends_with("setparams=range=tv:colorspace=bt709"), "{}", plan.vf);

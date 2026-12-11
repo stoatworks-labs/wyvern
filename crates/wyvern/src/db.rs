@@ -267,6 +267,11 @@ SELECT s.id, 'ProRes 422 HQ, Rec.709 via ACES', '-c:v prores_ks -profile:v 3 -c:
 FROM shows s;
 "#;
 
+/// Version 4: a file that goes with a recording (a camera's sidecar) is tied to it.
+const SCHEMA_4: &str = r#"
+ALTER TABLE assets ADD COLUMN companion_of INTEGER;
+"#;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
@@ -279,6 +284,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 3 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_3} PRAGMA user_version=3; COMMIT;"))?;
+    }
+    if v < 4 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_4} PRAGMA user_version=4; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

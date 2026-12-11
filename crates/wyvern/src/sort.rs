@@ -79,11 +79,151 @@ pub fn match_session(c: &Connection, show_id: i64, space_id: i64, a: NaiveDateTi
     Ok(top)
 }
 
+/// Is `other` a file a camera or recorder wrote to go with the recording `media`: its
+/// sidecar, index or thumbnail, named after it (C0001.MP4 has C0001M01.XML)? If so,
+/// what the name adds to the recording's: a few letters and digits after its stem
+/// ("M01", or nothing), or the recording's own extension (C0001.MP4.xmp).
+pub fn companion_tail(media: &str, other: &str) -> Option<String> {
+    let (ms, mext) = scheme::split_ext(media);
+    let (os, _) = scheme::split_ext(other);
+    if ms.is_empty() || media == other {
+        return None;
+    }
+    if os.to_lowercase() == media.to_lowercase() && !mext.is_empty() {
+        return Some(mext);
+    }
+    let head = os.get(..ms.len())?;
+    if head.to_lowercase() != ms.to_lowercase() {
+        return None;
+    }
+    let rest = &os[ms.len()..];
+    (rest.len() <= 4 && rest.chars().all(|c| c.is_ascii_alphanumeric())).then(|| rest.to_string())
+}
+
+/// File a companion with the recording it belongs to: same space, type and session,
+/// and (see `scheme::dest_rel`) the same folder under the same name.
+pub fn follow(c: &Connection, asset_id: i64) -> Result<()> {
+    let a = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+    let lead = match i(&a, "companion_of") {
+        Some(id) => db::one(c, "SELECT * FROM assets WHERE id=?", &[json!(id)])?,
+        None => None,
+    };
+    let Some(lead) = lead.filter(|_| s(&a, "sort_status") != "manual") else { return Ok(()) };
+    db::exec(
+        c,
+        "UPDATE assets SET space_id=?, type_id=?, session_id=?, sort_status=?, sort_note=? WHERE id=?",
+        &[lead["space_id"].clone(), lead["type_id"].clone(), lead["session_id"].clone(),
+          json!(if s(&lead, "sort_status") == "unsorted" { "unsorted" } else { "auto" }), json!(format!("filed with {}", s(&lead, "file_name"))), json!(asset_id)],
+    )?;
+    scheme::refresh(c, asset_id)?;
+    Ok(())
+}
+
+/// After an offload has been read: tie each file that is not a recording to the
+/// recording it was written for, if it sat in the same folder under its name. Such a
+/// file has no recording time or session of its own, and filed on its own it lands
+/// apart from its recording, where nothing that reads it will look.
+pub fn link_companions(c: &Connection, offload_id: i64) -> Result<()> {
+    let rows = db::q(
+        c,
+        "SELECT id, kind, rel_path, file_name, sort_status, companion_of FROM assets WHERE offload_id=? AND status NOT IN ('duplicate','excluded')",
+        &[json!(offload_id)],
+    )?;
+    let folder = |a: &Value| s(a, "rel_path").rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+    let mut media: std::collections::HashMap<String, Vec<&Value>> = std::collections::HashMap::new();
+    for a in rows.iter().filter(|a| s(a, "kind") != "other") {
+        media.entry(folder(a)).or_default().push(a);
+    }
+    for a in rows.iter().filter(|a| s(a, "kind") == "other" && s(a, "sort_status") != "manual") {
+        // the recording with the longest name that fits: C00010M01.XML is C00010's, not C0001's
+        let lead = media
+            .get(&folder(a))
+            .into_iter()
+            .flatten()
+            .filter(|m| companion_tail(&s(m, "file_name"), &s(a, "file_name")).is_some())
+            .max_by_key(|m| scheme::split_ext(&s(m, "file_name")).0.len());
+        let Some(lead) = lead else { continue };
+        if i(a, "companion_of") != i(lead, "id") {
+            db::exec(c, "UPDATE assets SET companion_of=? WHERE id=?", &[lead["id"].clone(), a["id"].clone()])?;
+        }
+        follow(c, i(a, "id").unwrap_or(0))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companions_are_known_by_name() {
+        let tail = |m: &str, o: &str| companion_tail(m, o);
+        assert_eq!(tail("C0001.MP4", "C0001M01.XML").as_deref(), Some("M01"));
+        assert_eq!(tail("GALLERY0003.MXF", "gallery0003m01.xml").as_deref(), Some("m01"));
+        assert_eq!(tail("clip.mov", "clip.srt").as_deref(), Some(""));
+        assert_eq!(tail("C0001.MP4", "C0001.MP4.xmp").as_deref(), Some(".MP4"));
+        assert_eq!(tail("C0001.MP4", "C0002M01.XML"), None);
+        assert_eq!(tail("C0001.MP4", "C0001 notes for the editor.txt"), None);
+        assert_eq!(tail("C0001.MP4", "C0001.MP4"), None);
+    }
+
+    /// A card as a Sony camcorder leaves it, offloaded: each sidecar is filed beside its
+    /// clip, and follows it when the clip is renamed or moved to another session.
+    #[test]
+    fn a_sidecar_is_filed_with_its_recording() {
+        let path = std::env::temp_dir().join(format!("wyvern-sort-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let c = db::open(&path).unwrap();
+        let show = db::insert(&c, "INSERT INTO shows (name, folder_name, start_date, end_date) VALUES ('Show','Show','2026-12-10','2026-12-11')", &[]).unwrap();
+        db::seed_show(&c, show).unwrap();
+        let space = db::insert(&c, "INSERT INTO spaces (show_id, name, code) VALUES (?, 'Gallery Hall', 'GH')", &[json!(show)]).unwrap();
+        let sess = |start: &str, end: &str| db::insert(&c, "INSERT INTO sessions (show_id, space_id, title, date, start_time, end_time) VALUES (?,?,?,?,?,?)",
+                                                       &[json!(show), json!(space), json!("Talk"), json!("2026-12-10"), json!(start), json!(end)]).unwrap();
+        let (_first, second) = (sess("11:15", "11:35"), sess("13:50", "14:30"));
+        let off = db::insert(&c, "INSERT INTO offloads (show_id, source_path, label, created_at) VALUES (?, '/card', 'Gallery Hall cam', 'now')", &[json!(show)]).unwrap();
+        let add = |name: &str, kind: &str, rec: Option<(&str, &str)>| {
+            let id = db::insert(&c, "INSERT INTO assets (show_id, offload_id, source_path, rel_path, file_name, size, mtime, kind, rec_start, rec_end, created_at) VALUES (?,?,?,?,?,1,1,?,?,?,'now')",
+                                &[json!(show), json!(off), json!(format!("/card/XDROOT/Clip/{name}")), json!(format!("XDROOT/Clip/{name}")), json!(name), json!(kind),
+                                  json!(rec.map(|r| format!("2026-12-10T{}", r.0))), json!(rec.map(|r| format!("2026-12-10T{}", r.1)))]).unwrap();
+            autosort(&c, id).unwrap();
+            id
+        };
+        // the sidecar is read first here, as it is when its name sorts ahead of the clip's
+        let xml = add("GALLERY0003M01.XML", "other", None);
+        let clip = add("GALLERY0003.MXF", "video", Some(("11:12:01", "11:37:30")));
+        let stray = add("MEDIAPRO.XML", "other", None);
+        let dest = |id: i64| s(&db::must(&c, "SELECT dest_rel FROM assets WHERE id=?", &[json!(id)], "asset").unwrap(), "dest_rel");
+        // on its own it has no day to be filed under
+        assert_eq!(dest(xml), "01_INGEST/Day0_undated/Gallery-Hall/CAM-ISO/GALLERY0003M01.XML");
+        link_companions(&c, off).unwrap();
+        assert_eq!(dest(clip), "01_INGEST/Day1_2026-12-10/Gallery-Hall/CAM-ISO/GALLERY0003.MXF");
+        assert_eq!(dest(xml), "01_INGEST/Day1_2026-12-10/Gallery-Hall/CAM-ISO/GALLERY0003M01.XML");
+        assert_eq!(dest(stray), "01_INGEST/Day0_undated/Gallery-Hall/CAM-ISO/MEDIAPRO.XML");
+        let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(xml)], "asset").unwrap();
+        assert_eq!((i(&a, "companion_of"), s(&a, "sort_note")), (Some(clip), "filed with GALLERY0003.MXF".into()));
+        assert!(i(&a, "session_id").is_some());
+
+        // the clip renamed by the scheme, and moved to another session by hand
+        db::exec(&c, "UPDATE recording_types SET name_template='{start}_{stem}' WHERE show_id=?", &[json!(show)]).unwrap();
+        db::exec(&c, "UPDATE assets SET session_id=?, sort_status='manual' WHERE id=?", &[json!(second), json!(clip)]).unwrap();
+        scheme::refresh(&c, clip).unwrap();
+        assert_eq!(dest(clip), "01_INGEST/Day1_2026-12-10/Gallery-Hall/CAM-ISO/1350_GALLERY0003.MXF");
+        assert_eq!(dest(xml), "01_INGEST/Day1_2026-12-10/Gallery-Hall/CAM-ISO/1350_GALLERY0003M01.XML");
+        assert_eq!(i(&db::must(&c, "SELECT session_id FROM assets WHERE id=?", &[json!(xml)], "asset").unwrap(), "session_id"), Some(second));
+        drop(c);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
     let a = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
     if s(&a, "sort_status") == "manual" {
         scheme::refresh(c, asset_id)?;
         return Ok(());
+    }
+    if i(&a, "companion_of").is_some() {
+        // goes where its recording goes
+        return follow(c, asset_id);
     }
     let show_id = i(&a, "show_id").unwrap_or(0);
     let offload = match i(&a, "offload_id") {

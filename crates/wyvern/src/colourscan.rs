@@ -100,7 +100,8 @@ fn space_from_words(gamma: &str, gamut: &str) -> Option<(&'static str, Option<&'
     let (g, p) = (squash(gamma), squash(gamut));
     let both = format!("{g} {p}");
     Some(if g.contains("slog3") {
-        (if both.contains("cine") { "slog3_sgamut3cine" } else { "slog3_sgamut3" }, None)
+        // With no gamut named, the one Sony's cameras come set to: see `gamut_assumed`.
+        (if both.contains("cine") || p.is_empty() { "slog3_sgamut3cine" } else { "slog3_sgamut3" }, None)
     } else if g.contains("slog2") {
         ("slog2_sgamut", None)
     } else if g.contains("hlg") {
@@ -138,9 +139,186 @@ fn space_from_words(gamma: &str, gamut: &str) -> Option<(&'static str, Option<&'
     })
 }
 
-/// The metadata a Sony camera writes beside each clip (C0001.MP4 has C0001M01.XML).
-/// It names the gamma and gamut the camera was set to, which the clip itself does not.
-pub fn camera_beside(media: &Path) -> Option<Value> {
+/// A transfer-curve label from a camera's frame data (a 16-byte SMPTE universal label)
+/// in the words Sony's sidecars use for the same thing. Matched on its last eight
+/// bytes: the ninth is only the version of the register it was added in.
+///
+/// Checked against clips whose curve is known: Rec.709 (PXW-Z200, PXW-FS7), S-Cinetone
+/// (PXW-FX9, whose sidecar says so) and the `06 05` S-Log3 label (PXW-FS7 clips that
+/// are log to look at). The others are from the published label lists. Sony has two
+/// S-Log3 labels, used with one gamut or the other; both are the same curve, and the
+/// gamut is taken from its own label.
+fn curve_word(label: &[u8]) -> Option<&'static str> {
+    if label.len() != 16 || label[..4] != [0x06, 0x0e, 0x2b, 0x34] {
+        return None;
+    }
+    Some(match &label[8..] {
+        [0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00] => "rec709",
+        [0x04, 0x01, 0x01, 0x01, 0x01, 0x08, 0x00, 0x00] => "rec709-xvycc",
+        [0x04, 0x01, 0x01, 0x01, 0x01, 0x09, 0x00, 0x00] => "rec2020",
+        [0x04, 0x01, 0x01, 0x01, 0x01, 0x0a, 0x00, 0x00] => "rec2100-pq",
+        [0x04, 0x01, 0x01, 0x01, 0x01, 0x0b, 0x00, 0x00] => "rec2100-hlg",
+        [0x0e, 0x06, 0x04, 0x01, 0x01, 0x01, 0x05, 0x08] => "s-log2",
+        [0x0e, 0x06, 0x04, 0x01, 0x01, 0x01, 0x06, 0x04] | [0x0e, 0x06, 0x04, 0x01, 0x01, 0x01, 0x06, 0x05] => "s-log3",
+        [0x0e, 0x06, 0x04, 0x01, 0x01, 0x01, 0x07, 0x05] => "s-cinetone",
+        _ => return None,
+    })
+}
+
+/// The same for a colour-primaries label.
+fn primaries_word(label: &[u8]) -> Option<&'static str> {
+    if label.len() != 16 || label[..4] != [0x06, 0x0e, 0x2b, 0x34] {
+        return None;
+    }
+    Some(match &label[8..] {
+        [0x04, 0x01, 0x01, 0x01, 0x03, 0x03, 0x00, 0x00] => "rec709",
+        [0x04, 0x01, 0x01, 0x01, 0x03, 0x04, 0x00, 0x00] => "rec2020",
+        [0x0e, 0x06, 0x04, 0x01, 0x01, 0x03, 0x01, 0x03] => "s-gamut",
+        [0x0e, 0x06, 0x04, 0x01, 0x01, 0x03, 0x01, 0x04] => "s-gamut3",
+        [0x0e, 0x06, 0x04, 0x01, 0x01, 0x03, 0x01, 0x05] => "s-gamut3-cine",
+        _ => return None,
+    })
+}
+
+/// And for the YUV coding equations.
+fn coding_word(label: &[u8]) -> Option<&'static str> {
+    if label.len() != 16 || label[..4] != [0x06, 0x0e, 0x2b, 0x34] {
+        return None;
+    }
+    Some(match &label[8..] {
+        [0x04, 0x01, 0x01, 0x01, 0x02, 0x01, 0x00, 0x00] => "rec601",
+        [0x04, 0x01, 0x01, 0x01, 0x02, 0x02, 0x00, 0x00] => "rec709",
+        [0x04, 0x01, 0x01, 0x01, 0x02, 0x06, 0x00, 0x00] => "rec2020",
+        _ => return None,
+    })
+}
+
+/// The camera settings in one "camera unit" set of an MXF file's frame data, if this
+/// is the start of one. `None` also when the set runs past the end of `buf`.
+fn camera_unit(buf: &[u8]) -> Option<serde_json::Map<String, Value>> {
+    // SMPTE RDD 18: a local set with two-byte tags and two-byte lengths
+    const KEY: [u8; 14] = [0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0c, 0x02, 0x01, 0x01, 0x02, 0x01];
+    if buf.len() < 20 || buf[..14] != KEY {
+        return None;
+    }
+    let (len, mut at) = match buf[16] {
+        n if n < 0x80 => (n as usize, 17),
+        n => {
+            let k = (n & 0x7f) as usize;
+            if k == 0 || k > 4 || buf.len() < 17 + k {
+                return None;
+            }
+            (buf[17..17 + k].iter().fold(0usize, |a, b| a << 8 | *b as usize), 17 + k)
+        }
+    };
+    let end = at.checked_add(len).filter(|e| *e <= buf.len())?;
+    let mut out = serde_json::Map::new();
+    while at + 4 <= end {
+        let (tag, n) = (u16::from_be_bytes([buf[at], buf[at + 1]]), u16::from_be_bytes([buf[at + 2], buf[at + 3]]) as usize);
+        at += 4;
+        if at + n > end {
+            break;
+        }
+        let word = match tag {
+            0x3210 => curve_word(&buf[at..at + n]).map(|w| ("gamma", w)),
+            0x3219 => primaries_word(&buf[at..at + n]).map(|w| ("gamut", w)),
+            0x321a => coding_word(&buf[at..at + n]).map(|w| ("matrix", w)),
+            _ => None,
+        };
+        if let Some((k, w)) = word {
+            out.insert(k.into(), json!(w));
+        }
+        at += n;
+    }
+    Some(out)
+}
+
+/// What the camera wrote about its colour in the frames of an MXF file. Sony's
+/// camcorders put the gamma there for every frame, while the file's own header (the
+/// part ffprobe reads) says Rec.709 whatever the camera was set to, and an FS7's
+/// sidecar says nothing about colour at all.
+pub fn camera_inside(media: &Path) -> Option<Value> {
+    use std::io::Read;
+    if media.extension()?.to_string_lossy().to_lowercase() != "mxf" {
+        return None;
+    }
+    // The first frame sits behind the header and the index: a few megabytes in.
+    const BLOCK: usize = 4 << 20;
+    const KEEP: usize = 64 << 10;
+    const LIMIT: usize = 96 << 20;
+    let mut file = std::fs::File::open(media).ok()?;
+    let (mut buf, mut seen) = (Vec::with_capacity(BLOCK + KEEP), 0usize);
+    loop {
+        let old = buf.len();
+        buf.resize(old + BLOCK, 0);
+        let mut got = 0;
+        while got < BLOCK {
+            match file.read(&mut buf[old + got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        buf.truncate(old + got);
+        seen += got;
+        let mut at = 0;
+        while let Some(p) = buf[at..].windows(4).position(|w| w == [0x06, 0x0e, 0x2b, 0x34]) {
+            at += p;
+            if let Some(mut m) = camera_unit(&buf[at..]).filter(|m| m.contains_key("gamma")) {
+                m.insert("from".into(), json!(format!("each frame of {}", media.file_name().unwrap_or_default().to_string_lossy())));
+                return Some(Value::Object(m));
+            }
+            at += 4;
+        }
+        if got < BLOCK || seen >= LIMIT {
+            return None;
+        }
+        // a set may straddle two blocks
+        let cut = buf.len() - KEEP.min(buf.len());
+        buf.drain(..cut);
+    }
+}
+
+/// Two accounts of the same camera as one. `first` wins where both speak, and where the
+/// gamma was read from stays with whichever gave the gamma.
+fn merge_camera(first: Option<Value>, second: Option<Value>) -> Option<Value> {
+    let (a, b) = match (first, second) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return a.or(b),
+    };
+    let mut m = b.as_object().cloned().unwrap_or_default();
+    let from_second = a.get("gamma").is_none() && m.contains_key("gamma");
+    for (k, v) in a.as_object().into_iter().flatten() {
+        if k != "from" || !from_second {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    Some(Value::Object(m))
+}
+
+fn says_colour(c: &Option<Value>) -> bool {
+    c.as_ref().map(|c| c.get("gamma").is_some() || c.get("gamut").is_some()).unwrap_or(false)
+}
+
+/// Everything the camera says about a clip's colour: in the sidecar beside it, and in
+/// its own frames. `None` unless one of them names a gamma or a gamut.
+pub fn camera_of(media: &Path) -> Option<Value> {
+    let side = camera_beside(media);
+    // the sidecar is quick to read; the frames are looked at only for what it leaves out
+    let all = if side.as_ref().map(|c| c.get("gamma").is_some()).unwrap_or(false) { side } else { merge_camera(side, camera_inside(media)) };
+    all.filter(|c| says_colour(&Some(c.clone())))
+}
+
+/// Words to add where a camera named S-Log3 and no gamut. S-Log3 is recorded in
+/// S-Gamut3.Cine or S-Gamut3, and an FS7 writes the curve into its frames and the gamut
+/// nowhere. S-Gamut3.Cine is what the cameras are set to as they come and what the
+/// LUTs supplied for them expect, so it is the one assumed, and said to be assumed.
+fn gamut_assumed(gamma: &str, gamut: &str) -> &'static str {
+    if squash(gamma).contains("slog3") && !squash(gamma).contains("cine") && gamut.trim().is_empty() { ", and no gamut: S-Gamut3.Cine is assumed" } else { "" }
+}
+
+/// The metadata a Sony camera writes beside each clip (C0001.MP4 has C0001M01.XML): the
+/// camera's make and model, and on most models the gamma and gamut it was set to.
+fn camera_beside(media: &Path) -> Option<Value> {
     let dir = media.parent()?;
     let want = format!("{}m01.xml", media.file_stem()?.to_string_lossy().to_lowercase());
     let side = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase() == want).unwrap_or(false))?;
@@ -173,10 +351,12 @@ pub fn camera_beside(media: &Path) -> Option<Value> {
             _ => {}
         }
     }
-    if !out.contains_key("gamma") && !out.contains_key("gamut") {
+    if out.is_empty() {
         return None;
     }
-    out.insert("from".into(), json!(side.file_name().unwrap_or_default().to_string_lossy()));
+    if out.contains_key("gamma") || out.contains_key("gamut") {
+        out.insert("from".into(), json!(side.file_name().unwrap_or_default().to_string_lossy()));
+    }
     Some(Value::Object(out))
 }
 
@@ -208,7 +388,7 @@ fn camera_in_tags(raw: &Value) -> Option<Value> {
 }
 
 /// What the file and the camera say, before any picture is looked at. `raw` is the
-/// whole ffprobe result; `camera` is what `camera_beside` found, if anything.
+/// whole ffprobe result; `camera` is what `camera_of` found, if anything.
 pub fn describe(raw: &Value, camera: Option<Value>) -> Option<Value> {
     let v = raw["streams"].as_array()?.iter().find(|x| x["codec_type"] == "video" && x["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0)?;
     let pix_fmt = v["pix_fmt"].as_str().unwrap_or("").to_string();
@@ -232,13 +412,14 @@ pub fn describe(raw: &Value, camera: Option<Value>) -> Option<Value> {
     let apple = cam.as_ref().map(|c| s(c, "make").to_lowercase().contains("apple")).unwrap_or(false);
 
     let (space, look, source, why): (&str, Option<&str>, &str, String) = if let (Some((sp, look)), true) = (words, sidecar.as_ref().map(|c| c.get("gamma").is_some()).unwrap_or(false)) {
-        (sp, look, "camera", format!("the camera wrote \"{}\" in {}", s(sidecar.as_ref().unwrap(), "gamma"), s(sidecar.as_ref().unwrap(), "from")))
+        let sc = sidecar.as_ref().unwrap();
+        (sp, look, "camera", format!("the camera wrote \"{}\" in {}{}", s(sc, "gamma"), s(sc, "from"), gamut_assumed(&s(sc, "gamma"), &s(sc, "gamut"))))
     } else if f_trc.as_deref() == Some("arib-std-b67") {
         ("hlg", None, "flag", "flagged with the HLG transfer".into())
     } else if f_trc.as_deref() == Some("smpte2084") {
         ("pq", None, "flag", "flagged with the PQ (ST 2084) transfer".into())
     } else if let Some((sp, look)) = words {
-        (sp, look, "tag", format!("{} says \"{}\"", s(cam.as_ref().unwrap(), "from"), s(cam.as_ref().unwrap(), "gamma")))
+        (sp, look, "tag", format!("{} says \"{}\"{}", s(cam.as_ref().unwrap(), "from"), s(cam.as_ref().unwrap(), "gamma"), gamut_assumed(&s(cam.as_ref().unwrap(), "gamma"), &s(cam.as_ref().unwrap(), "gamut"))))
     } else if f_trc.as_deref() == Some("iec61966-2-1") {
         ("srgb", None, "flag", "flagged with the sRGB transfer".into())
     } else if let Some(t) = f_trc.as_deref() {
@@ -265,9 +446,9 @@ pub fn describe(raw: &Value, camera: Option<Value>) -> Option<Value> {
     } else if let Some(m) = matrix_flag {
         (m, "flagged")
     } else if said.contains("2020") {
-        ("bt2020", "from the camera's sidecar")
+        ("bt2020", "from the camera")
     } else if said.contains("709") {
-        ("bt709", "from the camera's sidecar")
+        ("bt709", "from the camera")
     } else if matches!(space, "hlg" | "pq" | "rec2020") || colour::space(space).map(|x| x.tags.0 == "bt2020nc").unwrap_or(false) && source != "assumed" {
         ("bt2020", "assumed from the colour space")
     } else if width >= 1280 || height > 576 {
@@ -613,8 +794,15 @@ fn findings(c: &Value, content: &str, deep_percent: f64) -> Vec<Value> {
 pub fn investigate(ctx: &Ctx, asset: &Value, path: &Path, content: &str, deep_percent: f64) -> Result<Value> {
     let raw = probe::ffprobe(path)?;
     let known = asset["colour"]["camera"].clone();
-    // the sidecar stays on the card: look beside this copy, then beside the original
-    let camera = camera_beside(path).or_else(|| camera_beside(&PathBuf::from(s(asset, "source_path")))).or(Some(known).filter(|k| k.is_object() && k.get("gamma").is_some()));
+    // What the camera says: with this copy, else with the original on the card, else
+    // what was read when the card was offloaded.
+    let mut camera = camera_of(path);
+    if !camera.as_ref().map(|c| c.get("gamma").is_some()).unwrap_or(false) {
+        camera = merge_camera(camera, camera_of(&PathBuf::from(s(asset, "source_path"))));
+    }
+    if !camera.as_ref().map(|c| c.get("gamma").is_some()).unwrap_or(false) {
+        camera = merge_camera(camera, Some(known).filter(|k| k.is_object() && k.get("gamma").is_some()));
+    }
     let mut c = describe(&raw, camera).ok_or_else(|| anyhow!("no picture in this file"))?;
     let duration = raw["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).or(asset["duration"].as_f64()).unwrap_or(0.0);
     match measure(path, &c, duration) {
@@ -733,10 +921,73 @@ mod tests {
         }
     }
 
+    /// A camera-unit set as a Sony camcorder writes it for each frame, with these items.
+    fn unit(items: &[(u16, &[u8])]) -> Vec<u8> {
+        let body: Vec<u8> = items.iter().flat_map(|(t, v)| [&t.to_be_bytes()[..], &(v.len() as u16).to_be_bytes()[..], v].concat()).collect();
+        let mut out = vec![0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0c, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00, 0x00, 0x83, 0x00];
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    const SLOG3: [u8; 16] = [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x06, 0x0e, 0x06, 0x04, 0x01, 0x01, 0x01, 0x06, 0x05];
+    const R709: [u8; 16] = [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00];
+    const P709: [u8; 16] = [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x06, 0x04, 0x01, 0x01, 0x01, 0x03, 0x03, 0x00, 0x00];
+    const C709: [u8; 16] = [0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x04, 0x01, 0x01, 0x01, 0x02, 0x02, 0x00, 0x00];
+
+    #[test]
+    fn the_camera_is_read_from_the_frames_of_an_mxf() {
+        // the labels as read from real clips: an FS7 in S-Log3, a Z200 in Rec.709
+        assert_eq!(curve_word(&SLOG3), Some("s-log3"));
+        assert_eq!((curve_word(&R709), primaries_word(&P709), coding_word(&C709)), (Some("rec709"), Some("rec709"), Some("rec709")));
+        assert_eq!(curve_word(&[0u8; 16]), None);
+        let m = camera_unit(&unit(&[(0x8100, &[0u8; 16]), (0x3210, &SLOG3), (0x8116, &[0xff])])).unwrap();
+        assert_eq!(m.get("gamma"), Some(&json!("s-log3")));
+        assert!(m.get("gamut").is_none());
+        // a set cut short by the end of what was read is not half-believed
+        let whole = unit(&[(0x3210, &SLOG3)]);
+        assert!(camera_unit(&whole[..whole.len() - 3]).is_none());
+
+        // In a file: the header says Rec.709 (as an FS7's does whatever it was set to),
+        // the frames say S-Log3, and the first of them starts past the first block read.
+        let dir = std::env::temp_dir().join(format!("wyvern-mxf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut data = vec![0u8; (4 << 20) - 9];
+        data[100..104].copy_from_slice(&[0x32, 0x10, 0x00, 0x10]);
+        data[104..120].copy_from_slice(&R709);
+        data.extend(unit(&[(0x8100, &[0u8; 16]), (0x3210, &SLOG3)]));
+        data.extend(vec![0u8; 5000]);
+        std::fs::write(dir.join("CLIP0001.MXF"), &data).unwrap();
+        let cam = camera_of(&dir.join("CLIP0001.MXF")).unwrap();
+        assert_eq!((s(&cam, "gamma"), s(&cam, "from")), ("s-log3".into(), "each frame of CLIP0001.MXF".into()));
+        // the sidecar gives the make and model, the frames the gamma
+        std::fs::write(dir.join("CLIP0001M01.XML"), r#"<NonRealTimeMeta><Device manufacturer="Sony" modelName="PXW-FS7"/></NonRealTimeMeta>"#).unwrap();
+        let cam = camera_of(&dir.join("CLIP0001.MXF")).unwrap();
+        assert_eq!((s(&cam, "model"), s(&cam, "gamma"), s(&cam, "from")), ("PXW-FS7".into(), "s-log3".into(), "each frame of CLIP0001.MXF".into()));
+        // ...and a sidecar that names the gamma is believed without reading the frames
+        std::fs::write(dir.join("CLIP0001M01.XML"), r#"<NonRealTimeMeta><Device manufacturer="Sony" modelName="PXW-FX9"/><Item name="CaptureGammaEquation" value="s-cinetone"/></NonRealTimeMeta>"#).unwrap();
+        let cam = camera_of(&dir.join("CLIP0001.MXF")).unwrap();
+        assert_eq!((s(&cam, "gamma"), s(&cam, "from")), ("s-cinetone".into(), "CLIP0001M01.XML".into()));
+        // a file with no frame data says nothing, and neither does a sidecar with only a model in it
+        std::fs::write(dir.join("PLAIN.MXF"), vec![0u8; 70_000]).unwrap();
+        std::fs::write(dir.join("PLAINM01.XML"), r#"<NonRealTimeMeta><Device manufacturer="Sony" modelName="PXW-FS7"/></NonRealTimeMeta>"#).unwrap();
+        assert!(camera_of(&dir.join("PLAIN.MXF")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // which makes the recording S-Log3, with the gamut it does not name said to be assumed
+        let raw = json!({"streams": [{"codec_type": "video", "pix_fmt": "yuv422p10le", "width": 1920, "height": 1080,
+                                       "color_range": "tv", "color_space": "bt709", "color_transfer": "bt709", "color_primaries": "bt709"}], "format": {}});
+        let c = describe(&raw, Some(json!({"gamma": "s-log3", "from": "each frame of CLIP0001.MXF"}))).unwrap();
+        assert_eq!((s(&c, "space"), s(&c, "space_source")), ("slog3_sgamut3cine".into(), "camera".into()));
+        assert_eq!(s(&c, "space_why"), "the camera wrote \"s-log3\" in each frame of CLIP0001.MXF, and no gamut: S-Gamut3.Cine is assumed");
+    }
+
     #[test]
     fn camera_words() {
         assert_eq!(space_from_words("s-log3-cine", "s-gamut3-cine").unwrap().0, "slog3_sgamut3cine");
         assert_eq!(space_from_words("s-log3", "s-gamut3").unwrap().0, "slog3_sgamut3");
+        assert_eq!(space_from_words("s-log3", "").unwrap().0, "slog3_sgamut3cine");
+        assert_eq!((gamut_assumed("s-log3", ""), gamut_assumed("s-log3", "s-gamut3"), gamut_assumed("rec709", "")), (", and no gamut: S-Gamut3.Cine is assumed", "", ""));
         assert_eq!(space_from_words("s-cinetone", "rec709").unwrap(), ("rec709", Some("S-Cinetone")));
         assert_eq!(space_from_words("rec2100-hlg", "rec2020").unwrap().0, "hlg");
         assert!(space_from_words("something else", "").is_none());

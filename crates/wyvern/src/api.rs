@@ -471,6 +471,10 @@ async fn assets_update(State(c): S, Json(body): Json<Value>) -> R {
         if queue_refile(&conn, id)? {
             refiled += 1;
         }
+        // its sidecars have moved with it
+        for comp in db::q(&conn, "SELECT id FROM assets WHERE companion_of=?", &[json!(id)])? {
+            queue_refile(&conn, i(&comp, "id").unwrap_or(0))?;
+        }
     }
     Ok(Json(json!({"ok": true, "refiling": refiled})))
 }

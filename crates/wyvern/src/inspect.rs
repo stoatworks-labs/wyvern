@@ -12,7 +12,7 @@ use crate::jobs::{self, Job};
 use crate::{probe, sort, storage, Ctx};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -212,9 +212,34 @@ struct Scan {
     static_runs: Vec<(usize, usize)>,
     raw: Vec<Raw>,
     stderr: String,
+    /// read again in software after the hardware decoder failed on it
+    software: bool,
 }
 
+/// A line ffmpeg writes when the hardware decoder, not the file, is at fault.
+fn hardware_failure(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("hardware accelerator") || l.contains("hwaccel") || l.contains("videotoolbox")
+}
+
+/// The Mac's hardware decoder is several times faster than software, and refuses some
+/// camera files it should read: it drops their frames and reports each one as an error.
+/// That is no fault in the recording, so such a file is read again in software.
 fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg) -> Result<Scan> {
+    if cfg!(target_os = "macos") {
+        if let Some(sc) = scan_pass(ctx, job, path, fps, duration, cfg, true)? {
+            return Ok(sc);
+        }
+        jobs::progress(ctx, job, 0.0, "the hardware decoder failed on this file: reading it in software");
+    }
+    let mut sc = scan_pass(ctx, job, path, fps, duration, cfg, false)?.ok_or_else(|| anyhow!("the picture could not be read"))?;
+    sc.software = cfg!(target_os = "macos");
+    Ok(sc)
+}
+
+/// One pass over the picture. `hardware`: decode with the Mac's hardware decoder, and
+/// give up with `None` as soon as it reports a failure of its own.
+fn scan_pass(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, hardware: bool) -> Result<Option<Scan>> {
     let maxflick = ((cfg.p("flicker", "max_flicker") * fps).round() as usize).max(2);
     let min_blocks = cfg.p("region_dropout", "min_blocks") as usize;
     let vf = format!(
@@ -226,7 +251,7 @@ fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &C
     );
     let mut cmd = crate::tool_cmd("ffmpeg")?;
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
-    if cfg!(target_os = "macos") {
+    if hardware {
         cmd.args(["-hwaccel", "videotoolbox"]);
     }
     cmd.arg("-i").arg(path).args([
@@ -234,12 +259,30 @@ fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &C
     ]);
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut out = std::io::BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
-    let mut errpipe = child.stderr.take().unwrap();
+    let errpipe = child.stderr.take().unwrap();
+    let hw_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = hw_failed.clone();
     let errthread = std::thread::spawn(move || {
-        let mut t = String::new();
-        let _ = errpipe.read_to_string(&mut t);
+        let mut r = std::io::BufReader::new(errpipe);
+        let (mut t, mut raw) = (String::new(), Vec::new());
+        loop {
+            raw.clear();
+            match r.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&raw);
+            if hardware && hardware_failure(&line) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            t.push_str(&line);
+        }
         t
     });
+    let gave_up = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     let mut flat_runs = Vec::new();
     let mut static_runs = Vec::new();
@@ -259,6 +302,11 @@ fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &C
     let mut last = std::time::Instant::now();
 
     while out.read_exact(&mut buf).is_ok() {
+        if hw_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            gave_up(&mut child);
+            let _ = errthread.join();
+            return Ok(None);
+        }
         let gy = &buf[0..NB];
         let dy = &buf[NB..2 * NB];
         let gu = &buf[2 * NB..3 * NB];
@@ -367,6 +415,9 @@ fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &C
     }
     let _ = child.wait();
     let stderr = errthread.join().unwrap_or_default().trim().to_string();
+    if hw_failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(None);
+    }
     if let Some((s0, fk, yuv)) = flat {
         flat_runs.push((s0, n - 1, fk, yuv));
     }
@@ -380,7 +431,7 @@ fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &C
         let tail: String = stderr.chars().rev().take(300).collect::<String>().chars().rev().collect();
         bail!("no frames decoded: {}", if tail.is_empty() { "unknown ffmpeg error".into() } else { tail });
     }
-    Ok(Scan { frames: n, flat_runs, static_runs, raw, stderr })
+    Ok(Some(Scan { frames: n, flat_runs, static_runs, raw, stderr, software: false }))
 }
 
 /// Presentation time of every video frame, from the container (no decoding).
@@ -415,6 +466,9 @@ fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, con
     let sc = scan_video(ctx, job, path, fps, duration, cfg)?;
     let nframes = sc.frames;
     summary.insert("frames".into(), json!(nframes));
+    if sc.software {
+        notes.push("read with the software decoder: this Mac's hardware decoder could not decode the file".into());
+    }
     if !sc.stderr.is_empty() {
         let lines = sc.stderr.lines().count();
         let tail: Vec<&str> = sc.stderr.lines().rev().take(4).collect();

@@ -69,12 +69,17 @@ LUT without starting the server; `wyvern lut --list` names the colour spaces.
    names and codes, type codes and their "also recognised by" words), then the offload's
    defaults. The session is the one in that space the recording overlaps most.
    Anything unplaced is still copied, under `_UNSORTED`, and moves into place when sorted
-   by hand. A card seen twice is recognised and not copied again.
+   by hand. A card seen twice is recognised and not copied again. A file a camera wrote
+   to go with a clip (`C0001M01.XML` beside `C0001.MP4`) is filed beside that clip, and
+   follows it if the clip is renamed or moved.
 4. **Inspection** — every frame is reduced to a 32x18 grid and searched for black, flat
    colour, region dropouts, flicker, stutter and freezes; plus missing frames, decode
    errors, audio dropouts and silence, clipping, dead channels, loudness, track-length
    and format mismatches, and recordings that do not cover their session. Each check can
    be switched off and tuned per show. Findings come with before | during | after frames.
+   On a Mac the picture is decoded by the hardware decoder; a file it fails on (it drops
+   frames of some Sony XAVC S clips and reports each as an error) is read again in
+   software, and says so in its notes.
 5. **Colour** — what each recording is in: pixel format, bit depth, matrix, range and
    colour space, and whether its levels agree with its flags. See below.
 6. **Transcode** — ffmpeg presets, run on demand or automatically after offload, always
@@ -84,9 +89,12 @@ LUT without starting the server; `wyvern lut --list` names the colour spaces.
 
 **Investigation.** The colour space of a recording is taken, in this order, from what was
 set by hand, the camera's own metadata (the `…M01.XML` a Sony camera writes beside each
-clip, and gamma words in the file's tags), the file's flags, and otherwise assumed to be
-ordinary video. Matrix and range come from the flags, or from the picture size when there
-are none. Up to 24 frames spread through the recording are then measured in the file's
+clip, the camera data in every frame of an MXF file, and gamma words in the file's tags),
+the file's flags, and otherwise assumed to be ordinary video. The frame data matters
+because a Sony MXF's header says Rec.709 whatever the camera was set to, and a PXW-FS7's
+sidecar says nothing about colour: its S-Log3 clips are only labelled in their frames.
+Where a camera names S-Log3 and no gamut, S-Gamut3.Cine is assumed and said to be.
+Matrix and range come from the flags, or from the picture size when there are none. Up to 24 frames spread through the recording are then measured in the file's
 own pixel format, and these checks (group *Colour* on the Checks page) look at the result:
 
 | Check | Raised when |
@@ -111,8 +119,13 @@ Log3G10, F-Log, F-Log2, Apple Log, ACEScct and ACEScc. A transform is applied as
 - a transcode preset set to *Transform through ACES* builds the LUT for each recording's
   own colour space and applies it with ffmpeg. Recordings that are already Rec.709 or
   sRGB pass through untouched, so one preset can be run over a whole show;
-- a preset can instead apply a `.cube` file from the LUT library, given the picture
-  either opened out to 0–1 or as the file's own code values;
+- a preset can instead apply a `.cube` file from the LUT library. What the LUT expects
+  and what it gives are set separately: a picture with black at 0 and white at 1, or
+  code values. A camera maker's log LUT as an editor uses it (Sony's S-Log3 LUTs supplied
+  with DaVinci Resolve, for one) expects code values and gives a picture; the same LUT
+  made for a LUT box gives code values back;
+- either kind of preset can add an offset to red, green and blue just before the LUT:
+  an exposure trim on a log picture, as the Offset control of a grading program is;
 - the Colour page and `wyvern lut` write `.cube` files to take to a monitor, a LUT box or
   an editor.
 
@@ -248,10 +261,17 @@ crates/wyvern/static   the UI (plain JS, no build step)
 - Colour: S-Log2, F-Log, F-Log2, HLG, Rec.2020 and Canon Log 3 with BT.709 or BT.2020
   primaries were not compared with another implementation: their curves were only
   checked to run both ways and to put a grey card where the makers say.
-- Colour: camera metadata was read from real Sony XML sidecars (PXW-FX9) only. Other
-  makers' recordings are known by their flags or tags, or set by hand.
+- Colour: camera metadata was read from real Sony clips only (sidecars of a PXW-FX9 and
+  PXW-Z200, frame data of a PXW-FS7, PXW-FX9 and PXW-Z200). In frame data the labels for
+  Rec.709, S-Cinetone and one of Sony's two S-Log3 labels were checked against those
+  clips; S-Log2, the other S-Log3 label, HLG, PQ and the S-Gamut labels are from the
+  published lists. Other makers' recordings are known by their flags or tags, or set by
+  hand.
+- Colour: the ACES output transform is a neutral rendering, not a camera's own look. A
+  log camera recorded beside a live mix that carried the camera's monitor LUT matches
+  that mix far better through the maker's LUT (with an offset) than through ACES.
 - Colour: only the colour space can be set by hand. A recording with a wrong range or
   matrix flag is reported, and still converted as flagged.
-- Colour: a LUT at data levels into a video-range result clips anything it puts below
-  code 64 or above 940.
+- Colour: a LUT that gives code values, into a video-range result, clips anything it
+  puts below code 64 or above 940.
 - No MHL export; the recordings index CSV carries each file's checksum.

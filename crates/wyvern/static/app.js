@@ -723,7 +723,11 @@ PAGES.transcode = async () => {
     if (!c) return '';
     const out = [];
     if (c.transform === 'aces') out.push(`${!c.from || c.from === 'auto' ? 'each recording\'s own space' : nameOf(cat.spaces, c.from) || c.from} → ${nameOf(cat.targets, c.to) || nameOf(cat.spaces, c.to) || c.to}`);
-    if (c.transform === 'lut') out.push(`LUT "${nameOf(luts, c.lut_id) || 'missing'}"` + (c.levels === 'data' ? ' at data levels' : ''));
+    if (c.transform === 'lut') {
+      const dataIn = c.levels === 'data', dataOut = c.levels_out ? c.levels_out === 'data' : dataIn;
+      out.push(`LUT "${nameOf(luts, c.lut_id) || 'missing'}"` + (dataIn && dataOut ? ' at data levels' : dataIn ? ', code values in, picture out' : dataOut ? ', picture in, code values out' : ''));
+    }
+    if (c.transform && c.transform !== 'none' && c.offset) out.push(`offset ${c.offset > 0 ? '+' : ''}${c.offset}`);
     if (c.pix) out.push(nameOf(cat.pix, c.pix) || c.pix);
     if (c.matrix) out.push(MATRIX[c.matrix] || c.matrix);
     if (c.range) out.push(c.range === 'full' ? 'full range' : 'video range');
@@ -738,27 +742,33 @@ PAGES.transcode = async () => {
       from: pickC([['auto', 'Whatever each recording is in'], ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name}`])], c0.from || 'auto'),
       to: pickC([...cat.targets.map((t) => [t.id, t.name]), ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name} (no tone mapping)`])], c0.to || 'aces_rec709'),
       lut_id: pickC(luts.length ? luts.map((l) => [l.id, l.name]) : [['', 'No LUTs in the library yet: add them on the Colour page']], c0.lut_id),
-      levels: pickC([['video', 'Video levels opened out to 0–1, as editors and ffmpeg do'], ['data', 'The code values as they are in the file (data levels)']], c0.levels || 'video'),
+      levels: pickC([['video', 'A picture with black at 0 and white at 1: video levels opened out, as editors and ffmpeg do'], ['data', 'The code values as they are in the file (data levels)']], c0.levels || 'video'),
+      levels_out: pickC([['', 'The same as it expects'], ['video', 'A picture with black at 0 and white at 1'], ['data', 'Code values, with video levels in them']], c0.levels_out || ''),
+      offset: fieldInput({ type: 'number', placeholder: '0' }, c0.offset || ''),
       tag: pickC(cat.tags.map((t) => [t.id, t.name]), c0.tag || ''),
       pix: pickC([['', 'As the recording, or as the ffmpeg options say'], ...cat.pix.map((x) => [x.id, `${x.name} (${x.id})`])], c0.pix),
       matrix: pickC([['', 'Automatic: the target\'s, else the recording\'s'], ...cat.matrices.map((m) => [m.id, m.name])], c0.matrix),
       range: pickC([['', 'As the recording'], ...cat.ranges.map((r) => [r.id, r.name])], c0.range),
     };
-    const rowsOf = { aces: ['from', 'to'], lut: ['lut_id', 'levels', 'tag'] };
-    const LABEL = { transform: 'Colour', from: 'From', to: 'To', lut_id: 'LUT', levels: 'The LUT expects', tag: 'Flag the result as', pix: 'Pixel format', matrix: 'YUV matrix', range: 'Range' };
+    const rowsOf = { aces: ['from', 'to', 'offset'], lut: ['lut_id', 'levels', 'levels_out', 'offset', 'tag'] };
+    const LABEL = { transform: 'Colour', from: 'From', to: 'To', lut_id: 'LUT', levels: 'The LUT expects', levels_out: 'The LUT gives', offset: 'Offset first', tag: 'Flag the result as', pix: 'Pixel format', matrix: 'YUV matrix', range: 'Range' };
     const HELP = {
       transform: 'Done ahead of any filters in the options above. Audio-only presets (-vn) are left alone.',
       from: 'Recordings that are already Rec.709 or sRGB pass through untouched when this is left to each recording.',
+      levels_out: 'A camera maker\'s log LUT as an editor uses it (Sony\'s S-Log3 LUTs supplied with Resolve, for one) expects code values and gives a picture. The same LUT made for a LUT box gives code values back.',
+      offset: 'Added to red, green and blue just before the LUT or transform, as a fraction of its input scale: an exposure trim on a log picture. −0.02 darkens a little; on S-Log3 code values 0.077 is one stop. Leave empty for none.',
       pix: 'RGB or YUV, and how deep. Converting between them uses the matrix and range found for each recording.',
     };
     const cells = {};
-    const colourRows = ['transform', 'from', 'to', 'lut_id', 'levels', 'tag', 'pix', 'matrix', 'range'].flatMap((k) => (cells[k] = [h('label', {}, LABEL[k]), C[k], HELP[k] ? h('div', { class: 'help' }, HELP[k]) : null].filter(Boolean)));
-    const show = () => { for (const [t, keys] of Object.entries(rowsOf)) for (const k of keys) for (const el of cells[k]) el.hidden = C.transform.value !== t; };
+    const colourRows = ['transform', 'from', 'to', 'lut_id', 'levels', 'levels_out', 'offset', 'tag', 'pix', 'matrix', 'range'].flatMap((k) => (cells[k] = [h('label', {}, LABEL[k]), C[k], HELP[k] ? h('div', { class: 'help' }, HELP[k]) : null].filter(Boolean)));
+    const show = () => { for (const k of new Set(Object.values(rowsOf).flat())) for (const el of cells[k]) el.hidden = !(rowsOf[C.transform.value] || []).includes(k); };
     C.transform.onchange = show;
     const readColour = () => {
       const t = C.transform.value, out = { transform: t || 'none' };
       if (t === 'aces') Object.assign(out, { from: C.from.value, to: C.to.value });
       if (t === 'lut') Object.assign(out, { lut_id: C.lut_id.value === '' ? null : Number(C.lut_id.value), levels: C.levels.value, tag: C.tag.value });
+      if (t === 'lut' && C.levels_out.value) out.levels_out = C.levels_out.value;
+      if (t && Number(C.offset.value)) out.offset = Number(C.offset.value);
       for (const k of ['pix', 'matrix', 'range']) if (C[k].value) out[k] = C[k].value;
       return Object.keys(out).length === 1 && !t ? null : out;
     };

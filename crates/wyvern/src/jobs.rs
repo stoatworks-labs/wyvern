@@ -195,7 +195,7 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
                     }
                     if sm.kind == "video" {
                         // what the file and the camera say; the picture is measured later
-                        colour = colourscan::describe(&raw, colourscan::camera_beside(path));
+                        colour = colourscan::describe(&raw, colourscan::camera_of(path));
                     }
                     sum = Some(sm);
                 }
@@ -235,6 +235,7 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
             new_ids.push((id, name));
         }
     }
+    sort::link_companions(&ctx.db(), off_id)?;
     if i(off, "auto_copy") == Some(1) {
         let c = ctx.db();
         for (id, name) in new_ids {

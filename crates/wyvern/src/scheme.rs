@@ -139,6 +139,17 @@ fn tidy_name(name: &str) -> String {
 
 /// Path of a recording relative to the show folder, before collisions are resolved.
 pub fn dest_rel(c: &Connection, asset: &Value, show: &Value) -> Result<String> {
+    // A sidecar goes beside its recording, and takes the recording's new name if it has
+    // been given one: C0001M01.XML stays findable as the M01 of whatever C0001 became.
+    if let Some(lead) = i(asset, "companion_of").map(|id| db::one(c, "SELECT file_name, dest_rel FROM assets WHERE id=?", &[json!(id)])).transpose()?.flatten() {
+        let (lead_dest, own) = (s(&lead, "dest_rel"), s(asset, "file_name"));
+        if let (false, Some(tail)) = (lead_dest.is_empty(), crate::sort::companion_tail(&s(&lead, "file_name"), &own)) {
+            let (dir, file) = lead_dest.rsplit_once('/').unwrap_or(("", lead_dest.as_str()));
+            let (stem, ext) = split_ext(file);
+            let name = if tail.starts_with('.') { format!("{stem}{ext}{}", split_ext(&own).1) } else { format!("{stem}{tail}{}", split_ext(&own).1) };
+            return Ok(format!("{dir}/{name}").trim_start_matches('/').to_string());
+        }
+    }
     let tok = tokens(c, asset, show)?;
     let typ = match i(asset, "type_id") {
         Some(id) => db::one(c, "SELECT * FROM recording_types WHERE id=?", &[json!(id)])?,
@@ -182,6 +193,10 @@ pub fn refresh(c: &Connection, asset_id: i64) -> Result<String> {
         rel = format!("{stem}_{n}{ext}");
     }
     db::exec(c, "UPDATE assets SET dest_rel=? WHERE id=?", &[json!(rel), json!(asset_id)])?;
+    // its sidecars go with it
+    for comp in db::q(c, "SELECT id FROM assets WHERE companion_of=? AND id!=?", &[json!(asset_id), json!(asset_id)])? {
+        crate::sort::follow(c, i(&comp, "id").unwrap_or(0))?;
+    }
     Ok(rel)
 }
 

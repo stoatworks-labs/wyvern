@@ -228,9 +228,13 @@ enum Lut {
     None,
     /// Made here through ACES: (from, to), written when the output levels are known.
     Aces(&'static colour::Space, String),
-    /// An imported .cube: file under the LUT folder, its name, and whether it expects
-    /// code values as they are in the file ("data") rather than video levels opened out.
-    File(String, String, bool),
+    /// An imported .cube: file under the LUT folder, its name, whether it expects code
+    /// values as they are in the file ("data") rather than video levels opened out to
+    /// 0..1, and whether what it gives is code values too. The two are separate because
+    /// a camera maker's log LUT as an editor uses it takes code values and gives a
+    /// picture with black at 0 and white at 1, while the same LUT made for a LUT box
+    /// gives code values back.
+    File(String, String, bool, bool),
 }
 
 /// The colour a recording is in: what the investigation stored, or a quick look now.
@@ -238,7 +242,7 @@ pub fn source_of(asset: &Value, path: &Path) -> Result<Value> {
     if asset["colour"].is_object() && !s(&asset["colour"], "pix_fmt").is_empty() {
         return Ok(asset["colour"].clone());
     }
-    colourscan::describe(&crate::probe::ffprobe(path)?, colourscan::camera_beside(path)).ok_or_else(|| anyhow!("no picture in this file"))
+    colourscan::describe(&crate::probe::ffprobe(path)?, colourscan::camera_of(path)).ok_or_else(|| anyhow!("no picture in this file"))
 }
 
 /// Does this preset ask for anything to be done about colour?
@@ -300,11 +304,22 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
         }
         "lut" => {
             let (file, name) = imported.ok_or_else(|| anyhow!("the preset does not say which LUT to use"))?;
-            Lut::File(file, name, s(spec, "levels") == "data")
+            let data_in = s(spec, "levels") == "data";
+            // a preset that says nothing about the way out means the same at both ends
+            let data_out = match s(spec, "levels_out").as_str() {
+                "data" => true,
+                "video" => false,
+                _ => data_in,
+            };
+            Lut::File(file, name, data_in, data_out)
         }
         _ => Lut::None,
     };
     let lut_used = !matches!(lut, Lut::None);
+    // A trim added to every channel just ahead of the LUT, as a fraction of the scale the
+    // LUT works on: an exposure trim on a log picture.
+    let offset = if lut_used { spec["offset"].as_f64().unwrap_or(0.0).clamp(-0.5, 0.5) } else { 0.0 };
+    let trim = if offset.abs() >= 1e-6 { format!(", after an offset of {offset:+.3}") } else { String::new() };
 
     // what the result is to be
     let out_pix = s(spec, "pix");
@@ -365,10 +380,13 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
         // to RGB, with the recording's own matrix and range
         let (b, w) = cal_in(&planar, &src_matrix, rng(&src_range))?;
         f.push(to_rgb_filters(&model, &src_matrix, rng(&src_range)));
-        let data = matches!(&lut, Lut::File(_, _, true));
+        let data = matches!(&lut, Lut::File(_, _, true, _));
+        let data_out = matches!(&lut, Lut::File(_, _, _, true));
         let (lo, hi) = (64.0 / 1023.0, 940.0 / 1023.0);
         let opened = src_range != "full" && !is_rgb; // video levels were opened out to 0..1
         f.extend(if data && opened { levels(b, w, lo, hi) } else { levels(b, w, 0.0, 1.0) });
+        // the offset moves everything by the same amount: a slope of exactly one
+        f.extend(levels((-offset).max(0.0), (1.0 - offset).min(1.0), offset.max(0.0), (1.0 + offset).min(1.0)));
         match &lut {
             Lut::Aces(from, to) => {
                 // In two stages, which is what keeps saturated colours right: see `colour::Transform::staged`.
@@ -380,17 +398,23 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
                     f.push(format!("lut1d=file={finish}:interp=linear"));
                 }
                 cwd = Some(dir.to_path_buf());
-                said.push(format!("{} → {}", from.name, colour::target_name(to)));
+                said.push(format!("{} → {}{trim}", from.name, colour::target_name(to)));
             }
-            Lut::File(file, name, _) => {
+            Lut::File(file, name, _, _) => {
                 f.push(format!("lut3d=file={file}:interp=tetrahedral"));
                 cwd = Some(dir.to_path_buf());
-                said.push(format!("{} through the LUT \"{name}\"{}", colour::label(space), if data { " at data levels" } else { "" }));
+                let how = match (data, data_out) {
+                    (true, true) => " at data levels",
+                    (true, false) => ", which is given code values and gives a picture",
+                    (false, true) => ", which is given a picture and gives code values",
+                    (false, false) => "",
+                };
+                said.push(format!("{} through the LUT \"{name}\"{how}{trim}", colour::label(space)));
             }
             Lut::None => {}
         }
-        // and back
-        let closing = data && out_range == "limited";
+        // and back: code values from the LUT are opened out as the recording's were
+        let closing = data_out && out_range == "limited";
         if out_rgb {
             f.extend(if closing { levels(lo, hi, 0.0, 1.0) } else { None });
             f.push(format!("format={out_fmt}"));

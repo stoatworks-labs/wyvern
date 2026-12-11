@@ -82,11 +82,20 @@ PAGES.sound = async () => {
   const fixCell = (o) => {
     if (!o) return h('span', { class: 'dimtext' }, 'not looked at');
     if (o.status === 'failed') return [badge('failed', 'bad'), h('div', { class: 'sub' }, o.error)];
-    const d = o.detail || {}, n = (d.patched || []).length;
-    if (!n) return [badge('none found', 'good')];
+    const d = o.detail || {}, n = (d.patched || []).length, cam = d.camera || [], lv = d.level || {};
+    // what its camera had to give: sound that came in far too quiet, dead stretches, a break
+    const KIND = { 'too quiet': 'the whole of what the camera covers', dead: 'dead sound', break: 'a break in the recording' };
+    const camLines = [
+      d.sound_replaced ? h('div', {}, badge('sound replaced', 'bad'), h('span', { class: 'sub' }, ` the camera's: the recording came in ${lv.rec_vs_cam_db} dB against its camera, where this space is usually ${lv.usual_db > 0 ? '+' : ''}${lv.usual_db} dB`)) : null,
+      !d.sound_replaced && cam.length ? h('div', {}, badge(cam.length + (cam.length === 1 ? ' stretch' : ' stretches') + ' from the camera', 'warn')) : null,
+      cam.length ? h('div', { class: 'sub mono' }, cam.slice(0, 8).map((x) => `${tsec(x.at).slice(0, -3)} ${KIND[x.kind] || x.kind}, ${Math.round(x.seconds * 10) / 10} s of ${x.camera} at ${x.gain_db > 0 ? '+' : ''}${x.gain_db} dB`).join(' · ') + (cam.length > 8 ? ' …' : '')) : null,
+      !cam.length && lv.rec_vs_cam_db != null ? h('div', { class: 'sub dimtext' }, `${lv.rec_vs_cam_db > 0 ? '+' : ''}${lv.rec_vs_cam_db} dB against its camera` + (lv.usual_db != null ? ` (this space is usually ${lv.usual_db > 0 ? '+' : ''}${lv.usual_db})` : '')) : null,
+      d.camera_note ? h('div', { class: cam.length || /dead sound/.test(d.camera_note) ? 'sub' : 'sub dimtext' }, /^No camera recording placed/.test(d.camera_note) ? 'no camera placed by its sound to compare with' : d.camera_note) : null,
+    ];
+    if (!n) return [cam.length ? null : badge('none found', 'good'), ...camLines];
     return [badge(n + (n === 1 ? ' dropout filled' : ' dropouts filled'), 'warn'),
       h('div', { class: 'sub' }, (d.period ? `a ${d.fault_ms} ms fault about every ${Math.round(d.period)} s · ` : '') + baseName(o.path)),
-      h('div', { class: 'sub mono' }, d.patched.slice(0, 12).map((x) => tsec(x.at).slice(0, -3)).join('  ') + (n > 12 ? '  …' : ''))];
+      h('div', { class: 'sub mono' }, d.patched.slice(0, 12).map((x) => tsec(x.at).slice(0, -3)).join('  ') + (n > 12 ? '  …' : '')), ...camLines];
   };
   const voiceCell = (o) => {
     if (!o) return h('span', { class: 'dimtext' }, 'not made');
@@ -564,6 +573,7 @@ PAGES.handoff = async () => {
       h('span', { class: 'grow sub' }, (dv.drives || []).length ? `${dv.drives.length} drive${dv.drives.length > 1 ? 's' : ''}. ` + (dv.auto ? 'A copy starts by itself as soon as something is made and proved.' : 'Copies are started by hand.') + ' Only what a drive lacks is sent; every file is written under a temporary name, flushed to the disk, read back from the disk and compared before it is given its name. One copy at a time to a drive; drives side by side.' : 'No drives yet. Name the drives this show\'s folders go out on, and the folder on each to copy into.'),
       h('button', { onclick: deliverSettings }, 'Settings…'), h('button', { onclick: again }, 'Look again'),
       h('button', { class: 'primary', title: 'In the order it has to be ready: the one copy of every recording is brought up to date and proved, then every editor\'s folder not made yet is made. Nothing else is started.', onclick: tonight }, 'Get tonight\'s folders ready')),
+    H.deliver && H.deliver.power && H.deliver.power.battery ? h('div', { class: 'warn' }, `This computer is running on its battery${H.deliver.power.percent != null ? ` (${H.deliver.power.percent}%)` : ''}. A long copy started now can run it flat part-way: plug it in first.`) : null,
     !H.deliver || H.deliver.asking ? ((dv.drives || []).length ? h('p', { class: 'sub' }, 'Looking for the drives…') : null) : H.deliver.error ? h('div', { class: 'warn' }, H.deliver.error)
       : (H.deliver.drives || []).length ? h('table', { style: 'margin-top:10px' }, h('tbody', {}, H.deliver.drives.map((d) => h('tr', {},
         h('td', {}, h('b', {}, d.name), ' ', badge(d.there ? 'there' : 'not there', d.there ? 'good' : 'warn'), h('span', { class: 'sub' }, ' takes ' + (d.what || ['backup', 'handoff']).map((w) => WHAT[w] || w).join(' and ')), h('div', { class: 'help mono' }, d.path),

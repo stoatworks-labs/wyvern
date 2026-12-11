@@ -378,10 +378,18 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
     let mut repaired = Track { name: "Repaired sound".into(), video: false, sound: true, enabled: true, clips: Vec::new() };
     let mut voice = Track { name: "Voice".into(), video: false, sound: true, enabled: true, clips: Vec::new() };
     let mut at = 0.0;
+    // the last clip of repaired sound, where its file runs on past its recording across a break
+    let mut runs_on: Option<(usize, f64)> = None;
     for p in cover(&pgm.iter().map(|r| (r.start, r.dur)).collect::<Vec<_>>(), t0, t1) {
         match p {
-            Piece::Gap(len) => at += len,
+            Piece::Gap(len) => {
+                if let Some((k, extra)) = runs_on.take() {
+                    repaired.clips[k].len += len.min(extra);
+                }
+                at += len
+            }
             Piece::Clip { src, offset, len } => {
+                runs_on = None;
                 let r = pgm[src];
                 let Some(path) = storage::readable(c, &r.asset)? else {
                     at += len;
@@ -390,9 +398,14 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
                 let k = tl.add_media(media_of(&r.asset, &path, "1 PROGRAMME"));
                 programme.clips.push(Clip { media: k, offset, len, at });
                 let id = i(&r.asset, "id");
+                let fixed = db::one(c, "SELECT detail FROM outputs WHERE kind='soundfix' AND asset_id=? AND status='done'", &[r.asset["id"].clone()])?.map(|o| o["detail"].clone()).unwrap_or(Value::Null);
+                let extra = f(&fixed, "extra_tail_s").unwrap_or(0.0);
                 for (kind, track, chans) in [("soundfix", &mut repaired, i(&r.asset, "channels").unwrap_or(2)), ("voice", &mut voice, 1)] {
                     if let Some(file) = finish::output_file(c, kind, id, None, "")? {
-                        let k = tl.add_media(Media { name: file.file_name().unwrap_or_default().to_string_lossy().to_string(), path: file, dur: r.dur, fps: 0.0, w: 0, h: 0, channels: chans.max(1), video: false, still: false, tc: 0.0, folder: "4 SOUND", asset_id: None });
+                        if kind == "soundfix" && extra > 0.0 && offset + len >= r.dur - 0.05 {
+                            runs_on = Some((track.clips.len(), extra));
+                        }
+                        let k = tl.add_media(Media { name: file.file_name().unwrap_or_default().to_string_lossy().to_string(), path: file, dur: r.dur + if kind == "soundfix" { extra } else { 0.0 }, fps: 0.0, w: 0, h: 0, channels: chans.max(1), video: false, still: false, tc: 0.0, folder: "4 SOUND", asset_id: None });
                         track.clips.push(Clip { media: k, offset, len, at });
                     }
                 }
@@ -407,7 +420,23 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
                     tl.markers.push(Marker { at: at + (es - offset).max(0.0), len: (ee - es).max(0.0), name: names.get(&check).cloned().unwrap_or(check), colour: if s(&e, "confidence") == "high" { "Red" } else { "Yellow" },
                                              note: format!("{:.2} s{}; {} confidence", ee - es, if win.is_empty() { String::new() } else { format!(", in the {win} box") }, s(&e, "confidence")) });
                 }
-                if let Some(o) = db::one(c, "SELECT detail FROM outputs WHERE kind='soundfix' AND asset_id=? AND status='done'", &[r.asset["id"].clone()])? {
+                // where the repaired sound is the camera's
+                for l in fixed["camera"].as_array().into_iter().flatten() {
+                    let (es, secs) = (f(l, "at").unwrap_or(0.0), f(l, "seconds").unwrap_or(0.0));
+                    if es + secs <= offset || es >= offset + len + extra {
+                        continue;
+                    }
+                    let (a, z) = (es.max(offset), (es + secs).min(offset + len + extra));
+                    let what = match s(l, "kind").as_str() {
+                        "too quiet" => "Sound replaced: the camera's",
+                        "break" => "Break in the recording: sound from the camera",
+                        _ => "Dead sound filled from the camera",
+                    };
+                    tl.markers.push(Marker { at: at + a - offset, len: z - a, name: what.into(), colour: "Yellow",
+                                             note: format!("{:.1} s on the repaired sound track are the sound of {} at {:+.1} dB", z - a, s(l, "camera"), f(l, "gain_db").unwrap_or(0.0)) });
+                }
+                {
+                    let o = json!({"detail": fixed});
                     for hole in o["detail"]["patched"].as_array().into_iter().flatten() {
                         let (es, ms) = (f(hole, "at").unwrap_or(0.0), f(hole, "ms").unwrap_or(0.0));
                         if es >= offset && es <= offset + len {

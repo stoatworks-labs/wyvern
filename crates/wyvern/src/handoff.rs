@@ -94,9 +94,25 @@ pub(crate) fn safe(v: &str) -> String {
     scheme::segment(&cut)
 }
 
-/// A burst of black flashes in a slide box, to be patched.
+/// What a patch clip is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hold {
+    /// black frames in the slide box, each replaced by the last good frame before it
+    Flash,
+    /// the box goes black and stays black to the end of the recording: the box as it is in the patch's first
+    /// frame, a second before the black, held to the end
+    End,
+    /// the recorder stopped and started again: the last whole frame before the break, held across it
+    Gap,
+}
+
+/// A clip to lay over the programme: a burst of black flashes in a slide box patched, the
+/// slide held to the end of a recording, or a frame held across a break.
 #[derive(Clone, Debug)]
 pub struct Patch {
+    pub kind: Hold,
+    /// seconds of it on the timeline (a hold across a break is made a second longer than it is laid)
+    pub len: f64,
     pub src: PathBuf,
     pub fps: f64,
     /// the slide box, in the recording's own pixels: x, y, w, h
@@ -114,11 +130,41 @@ pub struct Patch {
 /// Frames kept either side of a burst, so that a patch starts and ends on good picture.
 const PAD: i64 = 12;
 
+/// The slide box of a recording went black at frame `a` and was still black at `end`
+/// seconds. If that is the end of the recording, and the black starts inside the clip
+/// (`offset`, `len`: the seconds of the recording the timeline uses) with a second of
+/// picture before it, the patch that hides it: (its first frame, how many). It starts a
+/// second before the black, because the last frames before a laptop is unplugged are
+/// already breaking up, and runs to the end of the clip.
+fn end_hold(fps: f64, dur: f64, offset: f64, len: f64, a: i64, end: f64, max_s: f64) -> Option<(i64, i64)> {
+    let sec = fps.round() as i64;
+    let first = a - sec;
+    let last = ((offset + len).min(dur) * fps).floor() as i64;
+    if end < dur - 0.2 || end - a as f64 / fps > max_s || first < 0 || (first as f64 / fps) < offset || a >= last {
+        return None;
+    }
+    Some((first, last - first))
+}
+
+/// The breaks in a row of clips that a held frame bridges: for each, which clip ends at
+/// it and how long it is. A clip is (where it is on the timeline, its length, where it
+/// starts in its file, the file's length); the clip before a break must run to the end
+/// of its file, or what follows it is a cut, not a break in the recording.
+fn breaks(clips: &[(f64, f64, f64, f64)], max_s: f64) -> Vec<(usize, f64)> {
+    clips.windows(2).enumerate().filter_map(|(k, w)| {
+        let gap = w[1].0 - (w[0].0 + w[0].1);
+        (gap > 0.1 && gap <= max_s && w[0].2 + w[0].1 >= w[0].3 - 0.1).then_some((k, gap))
+    }).collect()
+}
+
 /// The patches a session's programme needs: one for each burst of flashes that
-/// inspection found in the slide box.
+/// inspection found in the slide box, one where the box goes black to the end of a
+/// recording, and one for each break between two recordings.
 fn patches(c: &Connection, show: &Value, tl: &Timeline) -> Result<Vec<Patch>> {
     let mut out = Vec::new();
     let Some(track) = tl.tracks.iter().find(|t| t.name == "Programme") else { return Ok(out) };
+    let opt = finish::section(show, "handoff");
+    let stem_of = |name: &str| Path::new(name).file_stem().unwrap_or_default().to_string_lossy().to_string();
     for clip in &track.clips {
         let m = &tl.media[clip.media];
         let Some(aid) = m.asset_id else { continue };
@@ -126,7 +172,18 @@ fn patches(c: &Connection, show: &Value, tl: &Timeline) -> Result<Vec<Patch>> {
         let fps = if m.fps > 0.0 { m.fps } else { tl.fps };
         for e in db::q(c, "SELECT start, end, detail FROM events WHERE asset_id=? AND check_id='window_black' ORDER BY start", &[json!(aid)])? {
             let d = &e["detail"];
-            if s(d, "window") != win.name || d["long"] == json!(true) {
+            if s(d, "window") != win.name {
+                continue;
+            }
+            if d["long"] == json!(true) {
+                // black for longer than a flash is left alone (a slide can be black on purpose), unless it lasts
+                // to the end of the recording: the laptop was unplugged before the recorder stopped
+                let a = i(d, "start_frame").unwrap_or_else(|| (f(&e, "start").unwrap_or(0.0) * fps).round() as i64);
+                if let Some((first, frames)) = end_hold(fps, m.dur, clip.offset, clip.len, a, f(&e, "end").unwrap_or(0.0), f(&opt, "end_hold_s").unwrap_or(120.0)) {
+                    let day = tl.start + clip.at + a as f64 / fps - clip.offset;
+                    out.push(Patch { kind: Hold::End, len: frames as f64 / fps, src: m.path.clone(), fps, win: (win.x, win.y, win.w, win.h), first, frames, black: Vec::new(),
+                                     name: format!("{} slide hold {}.mp4", stem_of(&m.name), talks::hms(day.floor() as i64).replace(':', "")), at: clip.at + first as f64 / fps - clip.offset });
+                }
                 continue;
             }
             let flashes: Vec<(i64, i64)> = d["flashes"].as_array().into_iter().flatten().filter_map(|x| Some((x[0].as_i64()?, x[1].as_i64()?))).collect();
@@ -139,27 +196,49 @@ fn patches(c: &Connection, show: &Value, tl: &Timeline) -> Result<Vec<Patch>> {
             // named for the second its first black frame falls in
             let day = tl.start + clip.at + a as f64 / fps - clip.offset;
             out.push(Patch {
+                kind: Hold::Flash,
+                len: (last - first) as f64 / fps,
                 src: m.path.clone(),
                 fps,
                 win: (win.x, win.y, win.w, win.h),
                 first,
                 frames: last - first,
                 black: flashes.iter().map(|x| (x.0 - first, x.0 + x.1 - 1 - first)).collect(),
-                name: format!("{} slidefix {}.mp4", Path::new(&m.name).file_stem().unwrap_or_default().to_string_lossy(), talks::hms(day.floor() as i64).replace(':', "")),
+                name: format!("{} slidefix {}.mp4", stem_of(&m.name), talks::hms(day.floor() as i64).replace(':', "")),
                 at: clip.at + ts - clip.offset,
             });
         }
     }
+    // the recorder stopped and started again inside the session: the picture is held across the break
+    let rows: Vec<(f64, f64, f64, f64)> = track.clips.iter().map(|k| (k.at, k.len, k.offset, tl.media[k.media].dur)).collect();
+    for (k, gap) in breaks(&rows, f(&opt, "gap_hold_s").unwrap_or(40.0)) {
+        let clip = &track.clips[k];
+        let m = &tl.media[clip.media];
+        if !m.video {
+            continue;
+        }
+        let fps = if m.fps > 0.0 { m.fps } else { tl.fps };
+        let at = clip.at + clip.len;
+        out.push(Patch { kind: Hold::Gap, len: gap, src: m.path.clone(), fps, win: (0, 0, 0, 0), first: ((m.dur * fps).round() as i64 - 2).max(0), frames: ((gap + 1.0) * fps).ceil() as i64, black: Vec::new(),
+                         name: format!("{} gap hold {}.mp4", stem_of(&m.name), talks::hms((tl.start + at).floor() as i64).replace(':', "")), at });
+    }
+    out.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
     Ok(out)
 }
 
-/// The ffmpeg arguments that make a patch: the recording's own frames, with the slide
-/// box of each black one replaced by the last good frame before it.
+/// The ffmpeg arguments that make a patch. For flashes: the recording's own frames, with
+/// the slide box of each black one replaced by the last good frame before it. For black
+/// to the end of the recording: the recording's own frames with the slide box of the
+/// first one held in all of them. For a break: one whole frame, held.
 pub fn patch_args(p: &Patch, out: &Path) -> Vec<String> {
     let (x, y, w, h) = p.win;
     let black = p.black.iter().map(|(a, b)| format!("between(n,{a},{b})")).collect::<Vec<_>>().join("+");
     let fps = format!("{:.3}", p.fps);
-    let graph = format!("[0:v]split[whole][box];[box]crop={w}:{h}:{x}:{y},select='not({black})',fps={fps}:start_time=0[held];[whole][held]overlay={x}:{y}:eof_action=repeat[v]");
+    let graph = match p.kind {
+        Hold::Flash => format!("[0:v]split[whole][box];[box]crop={w}:{h}:{x}:{y},select='not({black})',fps={fps}:start_time=0[held];[whole][held]overlay={x}:{y}:eof_action=repeat[v]"),
+        Hold::End => format!("[0:v]split[whole][box];[box]format=yuv444p,crop={w}:{h}:{x}:{y},trim=end_frame=1,tpad=stop=-1:stop_mode=clone[held];[whole][held]overlay={x}:{y}:shortest=1[v]"),
+        Hold::Gap => "[0:v]trim=end_frame=1,tpad=stop=-1:stop_mode=clone[v]".to_string(),
+    };
     let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-ss"].iter().map(|x| x.to_string()).collect();
     a.push(format!("{:.4}", (p.first as f64 / p.fps - 0.001).max(0.0)));
     a.push("-i".into());
@@ -172,21 +251,39 @@ pub fn patch_args(p: &Patch, out: &Path) -> Vec<String> {
     a
 }
 
-fn make_patch(p: &Patch, out: &Path) -> Result<()> {
-    if out.is_file() {
-        return Ok(());
+/// How many frames of picture a file holds, by its own count.
+fn frames_of(path: &Path) -> Option<i64> {
+    let probe = crate::probe::ffprobe(path).ok()?;
+    probe["streams"].as_array()?.iter().find(|x| s(x, "codec_type") == "video").and_then(|v| s(v, "nb_frames").parse().ok())
+}
+
+/// Make a patch clip, unless the one that is there is the one wanted (the same name and
+/// the same number of frames). One of the same name that is not is set aside, not written
+/// over, and that is said.
+fn make_patch(p: &Patch, out: &Path) -> Result<Option<String>> {
+    if out.is_file() && frames_of(out) == Some(p.frames) {
+        return Ok(None);
     }
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = out.with_extension("part.mp4");
+    // a hold across a break is the frame before the last, by the file's own count of its frames: the very
+    // last can be torn, and a length times a rate can point past the end
+    let counted;
+    let p = match frames_of(&p.src).filter(|n| p.kind == Hold::Gap && *n >= 2) {
+        Some(n) => {
+            counted = Patch { kind: p.kind, len: p.len, src: p.src.clone(), fps: p.fps, win: p.win, first: n - 2, frames: p.frames, black: Vec::new(), name: p.name.clone(), at: p.at };
+            &counted
+        }
+        None => p,
+    };
     let res = crate::tool_cmd("ffmpeg")?.args(patch_args(p, &tmp)).output()?;
-    if !res.status.success() || !tmp.is_file() {
+    if !res.status.success() || !tmp.is_file() || std::fs::metadata(&tmp).map(|m| m.len() == 0).unwrap_or(true) {
         let _ = std::fs::remove_file(&tmp);
         bail!("ffmpeg: {}", String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("no patch came out").trim());
     }
-    std::fs::rename(&tmp, out)?;
-    Ok(())
+    Ok(crate::keep::replace(&tmp, out)?.said(&p.name))
 }
 
 /// What the editor should know about a session, in words.
@@ -316,7 +413,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     };
     let res = (|| -> Result<(PathBuf, Value)> {
         // everything the database knows, then the database is let go
-        let (show, session, mut tl, dir, todo, built, space, event, before, changed) = {
+        let (show, session, mut tl, dir, todo, built, space, event, before, changed, sound_said) = {
             let c = ctx.db();
             let row = db::must(&c, "SELECT * FROM outputs WHERE id=?", &[json!(out_id)], "output")?;
             let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[row["session_id"].clone()], "session")?;
@@ -327,7 +424,14 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             let built: Vec<PathBuf> = db::q(&c, "SELECT path FROM outputs WHERE kind='render' AND session_id=? AND status='done'", &[session["id"].clone()])?.iter().map(|o| PathBuf::from(s(o, "path"))).filter(|p| p.is_file()).collect();
             let space = db::one(&c, "SELECT name FROM spaces WHERE id=?", &[session["space_id"].clone()])?.map(|sp| s(&sp, "name")).unwrap_or_default();
             let (before, changed) = (s(&row["detail"], "before"), crate::changes::words(&c, &session));
-            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"), before, changed)
+            // what was done to a recording's sound from its camera's
+            let mut sound_said = Vec::new();
+            for m in tl.media.iter().filter(|m| m.folder == "1 PROGRAMME") {
+                if let Some(o) = db::one(&c, "SELECT detail FROM outputs WHERE kind='soundfix' AND status='done' AND asset_id IS ?", &[json!(m.asset_id)])? {
+                    sound_said.extend(crate::camsound::words(&o["detail"]).into_iter().map(|w| format!("{}: {w}", m.name)));
+                }
+            }
+            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"), before, changed, sound_said)
         };
         set("running", None, None, None);
         if tl.tracks.iter().all(|t| t.clips.is_empty()) {
@@ -345,6 +449,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if let Some(said) = &changed {
             extra.push(said.clone());
         }
+        extra.extend(sound_said);
         // this folder is the session's own again (a change put back): word left in it that pointed elsewhere no
         // longer holds. It is set aside, not removed.
         let _ = crate::keep::aside(&dir.join(crate::changes::READ_ME));
@@ -364,12 +469,28 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                 bail!("cancelled");
             }
             let out = dir.join("6 SLIDE PATCHES").join(&p.name);
+            let when = talks::hms((tl.start + p.at).round() as i64);
             match make_patch(p, &out) {
-                Ok(()) => {
+                Ok(kept) => {
                     tl.media.push(Media { path: out, name: p.name.clone(), dur: p.frames as f64 / p.fps, fps: p.fps, w: tl.w, h: tl.h, channels: 0, video: true, still: false, tc: 0.0, folder: "6 SLIDE PATCHES", asset_id: None });
-                    patch_track.clips.push(Clip { media: tl.media.len() - 1, offset: 0.0, len: p.frames as f64 / p.fps, at: p.at });
+                    patch_track.clips.push(Clip { media: tl.media.len() - 1, offset: 0.0, len: p.len, at: p.at });
+                    extra.extend(kept);
+                    match p.kind {
+                        Hold::Flash => {}
+                        Hold::End => extra.push(format!(
+                            "From {} the slide box is black to the end of the recording: the laptop was unplugged before the recorder stopped, or the talk ended on a black slide. \"{}\" holds the slide as it was one second before the black (the last frames before it are often torn), to the end. Switch that clip off if the black was meant.",
+                            talks::hms((tl.start + p.at + 1.0).round() as i64), p.name)),
+                        Hold::Gap => extra.push(format!(
+                            "The recorder stopped at {when} and started again {:.1} s later. \"{}\" holds the last whole frame across the break (the clip is a second longer than the break, as a handle). {}",
+                            p.len, p.name,
+                            if tl.tracks.iter().find(|t| t.name == "Repaired sound").map(|t| t.clips.iter().any(|k| k.at < p.at + 0.05 && k.at + k.len > p.at + 0.05)).unwrap_or(false) { "The sound across it is the camera's, on the repaired sound track." } else { "There is no sound across it." })),
+                    }
                 }
-                Err(e) => extra.push(format!("A patch for the black flashes at {} could not be made: {e}", talks::hms((tl.start + p.at).round() as i64))),
+                Err(e) => extra.push(match p.kind {
+                    Hold::Flash => format!("A patch for the black flashes at {when} could not be made: {e}"),
+                    Hold::End => format!("A clip to hold the slide from {when} to the end of the recording could not be made: {e}"),
+                    Hold::Gap => format!("A clip to hold the picture across the break at {when} could not be made: {e}"),
+                }),
             }
             jobs::progress(ctx, job.id, 0.05 + 0.6 * (n + 1) as f64 / todo.len() as f64, &format!("{}: patch clips", tl.name));
         }
@@ -378,7 +499,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if let Ok(rd) = std::fs::read_dir(dir.join("6 SLIDE PATCHES")) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if e.path().is_file() && name.contains(" slidefix ") && name.ends_with(".mp4") && !todo.iter().any(|p| p.name == name) {
+                if e.path().is_file() && [" slidefix ", " slide hold ", " gap hold "].iter().any(|k| name.contains(k)) && !crate::keep::is_old(&name) && name.ends_with(".mp4") && !todo.iter().any(|p| p.name == name) {
                     let aside = dir.join("6 SLIDE PATCHES").join("no longer used");
                     if std::fs::create_dir_all(&aside).is_ok() && std::fs::rename(e.path(), aside.join(&name)).is_ok() {
                         extra.push(format!("The patch clip {name} is no longer wanted and is in \"6 SLIDE PATCHES/no longer used\"."));
@@ -386,8 +507,13 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                 }
             }
         }
+        let flashes = todo.iter().filter(|p| p.kind == Hold::Flash && patch_track.clips.iter().any(|k| tl.media[k.media].name == p.name)).count();
+        if !patch_track.clips.is_empty() && flashes == 0 {
+            let at = tl.tracks.iter().position(|t| t.name == "Programme").map(|k| k + 1).unwrap_or(0);
+            tl.tracks.insert(at, std::mem::replace(&mut patch_track, Track { name: "Slide patches".into(), video: true, sound: false, enabled: true, clips: Vec::new() }));
+        }
         if !patch_track.clips.is_empty() {
-            extra.push(format!("{} patch clip(s) hide the black flashes in the slide box: each is the programme's own frames with the box held on its last good frame. They are on their own track over the programme, at the same frames.", patch_track.clips.len()));
+            extra.push(format!("{flashes} patch clip(s) hide the black flashes in the slide box: each is the programme's own frames with the box held on its last good frame. They are on their own track over the programme, at the same frames."));
             // straight over the programme, under everything else
             let at = tl.tracks.iter().position(|t| t.name == "Programme").map(|k| k + 1).unwrap_or(0);
             tl.tracks.insert(at, patch_track);
@@ -657,7 +783,7 @@ mod tests {
         let made = crate::tool_cmd("ffmpeg").unwrap().args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x606060:s=640x360:r=25:d=6", "-f", "lavfi", "-i", "testsrc2=s=120x90:r=25:d=6", "-f", "lavfi", "-i", "color=c=white:s=300x160:r=25:d=6", "-f", "lavfi", "-i", "color=c=black:s=300x160:r=25:d=6",
             "-filter_complex", "[0:v][1:v]overlay=40:120[a];[a][3:v]overlay=200:90[b];[b][2:v]overlay=200:90:enable='not(between(n,50,52)+between(n,56,57))'", "-c:v", "libx264", "-crf", "12", "-g", "25", "-pix_fmt", "yuv420p"]).arg(&src).output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-        let p = Patch { src: src.clone(), fps: 25.0, win: (200, 90, 300, 160), first: 50 - PAD, frames: (58 + PAD) - (50 - PAD), black: vec![(PAD, PAD + 2), (PAD + 6, PAD + 7)], name: "pgm slidefix.mp4".into(), at: 0.0 };
+        let p = Patch { kind: Hold::Flash, len: 1.28, src: src.clone(), fps: 25.0, win: (200, 90, 300, 160), first: 50 - PAD, frames: (58 + PAD) - (50 - PAD), black: vec![(PAD, PAD + 2), (PAD + 6, PAD + 7)], name: "pgm slidefix.mp4".into(), at: 0.0 };
         let out = dir.join("patch.mp4");
         make_patch(&p, &out).unwrap();
         let probe = crate::probe::ffprobe(&out).unwrap();
@@ -678,6 +804,114 @@ mod tests {
             assert!(a.iter().zip(&b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 14), "camera box at {n}: {a:?} against {b:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn which_black_is_held_and_which_break_is_bridged() {
+        // a recording of 100 s at 25 a second, all of it on the timeline; the slide box goes black at frame 2000
+        assert_eq!(end_hold(25.0, 100.0, 0.0, 100.0, 2000, 100.0, 120.0), Some((1975, 525)));
+        // the timeline only uses the recording up to its 90th second: the hold stops there
+        assert_eq!(end_hold(25.0, 100.0, 10.0, 80.0, 2000, 100.0, 120.0), Some((1975, 275)));
+        // not to the end of the recording (a black slide, and then more slides); black for longer than is believed;
+        // no second of picture before it; black from before the clip starts; black only after the clip ends
+        assert_eq!(end_hold(25.0, 100.0, 0.0, 100.0, 2000, 95.0, 120.0), None);
+        assert_eq!(end_hold(25.0, 100.0, 0.0, 100.0, 250, 100.0, 60.0), None);
+        assert_eq!(end_hold(25.0, 100.0, 0.0, 100.0, 10, 100.0, 120.0), None);
+        assert_eq!(end_hold(25.0, 100.0, 80.0, 20.0, 2000, 100.0, 120.0), None);
+        assert_eq!(end_hold(25.0, 100.0, 0.0, 70.0, 2000, 100.0, 120.0), None);
+        // three recordings in a row: an 8 s break after the first, which ran to its end; then a cut 30 s before
+        // the end of the second (not a break in the recording); and a break too long to bridge
+        let rows = [(0.0, 60.0, 40.0, 100.0), (68.0, 50.0, 0.0, 80.0), (120.0, 30.0, 0.0, 30.0), (200.0, 10.0, 0.0, 10.0)];
+        assert_eq!(breaks(&rows, 40.0), vec![(0, 8.0)]);
+        assert_eq!(breaks(&rows, 60.0), vec![(0, 8.0), (2, 50.0)]);
+    }
+
+    #[test]
+    fn the_slide_is_held_to_the_end_and_a_frame_across_a_break() {
+        if crate::tool("ffmpeg").is_none() {
+            eprintln!("ffmpeg is not installed: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("wyvern-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("pgm.mp4");
+        // grey, a camera box that changes every frame, and a white slide box at 200,90 that tears (half of it
+        // goes dark) from frame 96 and is black from frame 100 to the end, frame 149
+        let made = crate::tool_cmd("ffmpeg").unwrap().args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x606060:s=640x360:r=25:d=6", "-f", "lavfi", "-i", "testsrc2=s=120x90:r=25:d=6", "-f", "lavfi", "-i", "color=c=white:s=300x160:r=25:d=6",
+            "-f", "lavfi", "-i", "color=c=black:s=300x160:r=25:d=6", "-f", "lavfi", "-i", "color=c=0x303030:s=300x80:r=25:d=6",
+            "-filter_complex", "[0:v][1:v]overlay=40:120[a];[a][3:v]overlay=200:90[b];[b][2:v]overlay=200:90:enable='lt(n,100)'[c];[c][4:v]overlay=200:170:enable='between(n,96,99)'", "-c:v", "libx264", "-crf", "12", "-g", "25", "-pix_fmt", "yuv420p"]).arg(&src).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let px = |file: &Path, n: i64, x: i64, y: i64| -> Vec<u8> {
+            crate::tool_cmd("ffmpeg").unwrap().args(["-v", "error", "-i"]).arg(file).args(["-vf", &format!("select='eq(n,{n})',crop=8:8:{x}:{y},scale=1:1:flags=area"), "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).output().unwrap().stdout
+        };
+        // black from frame 100: the patch starts a second before, on a clean slide, and runs to the end
+        let (first, frames) = end_hold(25.0, 6.0, 0.0, 6.0, 100, 6.0, 120.0).unwrap();
+        assert_eq!((first, frames), (75, 75));
+        let p = Patch { kind: Hold::End, len: 3.0, src: src.clone(), fps: 25.0, win: (200, 90, 300, 160), first, frames, black: Vec::new(), name: "pgm slide hold.mp4".into(), at: 3.0 };
+        let out = dir.join("hold.mp4");
+        assert_eq!(make_patch(&p, &out).unwrap(), None);
+        assert_eq!(frames_of(&out), Some(75));
+        // every frame of it: the whole slide box is the clean slide (the torn frames and the black never show),
+        // and the camera box is the recording's own, still moving
+        for n in [0, 20, 22, 24, 25, 40, 74] {
+            for (x, y) in [(340, 120), (340, 220)] {
+                let slide = px(&out, n, x, y);
+                assert!(slide.iter().all(|v| *v > 225), "frame {n} of the hold at {x},{y}: {slide:?}");
+            }
+            let (a, b) = (px(&out, n, 90, 160), px(&src, n + 75, 90, 160));
+            assert!(a.iter().zip(&b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 14), "camera box at {n}: {a:?} against {b:?}");
+        }
+        assert!(px(&src, 98, 340, 220).iter().all(|v| *v < 80) && px(&src, 120, 340, 120).iter().all(|v| *v < 30));
+        // made again, the one that is there is the one wanted: nothing is made, nothing set aside
+        let before = std::fs::metadata(&out).unwrap().modified().unwrap();
+        assert_eq!((make_patch(&p, &out).unwrap(), std::fs::metadata(&out).unwrap().modified().unwrap() == before), (None, true));
+
+        // a break of two seconds after this recording: its next-to-last frame, held for three
+        let g = Patch { kind: Hold::Gap, len: 2.0, src: src.clone(), fps: 25.0, win: (0, 0, 0, 0), first: 400, frames: 75, black: Vec::new(), name: "pgm gap hold.mp4".into(), at: 6.0 };
+        let gap = dir.join("gap.mp4");
+        assert_eq!(make_patch(&g, &gap).unwrap(), None);
+        let probe = crate::probe::ffprobe(&gap).unwrap();
+        let v = probe["streams"].as_array().unwrap().iter().find(|x| s(x, "codec_type") == "video").unwrap();
+        assert_eq!((v["width"].as_i64(), v["height"].as_i64(), s(v, "nb_frames")), (Some(640), Some(360), "75".to_string()));
+        let whole = |file: &Path, n: i64| -> Vec<u8> {
+            crate::tool_cmd("ffmpeg").unwrap().args(["-v", "error", "-i"]).arg(file).args(["-vf", &format!("select='eq(n,{n})',scale=64:36:flags=area"), "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"]).output().unwrap().stdout
+        };
+        let held = whole(&gap, 0);
+        assert_eq!(held.len(), 64 * 36);
+        // of the recording's last frames it is the one before the last that it is most like
+        let unlike = |n: i64| whole(&src, n).iter().zip(&held).map(|(x, y)| (*x as i64 - *y as i64).abs()).sum::<i64>();
+        let scores: Vec<(i64, i64)> = (145..150).map(|n| (unlike(n), n)).collect();
+        assert_eq!(scores.iter().min().unwrap().1, 148, "{scores:?}");
+        for n in [1, 37, 74] {
+            let now = whole(&gap, n);
+            assert!(now.iter().zip(&held).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 3), "frame {n} of the hold moved");
+        }
+        // the break turns out longer: the clip of that name is made again, and the one before is kept
+        let longer = Patch { frames: 100, len: 3.0, ..g };
+        assert_eq!(make_patch(&longer, &gap).unwrap().as_deref(), Some("pgm gap hold.mp4 was made again and is not the same as before: the one before is kept as “gap OLD.mp4”."));
+        assert_eq!((frames_of(&gap), frames_of(&dir.join("gap OLD.mp4"))), (Some(100), Some(75)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On real recordings, by hand: `WYVERN_HOLD_REAL=<file.json> cargo test -- --ignored real_holds --nocapture`.
+    /// The file lists patches to make, each `{kind: "end" | "gap", src, fps, win: [x, y, w, h], first, frames, out}`.
+    /// The recordings are only read.
+    #[test]
+    #[ignore]
+    fn real_holds() {
+        let Ok(spec) = std::env::var("WYVERN_HOLD_REAL") else { return };
+        let spec: Value = serde_json::from_str(&std::fs::read_to_string(spec).unwrap()).unwrap();
+        for v in spec.as_array().unwrap() {
+            let win = (v["win"][0].as_i64().unwrap(), v["win"][1].as_i64().unwrap(), v["win"][2].as_i64().unwrap(), v["win"][3].as_i64().unwrap());
+            let (fps, frames) = (f(v, "fps").unwrap(), i(v, "frames").unwrap());
+            let p = Patch { kind: if s(v, "kind") == "gap" { Hold::Gap } else { Hold::End }, len: frames as f64 / fps, src: PathBuf::from(s(v, "src")), fps, win, first: i(v, "first").unwrap(), frames, black: Vec::new(),
+                            name: Path::new(&s(v, "out")).file_name().unwrap().to_string_lossy().to_string(), at: 0.0 };
+            let t = std::time::Instant::now();
+            let said = make_patch(&p, Path::new(&s(v, "out"))).unwrap();
+            println!("{} in {:.1} s: {:?} frames, {} bytes {said:?}", s(v, "out"), t.elapsed().as_secs_f64(), frames_of(Path::new(&s(v, "out"))), std::fs::metadata(s(v, "out")).unwrap().len());
+            assert_eq!(frames_of(Path::new(&s(v, "out"))), Some(frames));
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod api;
 mod board;
+mod camsound;
 mod changes;
 mod colour;
 mod colourapi;

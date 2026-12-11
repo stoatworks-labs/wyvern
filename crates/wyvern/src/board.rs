@@ -207,7 +207,11 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
                     Some(o) => {
                         let d = &o["detail"];
                         let (st, w) = match (kind, s(o, "status").as_str()) {
-                            ("soundfix", "done") => ("good", format!("{} dropouts filled", d["patched"].as_array().map(|p| p.len()).unwrap_or(0))),
+                            ("soundfix", "done") if d["sound_replaced"] == json!(true) => ("warn", "SOUND REPLACED: the camera's, the recording's own came in far too quiet".to_string()),
+                            ("soundfix", "done") => {
+                                let (n, cam) = (d["patched"].as_array().map(|p| p.len()).unwrap_or(0), d["camera"].as_array().map(|p| p.len()).unwrap_or(0));
+                                (if cam > 0 { "warn" } else { "good" }, format!("{n} dropouts filled{}", if cam > 0 { format!(", {cam} stretch(es) from the camera's sound") } else { String::new() }))
+                            }
                             ("soundfix", "none") => ("good", "no dropouts".to_string()),
                             ("voice", "done") => ("good", format!("{:.1} LUFS", f(d, "lufs_out").unwrap_or(0.0))),
                             ("voice", "none") => ("warn", "silent".to_string()),

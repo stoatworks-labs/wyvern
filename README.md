@@ -90,7 +90,10 @@ LUT without starting the server; `wyvern lut --list` names the colour spaces.
    be switched off and tuned per show. Findings come with before | during | after frames.
    On a Mac the picture is decoded by the hardware decoder; a file it fails on (it drops
    frames of some Sony XAVC S clips and reports each as an error) is read again in
-   software, and says so in its notes.
+   software, and says so in its notes. A pass that comes back with fewer frames than the
+   file holds is not a result, whatever it reported: it is read again in software, and
+   if that is short too the recording is not passed as clean. It carries a finding that
+   says how much of it could not be looked at.
 5. **Colour** — what each recording is in: pixel format, bit depth, matrix, range and
    colour space, and whether its levels agree with its flags. See below.
 6. **Transcode** — ffmpeg presets, run on demand or automatically after offload, always
@@ -250,7 +253,10 @@ what is made goes beside them, in the show folder.
    hides a lost packet. *Voice track*: the repaired sound as one channel, rumble cut,
    hiss taken off, quiet and loud speakers evened out, brought to one loudness under a
    true-peak ceiling. Both are WAV files of the recording's own length, so they drop into
-   an edit where its sound is. A recording with no dropouts gets no repaired file.
+   an edit where its sound is. A recording with nothing to repair gets no repaired file.
+   The repair also takes *sound from the camera* where the recording's own is no use:
+   see *Faults* below. A voice track is made again by itself when the repaired sound it
+   was made from changes.
 4. **Graphics** — the artwork that goes over, under and around the pictures. Read a
    folder of it: each file is given a role from its folder and name (overlay, title
    card, background, header, footer, holding slide), a space where a folder names one,
@@ -291,7 +297,9 @@ what is made goes beside them, in the show folder.
    inspection found something and where a dropout was filled. For each burst of black
    flashes in the slide box a *patch clip* is made (the programme's own frames with the
    box held on its last good frame) and laid on a track of its own straight over the
-   programme. The timeline is written as FCPXML for **Final Cut Pro** (DaVinci Resolve
+   programme; so are a clip that holds the slide when the box goes black to the end of
+   a recording, and one that holds the picture across a break between two recordings
+   (*Faults* below). The timeline is written as FCPXML for **Final Cut Pro** (DaVinci Resolve
    reads it too), as the older Final Cut XML that **Premiere Pro** reads, as a CMX 3600
    cut list for each track, and as plain JSON. A `NOTES` file says in words what is on
    each track, what was found, and where nothing was recorded. *One copy of every
@@ -526,6 +534,98 @@ a speaker who is "Jr." or a title cut to length at a full stop makes one. No par
 path Wyvern makes ends in either, wherever the name came from, and none is one of the
 names Windows keeps for its devices (`CON`, `NUL`, `COM1`…).
 
+## Faults
+
+What went wrong on the job Wyvern is modelled on, and what is now done about each
+without anybody being asked. All of it is in the repair of a recording's sound (*Sound*
+page) and the making of an editor's folder (*Hand-off*); each can be switched off in
+the show's finishing settings (`camera_sound`, `handoff`).
+
+**Sound from the camera.** The camera in a room is usually fed from the same desk as
+the recorder, so where the recorder's sound is missing the camera has a second copy of
+the same thing. A camera clip is used only when it was placed by its sound and the
+match is trusted. Three faults:
+
+- *Far too quiet.* The recorder was fed 20 dB or more under its usual level: the sound
+  is there, but in the noise and chopped to silence between words, and gain does not
+  give a usable track. It is told by measuring, not from a count or one long
+  correlation: the recording's speech level (the louder half of its 0.4 s blocks)
+  against its camera's over the same minute and a half, compared with the same pair on
+  the space's other recordings, the same day's where there are any. The level is the
+  middle of five looks spread through the recording, none of them at dead sound. More
+  than 12 dB under the space's usual is the fault; 18 when there is only one other
+  recording to compare with, because two good recordings of one room measured 11 dB
+  apart. The camera's sound is then laid over every stretch a camera clip covers, at
+  the level the recorder usually gets, and the recording is marked **sound replaced**
+  everywhere it appears: the Sound page, the Deliverables table, the timeline's
+  markers, the editor's notes. The talk finder listens to the replaced sound.
+- *Dead.* Digital silence for three seconds or more while the camera has sound. It is
+  filled from the camera, set to the level of the programme sound either side of it
+  (or the space's usual level when nothing beside it is live).
+- *A break.* The recorder stopped and started again within 40 seconds. The repaired
+  sound file runs on past its recording by the length of the break, with the camera's
+  sound in it, and on the timeline the repaired sound runs across the join.
+
+Joins fade over 20 ms; a peak the gain would push past full scale is eased under it,
+not cut off. Where no camera covers a stretch the recording's own sound is left and
+that is said. With nothing to compare a recording with, nothing is decided.
+
+**The slide held to the end.** A laptop unplugged before the recorder stops leaves the
+slide box black to the end of the recording, often with the speaker still talking.
+Black for longer than a flash is otherwise left alone (a slide can be black on
+purpose), but black that lasts to the recording's end, for up to two minutes, gets a
+clip: the programme's own frames, with the slide box held as it was **one second
+before** the black. Not the last frame before it: the last frames before a cable comes
+out are already tearing. The notes say to switch the clip off if the black was meant.
+
+**A frame held across a break.** Where two recordings of a session are up to 40
+seconds apart and the first ran to its end, a clip holds its last whole frame (the one
+before the last, by the file's own count of its frames) across the break, a second
+longer than the break as a handle.
+
+A patch clip that is already there is used again only if it has the frames now wanted;
+otherwise it is made again and the one before kept as `OLD`.
+
+**A computer on its battery** is said on the Hand-off page above the drives: a long
+copy started on one can run it flat part-way.
+
+### How this was checked
+
+- **Far too quiet**, on the job's own faulty recording (read where it lies, nothing
+  written beside it; `cargo test -- --ignored real_recordings`): 21.6 dB under its
+  camera where the room's other recording that day sits 6.3 dB over, so replaced, with
+  the camera laid over the same 41 min 7 s from 220.08 s in that the job's own script
+  chose. Afterwards the laid-in sound was matched against the recording's own quiet
+  sound at five places 37 minutes apart: the same words (0.88 to 0.995 alike), within
+  5 ms of the same time, 30 dB louder. Of 118 million samples 3,712 were eased; none
+  was cut off.
+- **Dead sound and a break**, on the scratch copy of the first day: Wyvern found by
+  itself what the job's script had found in one room. 229.5 s of dead programme sound
+  from 28:58 into one recording (the job: 229.44 s from the same tenth of a second),
+  the 3.1 s break after it (the job measured 3.26 s, see *Known gaps*), and the whole
+  of the next recording dead; all filled from the same camera clip, at levels within
+  2.3 dB of the job's. Two dead stretches that no camera covers were reported and left.
+  Seven recordings with a camera to compare with measured from 2.3 dB under to 27.6 dB
+  over their cameras; none was taken for the fault, including one 11 dB under its
+  room's other recording.
+- **The picture across that break**: the clip Wyvern made holds the same frame as the
+  job's own (mean difference 0.06 of 255 over the whole frame), is 105 frames against
+  the job's 107, and sits on the timeline for the 3.2 s between the two recordings
+  with the repaired sound running across under it.
+- **The slide held to the end**, on the job's two recordings where a laptop was
+  unplugged (`cargo test -- --ignored real_holds`): 294 and 987 frames, the same
+  stretches as the job's. Frames of the first were looked at beside the recording's
+  own: a clean slide, then a torn frame with a green line through it, then black; the
+  clip shows the clean slide in all of them with the camera box still live.
+- Six unit tests: a quiet recording replaced and one at its usual level left; a
+  recording 10 dB down left; dead sound and a break filled to within a few samples of
+  where they are; a recording dead from end to end called dead, not quiet; which
+  black is held and which break is bridged; both clips made and looked at frame by
+  frame, and made again only when they must be; a pass short of its frames refused;
+  what a Mac says of its power read.
+- **Not checked**: a scan that comes back short has not been seen on this machine
+  since the software fallback went in (the rule is tested on numbers only).
+
 ## What leaves the building
 
 The last hours of a show day are a deadline: the client's drives leave with the
@@ -737,6 +837,7 @@ crates/wyvern/src
   dsp.rs        sound as samples: decoding, FFT, cross-correlation
   sync.rs       placing a recording by its sound
   soundfix.rs   dropout repair, voice track
+  camsound.rs   a programme recording's sound taken from its camera: too quiet, dead, a break
   graphics.rs   artwork: roles, and which session each piece is for
   talks.rs      where each talk starts and ends
   render.rs     layouts, and building a session from its parts
@@ -799,8 +900,15 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
   description but has not been imported into Final Cut; the Premiere XML has not been
   opened in Premiere (it was not on the machine). Both carry tracks, clips, switched-off
   tracks and markers; neither carries grades, levels or the output layouts.
-- Hand-off: no clip is made to cover a break between two recordings. Clones need a
-  disk that can make them (APFS, or reflinks on Linux); elsewhere each is a full copy.
+- Hand-off: clones need a disk that can make them (APFS, or reflinks on Linux);
+  elsewhere each is a full copy.
+- Faults: the recording after a break starts where its own clock says, which is good
+  to a second; the reference job measured that start against the camera's sound (3.26 s
+  where the clocks say 3.2). A lost signal in the slide box that comes back to the same
+  slide after more than a flash is reported, not hidden. A recording is only compared
+  with others of its own space, so the first recording of a room, or a room with no
+  camera placed by its sound, cannot be told to be too quiet: its level is shown and
+  nothing is decided.
 - Copies out: not run against a real exFAT drive or a USB 2 link (see *How this was
   checked*). A copy that is stopped does not record how far it got: *Where it stands*
   says. Whether another program has files open is asked of `lsof`; where that cannot

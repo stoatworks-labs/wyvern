@@ -275,7 +275,11 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         let mut recs = Vec::new();
         for a in programme(&c, show_id)? {
             if let (Some(path), Some(start)) = (storage::readable(&c, &a)?, finish::start_of(&a)) {
-                recs.push((a, path, start));
+                // a recording whose sound came in far too quiet to hear a talk in is listened to through the
+                // camera's sound that was laid over it
+                let replaced = db::one(&c, "SELECT path, detail FROM outputs WHERE kind='soundfix' AND status='done' AND asset_id=?", &[a["id"].clone()])?
+                    .filter(|o| o["detail"]["sound_replaced"] == json!(true)).map(|o| PathBuf::from(s(&o, "path"))).filter(|p| p.is_file());
+                recs.push((a, path, start, replaced));
             }
         }
         let sessions = db::q(&c, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL AND IFNULL(date,'')<>'' ORDER BY date, start_time, id", &[json!(show_id)])?;
@@ -289,17 +293,21 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     // a mark of which holding slides and which box the looks were made with
     let mark = refs.iter().flatten().fold(refs.len() as u64, |h, v| h.wrapping_mul(1099511628211).wrapping_add(*v as u64));
     let mut measured: Vec<(i64, i64, String, Rec)> = Vec::new(); // space, id, date, levels
-    for (k, (a, path, start)) in recs.iter().enumerate() {
+    for (k, (a, path, start, replaced)) in recs.iter().enumerate() {
         let (id, name) = (i(a, "id").unwrap_or(0), s(a, "file_name"));
         let base = (k as f64) / recs.len().max(1) as f64;
         let dur = f(a, "duration").unwrap_or(0.0).max(1.0);
         jobs::progress(ctx, job.id, 0.95 * base, &format!("listening to {name}"));
         let key = format!("{id}-{}", i(a, "size").unwrap_or(0));
+        let (sound, sound_key) = match replaced {
+            Some(p) => (p, format!("{key}-cam{}", std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))),
+            None => (path, key.clone()),
+        };
         let mut tick = |secs: usize| {
             jobs::progress(ctx, job.id, 0.95 * (base + (secs as f64 / dur).min(1.0) * 0.7 / recs.len() as f64), &format!("listening to {name}"));
             !ctx.cancelled(job.id)
         };
-        let mut lv = cached(&cache.join(format!("{key}.lv")), || dsp::levels(path, &mut tick), |v: &f32| v.to_le_bytes(), f32::from_le_bytes)?;
+        let mut lv = cached(&cache.join(format!("{sound_key}.lv")), || dsp::levels(sound, &mut tick), |v: &f32| v.to_le_bytes(), f32::from_le_bytes)?;
         if ctx.cancelled(job.id) {
             return Err(anyhow!("stopped"));
         }

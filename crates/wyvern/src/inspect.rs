@@ -216,6 +216,8 @@ struct Scan {
     stderr: String,
     /// read again in software after the hardware decoder failed on it
     software: bool,
+    /// how many frames the hardware decoder gave before that, where it came back short
+    dropped: Option<usize>,
     /// one for each box of the programme picture that was looked at
     wins: Vec<WinScan>,
 }
@@ -319,16 +321,30 @@ fn hardware_failure(line: &str) -> bool {
 /// camera files it should read: it drops their frames and reports each one as an error.
 /// That is no fault in the recording, so such a file is read again in software.
 #[allow(clippy::too_many_arguments)]
-fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, wins: &[Win], full: bool) -> Result<Scan> {
+fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, wins: &[Win], full: bool, expected: usize) -> Result<Scan> {
+    let mut dropped = None;
     if cfg!(target_os = "macos") {
-        if let Some(sc) = scan_pass(ctx, job, path, fps, duration, cfg, wins, full, true)? {
-            return Ok(sc);
+        match scan_pass(ctx, job, path, fps, duration, cfg, wins, full, true)? {
+            // it can also drop frames and say nothing a program can rely on: a pass that came back short of
+            // the frames the file holds did not look at all of it, and is not a result
+            Some(sc) if short(sc.frames, expected) => {
+                dropped = Some(sc.frames);
+                jobs::progress(ctx, job, 0.0, &format!("the hardware decoder gave {} of {expected} frames: reading it in software", sc.frames));
+            }
+            Some(sc) => return Ok(sc),
+            None => jobs::progress(ctx, job, 0.0, "the hardware decoder failed on this file: reading it in software"),
         }
-        jobs::progress(ctx, job, 0.0, "the hardware decoder failed on this file: reading it in software");
     }
     let mut sc = scan_pass(ctx, job, path, fps, duration, cfg, wins, full, false)?.ok_or_else(|| anyhow!("the picture could not be read"))?;
     sc.software = cfg!(target_os = "macos");
+    sc.dropped = dropped;
     Ok(sc)
+}
+
+/// A pass that read fewer frames than the file holds (by more than a few at its end) did
+/// not finish, whatever it reported.
+fn short(frames: usize, expected: usize) -> bool {
+    expected > 0 && frames + (expected / 500).max(3) < expected
 }
 
 /// The filter graph of a scan: the whole frame as a grid of levels over a grid of
@@ -562,7 +578,7 @@ fn scan_pass(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cf
             ws.still.push((a, n - 1));
         }
     }
-    Ok(Some(Scan { frames: n, flat_runs, static_runs, raw, stderr, software: false, wins: winscans }))
+    Ok(Some(Scan { frames: n, flat_runs, static_runs, raw, stderr, software: false, dropped: None, wins: winscans }))
 }
 
 /// Presentation time of every video frame, from the container (no decoding).
@@ -594,11 +610,21 @@ fn median(v: &[f64]) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, content: &str, cfg: &Cfg, wins: &[Win], full: bool, events: &mut Vec<Ev>, notes: &mut Vec<String>, summary: &mut Map<String, Value>) -> Result<()> {
     let mut pts = packet_times(path);
-    let sc = scan_video(ctx, job, path, fps, duration, cfg, wins, full)?;
+    // the frames the file holds: by its own list of them, else its length times its rate
+    let expected = if pts.is_empty() { (duration * fps).round().max(0.0) as usize } else { pts.len() };
+    let sc = scan_video(ctx, job, path, fps, duration, cfg, wins, full, expected)?;
     let nframes = sc.frames;
     summary.insert("frames".into(), json!(nframes));
-    if sc.software {
-        notes.push("read with the software decoder: this Mac's hardware decoder could not decode the file".into());
+    match (sc.software, sc.dropped) {
+        (_, Some(n)) => notes.push(format!("read with the software decoder: this Mac's hardware decoder gave {n} of the file's {expected} frames")),
+        (true, None) => notes.push("read with the software decoder: this Mac's hardware decoder could not decode the file".into()),
+        _ => {}
+    }
+    if short(nframes, expected) {
+        // not passed as clean on a part of it: what was found in what could be read stands, and this is said
+        summary.insert("incomplete".into(), json!({"read": nframes, "expected": expected}));
+        events.push(ev("decode_errors", 0.0, 0.0, "high", json!({"file_level": true, "messages": 0,
+            "note": format!("NOT ALL OF IT WAS LOOKED AT: {nframes} frames could be read of the {expected} the file holds. The rest of the picture has not been checked.")})));
     }
     if !sc.stderr.is_empty() {
         let lines = sc.stderr.lines().count();
@@ -1198,6 +1224,17 @@ mod tests {
             ws.mean.push(*x as f32);
             ws.top.push(*x);
         }
+    }
+
+    #[test]
+    fn a_pass_short_of_its_frames_is_not_a_result() {
+        // an hour at 25 a second: a few frames at the end are neither here nor there, hundreds are
+        assert!(!short(90_000, 90_000) && !short(89_998, 90_000) && !short(89_830, 90_000));
+        assert!(short(89_600, 90_000) && short(45_000, 90_000));
+        // a short clip: more than three frames missing is short
+        assert!(!short(247, 250) && short(246, 250));
+        // nothing to compare with says nothing
+        assert!(!short(10, 0));
     }
 
     #[test]

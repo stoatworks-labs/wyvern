@@ -634,7 +634,7 @@ async fn deliver_state(State(c): S, Path(id): Path<i64>) -> R {
                        "sent": outs.iter().filter(|o| s(&o["detail"], "drive") == name).cloned().collect::<Vec<_>>()})
             })
             .collect();
-        json!({"drives": drives, "settings": finish::section(&show, "deliver")})
+        json!({"drives": drives, "settings": finish::section(&show, "deliver"), "power": push::power()})
     })
     .await?))
 }

@@ -56,15 +56,19 @@ pub struct Sil {
 }
 
 /// A 16-bit WAV on disk, read and patched in place a piece at a time.
-struct Wav {
+pub(crate) struct Wav {
     file: File,
     off: u64,
-    frames: usize,
-    ch: usize,
+    pub(crate) frames: usize,
+    pub(crate) ch: usize,
 }
 
 impl Wav {
-    fn open(path: &Path) -> Result<Wav> {
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        Ok(self.file.flush()?)
+    }
+
+    pub(crate) fn open(path: &Path) -> Result<Wav> {
         let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
         let size = file.metadata()?.len();
         let mut head = [0u8; 12];
@@ -102,7 +106,7 @@ impl Wav {
     }
 
     /// `n` frames from frame `at`, interleaved.
-    fn read(&mut self, at: usize, n: usize) -> Result<Vec<i16>> {
+    pub(crate) fn read(&mut self, at: usize, n: usize) -> Result<Vec<i16>> {
         let n = n.min(self.frames.saturating_sub(at));
         let mut raw = vec![0u8; n * self.ch * 2];
         self.file.seek(SeekFrom::Start(self.off + (at * self.ch * 2) as u64))?;
@@ -110,7 +114,7 @@ impl Wav {
         Ok(raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
     }
 
-    fn write(&mut self, at: usize, x: &[i16]) -> Result<()> {
+    pub(crate) fn write(&mut self, at: usize, x: &[i16]) -> Result<()> {
         let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.file.seek(SeekFrom::Start(self.off + (at * self.ch * 2) as u64))?;
         self.file.write_all(&raw)?;
@@ -327,16 +331,31 @@ pub fn conceal(ch: &[f64], a: usize, b: usize) -> Vec<f64> {
 
 /// Write `dst`: the first audio track of `src` as a 48 kHz WAV, the same length and
 /// start, with each dropout filled in. When there is nothing to fill no file is left.
+#[cfg(test)]
 pub fn repair(src: &Path, dst: &Path, opt: &Opt, tick: &mut dyn FnMut(f64) -> bool) -> Result<(Vec<Value>, Picked)> {
+    let res = decode_and_conceal(src, dst, opt, 0.0, tick);
+    match &res {
+        Ok((log, _)) if !log.is_empty() => {}
+        _ => {
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+    res
+}
+
+/// The same, and the file is left whether or not anything was filled, with `tail`
+/// seconds of silence after the recording's own sound for what is laid in there
+/// afterwards. A file that could not be made whole is not left.
+pub fn decode_and_conceal(src: &Path, dst: &Path, opt: &Opt, tail: f64, tick: &mut dyn FnMut(f64) -> bool) -> Result<(Vec<Value>, Picked)> {
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let out = crate::tool_cmd("ffmpeg")?
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(src)
-        .args(["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-ar", &SR.to_string(), "-map_metadata", "-1"])
-        .arg(dst)
-        .output()?;
+    let mut cmd = crate::tool_cmd("ffmpeg")?;
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(src).args(["-map", "0:a:0", "-vn"]);
+    if tail > 0.0 {
+        cmd.args(["-af", &format!("apad=pad_dur={tail:.4}")]);
+    }
+    let out = cmd.args(["-c:a", "pcm_s16le", "-ar", &SR.to_string(), "-map_metadata", "-1"]).arg(dst).output()?;
     if !out.status.success() {
         let _ = std::fs::remove_file(dst);
         bail!("{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("the sound could not be read"));
@@ -371,11 +390,8 @@ pub fn repair(src: &Path, dst: &Path, opt: &Opt, tick: &mut dyn FnMut(f64) -> bo
         wav.file.flush()?;
         Ok((log, picked))
     })();
-    match &res {
-        Ok((log, _)) if !log.is_empty() => {}
-        _ => {
-            let _ = std::fs::remove_file(dst);
-        }
+    if res.is_err() {
+        let _ = std::fs::remove_file(dst);
     }
     res
 }
@@ -396,13 +412,16 @@ fn part_of(dst: &Path) -> PathBuf {
 
 pub fn run_fix(ctx: &Ctx, job: &Job) -> Result<()> {
     let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
-    let (asset, show, src, dst) = {
+    let (asset, show, src, dst, plan) = {
         let c = ctx.db();
         let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
         let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[a["show_id"].clone()], "show")?;
         let src = storage::readable(&c, &a)?.ok_or_else(|| anyhow!("no copy of this recording can be read from this machine"))?;
         let dst = sound_path(&c, &a, &show, "audiofix")?;
-        (a, show, src, dst)
+        // only a programme recording has a camera to fall back on
+        let programme = db::one(&c, "SELECT content FROM recording_types WHERE id=?", &[a["type_id"].clone()])?.map(|t| s(&t, "content") == "programme").unwrap_or(false);
+        let plan = if programme { Some(crate::camsound::Plan::of(&c, &a, &show)?) } else { None };
+        (a, show, src, dst, plan)
     };
     let opt = Opt::of(&finish::settings(&show));
     let mut tick = |frac: f64| {
@@ -412,17 +431,41 @@ pub fn run_fix(ctx: &Ctx, job: &Job) -> Result<()> {
     // made beside its place and put there when it is whole: a repair made before is not written over (if
     // this one is not the same, that one is kept as "... OLD.wav"), and is never lost to a run that fails
     let part = part_of(&dst);
-    let res = repair(&src, &part, &opt, &mut tick).and_then(|(log, picked)| {
-        let put = if log.is_empty() { None } else { crate::keep::replace(&part, &dst)?.said(&dst.file_name().unwrap_or_default().to_string_lossy()) };
-        Ok((log, picked, put))
+    let tail = plan.as_ref().map(|p| p.tail()).unwrap_or(0.0);
+    let res = decode_and_conceal(&src, &part, &opt, tail, &mut tick).and_then(|(log, picked)| {
+        // then what its camera can give: sound that came in far too quiet, dead stretches, a break
+        let cam = match &plan {
+            Some(p) => crate::camsound::apply(p, &part, &mut |frac, what| {
+                jobs::progress(ctx, job.id, frac, what);
+                !ctx.cancelled(job.id)
+            })?,
+            None => json!({}),
+        };
+        let made = !log.is_empty() || cam["camera"].as_array().map(|l| !l.is_empty()).unwrap_or(false);
+        let how = if made { Some(crate::keep::replace(&part, &dst)?) } else { None };
+        let put = how.as_ref().and_then(|h| h.said(&dst.file_name().unwrap_or_default().to_string_lossy()));
+        // whether the repaired sound is other than it was before this run
+        let changed = how.map(|h| h != crate::keep::Put::Same).unwrap_or(false);
+        Ok((log, picked, put, cam, made, changed))
     });
+    if !matches!(res, Ok((_, _, _, _, true, _))) {
+        // nothing to keep of it: its own half-made file
+        let _ = std::fs::remove_file(&part);
+    }
     let c = ctx.db();
     let show_id = i(&asset, "show_id").unwrap_or(0);
     match res {
-        Ok((log, picked, put)) => {
-            let done = !log.is_empty();
-            finish::put_output(&c, show_id, Some(asset_id), None, "soundfix", "", done.then(|| dst.to_string_lossy().to_string()), if done { "done" } else { "none" }, None,
-                               json!({"patched": log, "fault_ms": picked.fault_ms, "period": picked.period, "kept": put}))?;
+        Ok((log, picked, put, cam, done, changed)) => {
+            let mut detail = json!({"patched": log, "fault_ms": picked.fault_ms, "period": picked.period, "kept": put});
+            for (k, v) in cam.as_object().into_iter().flatten() {
+                detail[k] = v.clone();
+            }
+            finish::put_output(&c, show_id, Some(asset_id), None, "soundfix", "", done.then(|| dst.to_string_lossy().to_string()), if done { "done" } else { "none" }, None, detail)?;
+            // a voice track made from the sound as it was is not this sound's: it is made again (and the one
+            // before kept, as everything made again is)
+            if changed && db::one(&c, "SELECT id FROM outputs WHERE kind='voice' AND asset_id=? AND status='done'", &[json!(asset_id)])?.is_some() {
+                jobs::enqueue(&c, "voice", show_id, Some(asset_id), None, None, &format!("voice track of {} again: its repaired sound has changed", s(&asset, "file_name")))?;
+            }
             Ok(())
         }
         Err(e) => {

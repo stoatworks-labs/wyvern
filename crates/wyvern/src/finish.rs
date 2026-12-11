@@ -19,6 +19,10 @@ pub fn defaults() -> Value {
         "sound_folder": "05_EDIT/Audio-Mixes/Day{daynum}_{date}/{space}",
         // what counts as a dropout: fault_ms 0 finds the fault's own length
         "dropouts": {"min_ms": 15, "max_ms": 90, "fault_ms": 0, "floor": 3, "signal": 20},
+        // a programme recording's sound taken from its camera: when it is this many dB under the
+        // space's usual level against its camera's, where it is dead for this long, and across a
+        // break between two recordings no longer than this
+        "camera_sound": {"on": true, "too_low_db": 12, "min_dead_s": 3, "max_gap_s": 40},
         // the voice track: loudness to reach, rumble cut below, hiss taken off, evened out, ceiling
         "voice": {"target": -17, "highpass": 80, "denoise": 12, "even": true, "limit": -1.5},
         // finding a talk in the programme's sound: seconds kept either side of it, the
@@ -31,7 +35,9 @@ pub fn defaults() -> Value {
         // its folder (clone: a copy that takes no room until it is changed or moved to
         // another disk; none: the timelines point at the files where they are), and
         // whether patch clips are made for black flashes in the slide box
-        "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true},
+        // patch clips: for black flashes in the slide box, for the box black to the end of a recording
+        // (held up to end_hold_s seconds), and across a break between recordings of up to gap_hold_s
+        "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true, "end_hold_s": 120, "gap_hold_s": 40},
         // one copy of every recording, by session: where, and the days that are final
         "backup": {"folder": "08_BACKUP", "final_days": []},
         // copies out: the drives (each a name, the folder on the drive to copy into, and what goes

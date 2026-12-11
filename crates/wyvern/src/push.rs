@@ -644,6 +644,27 @@ fn part(name: &str, t: &Tally, rate: f64) -> Value {
 
 // ---------------------------------------------------------------- how the drive is plugged in
 
+/// What `pmset -g batt` says: whether the computer is running on its battery, and how
+/// full that is. None when it says nothing that can be read.
+pub fn battery(text: &str) -> Option<(bool, Option<i64>)> {
+    let first = text.lines().next()?;
+    if !first.contains("drawing from") {
+        return None;
+    }
+    let percent = text.lines().skip(1).find_map(|l| l.split('%').next().filter(|_| l.contains('%')).and_then(|b| b.rsplit(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok()));
+    Some((first.contains("Battery"), percent))
+}
+
+/// Whether this computer is on its battery: a long copy started on one can run it flat
+/// part-way. Only a Mac is asked.
+pub fn power() -> Option<Value> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("pmset").args(["-g", "batt"]).output().ok()?;
+    battery(&String::from_utf8_lossy(&out.stdout)).map(|(on, percent)| json!({"battery": on, "percent": percent}))
+}
+
 /// From what `ioreg -r -c IOUSBHostDevice -l` says: for each disk (by its BSD name),
 /// the USB device it is in and the slowest link between it and the computer, in bits
 /// a second.
@@ -1146,6 +1167,14 @@ mod tests {
         assert!(writer(&dir.join("drive/b"), &mut |_| true).is_ok());
         assert!(!dir.join("drive").join(LOCK).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_computer_on_its_battery_is_said() {
+        assert_eq!(battery("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=23265379)\t86%; discharging; 1:18 remaining present: true\n"), Some((true, Some(86))));
+        assert_eq!(battery("Now drawing from 'AC Power'\n -InternalBattery-0 (id=23265379)\t100%; charged; 0:00 remaining present: true\n"), Some((false, Some(100))));
+        // a desktop has no battery to be on, and nothing to say
+        assert_eq!((battery("Now drawing from 'AC Power'\n"), battery("")), (Some((false, None)), None));
     }
 
     #[test]

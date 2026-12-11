@@ -568,6 +568,13 @@ pub fn collect(c: &Connection, show_id: i64, o: &Opts) -> Result<Report> {
                     when: String::new(), name: text, path: String::new(), facts: vec![], flags: vec![(state, String::new())], seconds: 0.0, bytes: 0, pic: Pic::None, thumbs: vec![],
                 });
             };
+            // a cancelled session is owed nothing: it is listed as cancelled, with why
+            if i(se, "cancelled") == Some(1) {
+                if !items.iter().any(|x| x.session_id == sid) {
+                    say("info", crate::changes::words(c, se).unwrap_or_else(|| "This session was cancelled.".into()));
+                }
+                continue;
+            }
             if recs && i(se, "record").unwrap_or(1) != 0 && !items.iter().any(|x| x.what == "recording" && x.session_id == sid) {
                 // a recording filed under another session may still run through this one
                 let span = sort::session_span(se);

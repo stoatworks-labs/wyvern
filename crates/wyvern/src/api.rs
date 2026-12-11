@@ -47,6 +47,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/meta", get(meta))
         .route("/api/fs", get(browse))
         .route("/api/checks", get(|| async { Json(inspect::catalogue()) }))
+        .route("/api/sessions/{id}/change", post(session_change))
         .route("/api/t/{table}", get(t_list).post(t_create))
         .route("/api/t/{table}/{id}", put(t_update).delete(t_delete))
         .route("/api/shows/{id}/summary", get(summary))
@@ -151,6 +152,12 @@ async fn t_list(State(c): S, Path(table): Path<String>, Query(q): Query<HashMap<
         _ => db::q(&conn, &format!("SELECT * FROM {} ORDER BY {}", t.name, t.order), &[])?,
     };
     Ok(Json(Value::Array(rows)))
+}
+
+/// A change on the day to a session: a speaker swapped, a session moved, a session
+/// cancelled, or one of those undone. Kept as a change, with how the schedule had it.
+async fn session_change(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    Ok(Json(crate::changes::apply(&c.db(), id, &body)?))
 }
 
 /// Keep recordings filed in step with whatever they are named after.
@@ -285,7 +292,7 @@ async fn summary(State(c): S, Path(id): Path<i64>) -> R {
     let recorded = db::must(
         &conn,
         "SELECT COUNT(*) want, COALESCE(SUM(EXISTS(SELECT 1 FROM assets a WHERE a.session_id=s.id AND a.status NOT IN ('duplicate','excluded'))),0) have
-         FROM sessions s WHERE show_id=? AND record=1",
+         FROM sessions s WHERE show_id=? AND record=1 AND cancelled=0",
         &[json!(id)],
         "summary",
     )?;

@@ -289,18 +289,33 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
                     let tl = &o["detail"]["timeline"];
                     match s(o, "status").as_str() {
                         "done" if tl["not_placed"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => cell("warn", "built, pieces missing", item),
+                        // read back from Resolve and not all as asked
+                        "done" if tl["read_back"]["wrong"].as_array().map(|a| !a.is_empty()).unwrap_or(false) || tl["switches"]["not_as_asked"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => cell("warn", "built, not all as asked", item),
                         "done" => cell("good", s(tl, "status"), item),
                         "failed" => cell("bad", "failed", item),
+                        // Resolve stopped answering part-way: what it built is not known
+                        "unknown" => cell("warn", "not known", item),
                         other => cell("none", other.to_string(), item),
                     }
                 }
             });
+        }
+        // a cancelled session is owed nothing: what there is for it is shown, what there is not is not a fault
+        let cancelled = i(se, "cancelled") == Some(1);
+        if cancelled {
+            for (_, c) in cells.iter_mut() {
+                if matches!(c["state"].as_str(), Some("bad") | Some("warn")) {
+                    c["state"] = json!("none");
+                    c["text"] = json!("cancelled");
+                }
+            }
         }
         let state = cells.values().fold("none", |w, c| worst(w, c["state"].as_str().unwrap_or("none"))).to_string();
         let counts = |k: &str| cells.values().filter(|c| c["state"] == json!(k)).count();
         rows.push(json!({
             "id": se["id"], "title": se["title"], "speakers": se["speakers"], "date": se["date"], "start_time": se["start_time"], "end_time": se["end_time"], "space_id": se["space_id"],
             "from": hm(a), "to": hm(b), "seconds": b - a, "talk_found": found, "state": state, "good": counts("good"), "warn": counts("warn"), "bad": counts("bad"), "cells": cells,
+            "cancelled": cancelled, "changed": crate::changes::words(c, se),
         }));
     }
     Ok(json!({"columns": columns, "sessions": rows}))

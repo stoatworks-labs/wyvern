@@ -488,6 +488,42 @@ stays set: a later scan, filter, or placing by sound does not change it.
 - Files already on storage are re-filed when what they are filed by changes. Notes are
   printed in reports.
 
+## Changes on the day
+
+A schedule is edited freely while an event is planned. Once footage is being filed and
+folders made under a session's name, a change is a different thing: what was made under
+the old name is still on disk and in somebody's project, and a session that did not
+happen is not a session whose recording is missing. So on *Spaces & schedule* a session
+has **Change on the day…** beside its ordinary editing:
+
+- **What changed** — title, speakers, space, date, times — and **what happened**, in a
+  few words. The session as the schedule had it is kept beside it (from the first
+  change, not the latest), with when it changed. The schedule, the Deliverables board
+  and Hand-off mark the session *changed* and say what it was.
+- **Cancelled.** The session stays in the schedule, marked. Nothing is expected for it:
+  it is not listed as missing a recording or a deck (a report lists it as cancelled,
+  with why), what the board would show red or amber for it reads *cancelled*, it claims
+  no recording (whatever rolled in its slot is filed as not in a session), and "every
+  session" leaves it out when folders, timelines and finished files are made.
+- **Recordings find their sessions again** by the schedule as it now is, and are named
+  after them; those already copied are refiled the usual way. What was set by hand
+  stays as set.
+- **A folder already made under the old name is left where it is.** When the editor's
+  folder is made again it goes under the new name, and the old one gets a `READ ME -
+  this session changed.txt` saying what happened and where the folder now is (as seen
+  from the old one: the folders may be opened on another computer). Nothing in it is
+  removed, so a project that uses its files goes on working. The new folder's notes
+  say the same. In *One copy of every recording* the recordings move to the session's
+  new folder, and the folder they left gets a `READ ME - recordings moved.txt` listing
+  what went where; a day marked final is not touched.
+- **Back to how it was** undoes the change; setting a session back by hand to what the
+  schedule had does the same.
+
+**Names.** Windows cannot open a folder whose name ends in a full stop or a space, and
+a speaker who is "Jr." or a title cut to length at a full stop makes one. No part of any
+path Wyvern makes ends in either, wherever the name came from, and none is one of the
+names Windows keeps for its devices (`CON`, `NUL`, `COM1`…).
+
 ## Reports
 
 *Reports* (under the show) makes a record of the event to hand over or file, in the
@@ -571,6 +607,7 @@ crates/wyvern/src
   tray.rs       menu-bar icon
   probe.rs      ffprobe metadata, recording time      (recording)
   sort.rs       automatic sorting, and what is set by hand
+  changes.rs    changes on the day: a session as the schedule had it, cancelled sessions
   rules.rs      ingest filters                        (both strands)
   report.rs     reports: what is in one, its pictures, the page, PDF and CSV
   inspect.rs    the checks
@@ -619,6 +656,12 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
   only.
 - Corrections: a recording's start can be set, not its end apart from its start. For
   content only the session, space, kind and note can be set.
+- Changes on the day: a change is recorded by hand on the schedule page. A session
+  edited the ordinary way, or changed by importing the schedule again, is not kept as
+  a change. A deck's folder and a finished file made under the old name are not given
+  a READ ME: only the editor's folder and the one-copy layout are. A timeline already
+  in Resolve under the old name is left there; sending the session again builds one
+  under the new name.
 - Resolve link: not yet run against a real DaVinci Resolve (see *How finishing was
   checked*). Until it has been, expect a first run to turn something up; what the
   stand-in does is what one real Resolve 21.1 was seen to do, no more. Project

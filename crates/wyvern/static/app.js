@@ -250,7 +250,30 @@ const sessionFields = () => [
   { key: 'notes', label: 'Notes', type: 'textarea' },
 ];
 const editSession = (s) => formDialog(s.id ? 'Edit session' : 'New session', sessionFields(), s, (v) => s.id ? api('PUT', '/api/t/sessions/' + s.id, v) : api('POST', '/api/t/sessions', { ...v, show_id: S.show.id }),
-  s.id ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/sessions/' + s.id); closeModal(); render(); }) }, 'Delete') : null);
+  s.id ? [h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/sessions/' + s.id); closeModal(); render(); }) }, 'Delete'),
+    h('button', { title: 'A speaker swapped, a session moved or cancelled once the event is running: kept as a change, with how the schedule had it.', onclick: () => { closeModal(); changeSession(s); } }, 'Change on the day…')] : null);
+// How the schedule had a session before it changed on the day, in a few words.
+const wasWords = (s) => {
+  const w = s.was, t = (x) => (x || '').slice(0, 5), p = [];
+  if (!w) return '';
+  if ((w.title || '') !== (s.title || '')) p.push(`“${w.title}”`);
+  if ((w.speakers || '') !== (s.speakers || '')) p.push(w.speakers || 'no speaker named');
+  if (w.date !== s.date || t(w.start_time) !== t(s.start_time) || t(w.end_time) !== t(s.end_time)) p.push(`${w.date !== s.date ? w.date + ' ' : ''}${t(w.start_time)}–${t(w.end_time)}`);
+  if (w.space_id !== s.space_id) p.push(w.space || spaceName(w.space_id));
+  return (p.length ? 'was ' + p.join(' · ') : '') + (s.change_note ? `${p.length ? ' — ' : ''}${s.change_note}` : '');
+};
+const changeSession = (s) => formDialog('Change on the day', [
+  { key: 'title', label: 'Title' },
+  { key: 'speakers', label: 'Speakers', help: 'Separate names with semicolons.' },
+  { key: 'space_id', label: 'Space', type: 'select', numeric: true, options: optSpaces('As it is') },
+  { key: 'date', label: 'Date', type: 'date' },
+  { key: 'start_time', label: 'Start', type: 'time' },
+  { key: 'end_time', label: 'End', type: 'time' },
+  { key: 'cancelled', label: 'Cancelled', type: 'check', help: 'The session stays in the schedule, marked. Nothing is expected for it: it is not listed as missing a recording or a deck, it claims no recording, and it is left out when folders and timelines are made for every session.' },
+  { key: 'note', label: 'What happened', type: 'textarea', help: 'In a few words: “speaker ill, swapped with the 14:00 in Room A”. It goes into the READ ME left in any folder already made under the old name, the editor\'s notes and the reports.' }],
+{ ...s, note: s.change_note || '' },
+async (v) => { const r = await api('POST', `/api/sessions/${s.id}/change`, { ...v, cancelled: !!v.cancelled }); toast(r.recordings_moved ? `Recorded. ${r.recordings_moved} recording${r.recordings_moved > 1 ? 's' : ''} now under another session` : 'Recorded'); },
+s.was || s.cancelled ? h('button', { onclick: guard(async () => { await api('POST', `/api/sessions/${s.id}/change`, { undo: true }); closeModal(); toast('Back to how the schedule had it'); render(); }) }, 'Back to how it was') : null);
 const sched = { space: '', day: '' };
 PAGES.schedule = async () => {
   const id = S.show.id;
@@ -274,8 +297,8 @@ PAGES.schedule = async () => {
       h('table', {}, h('thead', {}, h('tr', {}, ['Time', 'Space', 'Title', 'Speakers', 'Production', ''].map((t) => h('th', {}, t)))),
         h('tbody', {}, byDay[d].map((s) => h('tr', { class: 'click', onclick: () => editSession(s) },
           h('td', { class: 'mono' }, (s.start_time || '') + (s.end_time ? '–' + s.end_time : '')), h('td', {}, spaceName(s.space_id) || badge('not placed', 'warn')),
-          h('td', {}, s.title, s.track ? h('div', { class: 'sub' }, s.track) : null), h('td', {}, s.speakers), h('td', {}, s.requirements),
-          h('td', {}, s.record ? null : badge('not recorded'))))))]),
+          h('td', {}, s.title, s.track ? h('div', { class: 'sub' }, s.track) : null, s.was || s.cancelled ? h('div', { class: 'sub' }, wasWords(s)) : null), h('td', {}, s.speakers), h('td', {}, s.requirements),
+          h('td', {}, s.cancelled ? badge('cancelled', 'warn') : s.was ? badge('changed', 'info') : null, ' ', s.record ? null : badge('not recorded'))))))]),
   ];
 };
 

@@ -359,7 +359,7 @@ PAGES.deliverables = async () => {
       h('thead', {}, h('tr', {}, th('state', ''), th('when', 'When'), th('space', 'Space'), th('session', 'Session'), cols.map((c) => th(c.key, c.label, c.help)))),
       h('tbody', {}, rows.map((x) => h('tr', { class: 'click', onclick: () => sessionDetail(x, cols) },
         h('td', {}, dot(x.state)), h('td', { class: 'mono' }, x.date.slice(5), ' ', (x.start_time || '').slice(0, 5)), h('td', {}, spaceName(x.space_id)),
-        h('td', {}, h('b', {}, x.title), h('div', { class: 'sub' }, x.speakers)),
+        h('td', { title: x.changed || '' }, h('b', {}, x.title), x.cancelled ? [' ', badge('cancelled', 'warn')] : x.changed ? [' ', badge('changed', 'info')] : null, h('div', { class: 'sub' }, x.speakers)),
         cols.map((c) => { const cell = x.cells[c.key] || { state: 'none', text: '' }; return h('td', { class: 'ragcell', title: cell.text }, dot(cell.state), h('span', { class: 'sub' }, cell.text)); }))))))
       : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
   ];
@@ -442,7 +442,7 @@ PAGES.handoff = async () => {
   });
   const q = H.q.toLowerCase(), shown = ses.filter((x) => !q || [x.title, x.speakers, x.name, x.date, spaceName(x.space_id)].join(' ').toLowerCase().includes(q));
   const row = (se) => h('tr', {},
-    h('td', {}, h('b', {}, se.title), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))),
+    h('td', {}, h('b', {}, se.title), chip(se), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))),
     h('td', { class: 'mono sub' }, se.name),
     h('td', { class: 'nowrap' }, se.programme ? [stat(se.handoff, (o) => (o.detail.patches ? `made, ${o.detail.patches} patch${o.detail.patches > 1 ? 'es' : ''}` : 'made')), ' ',
       se.handoff && ['done', 'failed'].includes(se.handoff.status) ? h('button', { class: 'small', onclick: () => showFolder(se) }, 'Look') : null, ' ',
@@ -453,6 +453,7 @@ PAGES.handoff = async () => {
       h('button', { class: 'small', onclick: queue('resolve', { session_ids: [se.id] }, 'queued') }, se.resolve ? 'Again' : 'Send')] : null));
   const rec = ses.filter((x) => x.programme), made = ses.filter((x) => x.handoff && x.handoff.status === 'done'), sent = ses.filter((x) => x.resolve && x.resolve.status === 'done');
   const failed = ses.filter((x) => (x.handoff && x.handoff.status === 'failed') || (x.resolve && ['failed', 'unknown'].includes(x.resolve.status)));
+  const chip = (se) => se.cancelled ? [' ', badge('cancelled', 'warn')] : se.was ? [' ', badge('changed', 'info')] : null;
   const rs = st.resolve, S_ = H.status, b = r.backup, bd = (b || {}).detail || {};
   const where = `${LIBRARY[rs.library] || rs.library}${rs.library_name ? ' “' + rs.library_name + '”' : ''}${rs.server ? ' at ' + rs.server : ''}, project “${rs.project || S.show.name}”${rs.folder ? ' in ' + rs.folder : ''}`;
   return [

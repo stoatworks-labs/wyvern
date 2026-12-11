@@ -356,7 +356,8 @@ pub fn name_of(c: &Connection, session: &Value) -> String {
     let code = space.as_ref().map(|sp| Some(s(sp, "code")).filter(|v| !v.is_empty()).unwrap_or_else(|| s(sp, "name"))).unwrap_or_default();
     let who = Some(s(session, "speakers")).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| s(session, "title"));
     let clean: String = format!("{} {} {}", s(session, "start_time").replace(':', "").chars().take(4).collect::<String>(), code, who).chars().map(|ch| if "/\\:*?\"<>|".contains(ch) { '-' } else { ch }).collect();
-    clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>().trim().trim_matches('.').trim().to_string()
+    // cut to length first, its end tidied after: a folder is named this, and one that ends in a full stop or a space does not open on Windows
+    crate::scheme::segment(clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>().trim().trim_matches('.'))
 }
 
 /// Build a session's timeline from what the show holds for it.

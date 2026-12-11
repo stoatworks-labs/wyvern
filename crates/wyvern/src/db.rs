@@ -11,7 +11,7 @@ use std::path::Path;
 const JSON_COLS: &[&str] = &[
     "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
     "deck_options", "meta", "copies", "colour", "finish", "sync", "bounds", "layers", "options",
-    "fixed", "ruled", "conditions", "actions",
+    "fixed", "ruled", "conditions", "actions", "was",
 ];
 
 pub struct Table {
@@ -340,6 +340,15 @@ CREATE TABLE layouts (
 /// Version 9: what a person has set over what was worked out, what the show's ingest
 /// filters set, a note on a recording, and the filters themselves. Recordings placed by
 /// hand before this keep their places: all three are theirs.
+/// Version 10: changes on the day. A session keeps how the schedule had it before it
+/// changed (`was`), when and why; a cancelled session stays, marked.
+const SCHEMA_10: &str = r#"
+ALTER TABLE sessions ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN was TEXT;
+ALTER TABLE sessions ADD COLUMN changed_at TEXT;
+ALTER TABLE sessions ADD COLUMN change_note TEXT DEFAULT '';
+"#;
+
 const SCHEMA_9: &str = r#"
 ALTER TABLE assets ADD COLUMN fixed TEXT;
 ALTER TABLE assets ADD COLUMN ruled TEXT;
@@ -384,6 +393,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 9 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_9} PRAGMA user_version=9; COMMIT;"))?;
+    }
+    if v < 10 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_10} PRAGMA user_version=10; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

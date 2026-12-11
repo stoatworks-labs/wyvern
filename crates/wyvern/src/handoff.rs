@@ -85,9 +85,12 @@ pub fn place_new(src: &Path, dst: &Path) -> Result<(PathBuf, u32)> {
     Ok((next, last + 1))
 }
 
+/// A folder name every system will take: cut to length first, and its end tidied after
+/// (a name cut at "Jr." or at a space would not open on Windows).
 fn safe(v: &str) -> String {
     let t: String = v.chars().map(|ch| if "/\\:*?\"<>|".contains(ch) || ch.is_control() { '-' } else { ch }).collect();
-    t.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches('.').trim().chars().take(90).collect()
+    let cut: String = t.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches('.').trim().chars().take(90).collect();
+    scheme::segment(&cut)
 }
 
 /// A burst of black flashes in a slide box, to be patched.
@@ -312,7 +315,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     };
     let res = (|| -> Result<(PathBuf, Value)> {
         // everything the database knows, then the database is let go
-        let (show, session, mut tl, dir, todo, built, space, event) = {
+        let (show, session, mut tl, dir, todo, built, space, event, before, changed) = {
             let c = ctx.db();
             let row = db::must(&c, "SELECT * FROM outputs WHERE id=?", &[json!(out_id)], "output")?;
             let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[row["session_id"].clone()], "session")?;
@@ -322,7 +325,8 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             let todo = if finish::section(&show, "handoff")["patches"] == json!(false) { Vec::new() } else { patches(&c, &show, &tl)? };
             let built: Vec<PathBuf> = db::q(&c, "SELECT path FROM outputs WHERE kind='render' AND session_id=? AND status='done'", &[session["id"].clone()])?.iter().map(|o| PathBuf::from(s(o, "path"))).filter(|p| p.is_file()).collect();
             let space = db::one(&c, "SELECT name FROM spaces WHERE id=?", &[session["space_id"].clone()])?.map(|sp| s(&sp, "name")).unwrap_or_default();
-            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"))
+            let (before, changed) = (s(&row["detail"], "before"), crate::changes::words(&c, &session));
+            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"), before, changed)
         };
         set("running", None, None, None);
         if tl.tracks.iter().all(|t| t.clips.is_empty()) {
@@ -332,6 +336,19 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         let opt = finish::section(&show, "handoff");
         let mut extra: Vec<String> = Vec::new();
         let mut files: Vec<String> = Vec::new();
+        if let Some(said) = &changed {
+            extra.push(said.clone());
+        }
+        // this folder is the session's own again (a change put back): word left in it that pointed elsewhere no longer holds
+        let _ = std::fs::remove_file(dir.join(crate::changes::READ_ME));
+        // made before under another name: that folder is left as it is, with word of what happened and where to look
+        let old = PathBuf::from(&before);
+        if !before.is_empty() && old != dir && old.is_dir() {
+            match crate::changes::read_me(&old, &dir, changed.as_deref()) {
+                Ok(()) => extra.push(format!("This session's folder was made before as \"{}\". That folder is still there, with a READ ME that points here; nothing in it was removed.", old.file_name().unwrap_or_default().to_string_lossy())),
+                Err(e) => extra.push(format!("This session's folder was made before as \"{}\", and a READ ME could not be written there ({e}).", old.file_name().unwrap_or_default().to_string_lossy())),
+            }
+        }
         jobs::progress(ctx, job.id, 0.05, &format!("{}: patch clips", tl.name));
         // patch clips, on a track of their own over the programme
         let mut patch_track = Track { name: "Slide patches".into(), video: true, sound: false, enabled: true, clips: Vec::new() };
@@ -438,7 +455,11 @@ pub fn queue(c: &Connection, show_id: i64, session: &Value) -> Result<i64> {
     if let Some(o) = db::one(c, "SELECT o.id FROM outputs o JOIN jobs j ON j.kind='handoff' AND j.ref_id=o.id AND j.status IN ('queued','running') WHERE o.kind='handoff' AND o.session_id IS ?", &[session["id"].clone()])? {
         return Ok(i(&o, "id").unwrap_or(0));
     }
-    let out = finish::put_output(c, show_id, None, i(session, "id"), "handoff", "", None, "queued", None, json!({}))?;
+    // where its folder was made before, if it was: the session may go by another name now
+    let before = db::one(c, "SELECT path, detail FROM outputs WHERE kind='handoff' AND session_id IS ?", &[session["id"].clone()])?
+        .map(|o| Some(s(&o, "path")).filter(|p| !p.is_empty()).unwrap_or_else(|| s(&o["detail"], "before")))
+        .unwrap_or_default();
+    let out = finish::put_output(c, show_id, None, i(session, "id"), "handoff", "", None, "queued", None, json!({"before": before}))?;
     jobs::enqueue(c, "handoff", show_id, None, None, Some(out), &format!("hand-off folder for {}", s(session, "title")))
 }
 
@@ -456,9 +477,9 @@ pub fn backup(ctx: &Ctx, job: &Job) -> Result<()> {
         let root = storage::work_root(&c, &show)?.ok_or_else(|| anyhow!("no storage location of this show is mounted on this machine to write to"))?.join(s(&opt, "folder"));
         let dates = db::show_dates(&show);
         let recs = board::recordings(&c, job.show_id)?;
-        let sessions = db::q(&c, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL ORDER BY date, start_time, id", &[json!(job.show_id)])?;
+        let sessions = db::q(&c, "SELECT * FROM sessions WHERE show_id=? AND space_id IS NOT NULL AND cancelled=0 ORDER BY date, start_time, id", &[json!(job.show_id)])?;
         let spaces = db::q(&c, "SELECT id, name FROM spaces WHERE show_id=?", &[json!(job.show_id)])?;
-        let mut wanted: Vec<(i64, PathBuf, String, String)> = Vec::new(); // recording, where it is, the day, where it goes under the day
+        let mut wanted: Vec<(i64, PathBuf, String, String, Option<String>)> = Vec::new(); // recording, where it is, the day, where it goes under the day, what changed about its session
         for r in &recs {
             let Some(src) = storage::readable(&c, &r.asset)? else { continue };
             let day = dates.iter().position(|d| *d == r.date).map(|k| format!("Day {}", k + 1)).unwrap_or_else(|| r.date.clone());
@@ -477,7 +498,8 @@ pub fn backup(ctx: &Ctx, job: &Job) -> Result<()> {
                 Some((_, se)) => safe(&format!("{} {} - {}", s(se, "start_time").chars().take(5).collect::<String>().replace(':', "."), s(se, "title"), s(se, "speakers"))),
                 None => "not in a session".to_string(),
             };
-            wanted.push((i(&r.asset, "id").unwrap_or(0), src, day, format!("{}/{}/{}/{}", safe(&space), folder.trim_end_matches(" -").trim(), r.content, s(&r.asset, "file_name"))));
+            let said = best.and_then(|(_, se)| crate::changes::words(&c, se));
+            wanted.push((i(&r.asset, "id").unwrap_or(0), src, day, format!("{}/{}/{}/{}", safe(&space), scheme::segment(folder.trim_end_matches(" -")), r.content, s(&r.asset, "file_name")), said));
         }
         (show, root, wanted)
     };
@@ -487,7 +509,9 @@ pub fn backup(ctx: &Ctx, job: &Job) -> Result<()> {
     let mut held: serde_json::Map<String, Value> = std::fs::read(&book).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let (mut added, mut moved, mut kept, mut left) = (0, 0, 0, 0);
     let total = wanted.len().max(1);
-    for (n, (id, src, day, rel)) in wanted.iter().enumerate() {
+    // the session folders recordings were moved out of: what went, where to, and why
+    let mut went: std::collections::BTreeMap<String, (Vec<String>, Option<String>)> = Default::default();
+    for (n, (id, src, day, rel, said)) in wanted.iter().enumerate() {
         if ctx.cancelled(job.id) {
             bail!("cancelled");
         }
@@ -508,6 +532,11 @@ pub fn backup(ctx: &Ctx, job: &Job) -> Result<()> {
                 }
                 std::fs::rename(root.join(&w), &dst)?;
                 moved += 1;
+                let folder = |p: &str| p.split('/').take(3).collect::<Vec<_>>().join("/");
+                if folder(&w) != folder(&want) {
+                    let e = went.entry(folder(&w)).or_insert_with(|| (Vec::new(), said.clone()));
+                    e.0.push(format!("{}  ->  {want}", w.split('/').skip(3).collect::<Vec<_>>().join("/")));
+                }
             }
             _ => {
                 place(src, &dst)?;
@@ -517,6 +546,12 @@ pub fn backup(ctx: &Ctx, job: &Job) -> Result<()> {
         held.insert(id.to_string(), json!(want));
     }
     std::fs::write(&book, serde_json::to_vec_pretty(&Value::Object(held.clone()))?)?;
+    // a folder made under a session's old name is left where it is, with word of where its recordings went
+    for (folder, (lines, said)) in &went {
+        if root.join(folder).is_dir() {
+            let _ = crate::changes::moved_out(&root.join(folder), lines, said.as_deref());
+        }
+    }
     // what each day holds, written beside it
     let mut days: Vec<String> = held.values().filter_map(|v| v.as_str()).filter_map(|v| v.split('/').next().map(String::from)).collect();
     days.sort();
@@ -696,6 +731,8 @@ mod tests {
     fn columns_are_lettered() {
         assert_eq!((col(0), col(25), col(26), col(27), col(701), col(702)), ("A".into(), "Z".into(), "AA".into(), "AB".into(), "ZZ".into(), "AAA".into()));
         assert_eq!(safe("  10:20 What / is \"this\"?  "), "10-20 What - is -this--");
+        // nothing at the end that Windows cannot open, however the name came to end there
+        assert_eq!((safe("11.15 Gradle, slowly - Walter Pemberton Jr."), safe("Jr. ."), safe(&format!("{} Jr. and more", "x".repeat(86)))), ("11.15 Gradle, slowly - Walter Pemberton Jr".to_string(), "Jr".to_string(), format!("{} Jr", "x".repeat(86))));
     }
 
     #[test]

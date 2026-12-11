@@ -421,7 +421,9 @@ pub fn queue(c: &Connection, show_id: i64, session: &Value) -> Result<i64> {
     if let Some(o) = db::one(c, "SELECT o.id FROM outputs o JOIN jobs j ON j.kind='resolve' AND j.ref_id=o.id AND j.status IN ('queued','running') WHERE o.kind='resolve' AND o.session_id IS ?", &[session["id"].clone()])? {
         return Ok(i(&o, "id").unwrap_or(0));
     }
-    let out = finish::put_output(c, show_id, None, i(session, "id"), "resolve", "", None, "queued", None, json!({}))?;
+    // what Resolve was shown the last time goes with the request: a file made again since is found by it
+    let shown = db::one(c, "SELECT detail FROM outputs WHERE kind='resolve' AND session_id IS ?", &[session["id"].clone()])?.map(|o| o["detail"]["shown"].clone()).unwrap_or(Value::Null);
+    let out = finish::put_output(c, show_id, None, i(session, "id"), "resolve", "", None, "queued", None, json!({"shown": shown}))?;
     jobs::enqueue(c, "resolve", show_id, None, None, Some(out), &format!("Resolve timeline for {}", s(session, "title")))
 }
 

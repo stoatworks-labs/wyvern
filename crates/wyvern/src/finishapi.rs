@@ -509,7 +509,8 @@ fn sessions_for(conn: &rusqlite::Connection, show_id: i64, body: &Value, kind: &
             }
             None => {
                 let done = made.iter().any(|m| m["session_id"].as_i64() == Some(sid) && matches!(s(m, "status").as_str(), "done" | "queued" | "running"));
-                if crate::board::of_session(&recs, &se, "programme").is_empty() || (done && !again) {
+                // "every session" leaves out one that was cancelled: it can still be asked for by name
+                if crate::board::of_session(&recs, &se, "programme").is_empty() || (done && !again) || i(&se, "cancelled") == Some(1) {
                     continue;
                 }
             }

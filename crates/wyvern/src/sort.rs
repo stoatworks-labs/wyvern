@@ -69,7 +69,8 @@ pub fn session_span(sess: &Value) -> Option<(NaiveDateTime, NaiveDateTime)> {
 /// The session in `space_id` this recording overlaps most, with the seconds of overlap.
 pub fn match_session(c: &Connection, show_id: i64, space_id: i64, a: NaiveDateTime, b: NaiveDateTime) -> Result<Option<(Value, i64)>> {
     let mut top: Option<(Value, i64)> = None;
-    for sess in db::q(c, "SELECT * FROM sessions WHERE show_id=? AND space_id=?", &[json!(show_id), json!(space_id)])? {
+    // a cancelled session did not happen: whatever was recorded in its slot is not its recording
+    for sess in db::q(c, "SELECT * FROM sessions WHERE show_id=? AND space_id=? AND cancelled=0", &[json!(show_id), json!(space_id)])? {
         let Some((sa, sb)) = session_span(&sess) else { continue };
         let ov = (b.min(sb) - a.max(sa)).num_seconds();
         if ov > 0 && top.as_ref().map(|t| ov > t.1).unwrap_or(true) {

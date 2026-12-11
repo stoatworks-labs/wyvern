@@ -28,13 +28,34 @@ pub const TOKENS: &[(&str, &str)] = &[
     ("preset", "transcode preset name (transcodes only)"),
 ];
 
+/// The end of a name, as every system will take it. Windows cannot open a folder whose
+/// name ends in a full stop or a space (and a copying tool may drop it, or stall on
+/// it), so neither is left there, however the name came to end that way: a speaker who
+/// is "Jr.", a title cut to length at a full stop.
+pub fn ends(v: &str) -> &str {
+    v.trim().trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
+/// One part of a path as every system will take it: its end tidied, and not one of the
+/// names Windows keeps for its devices.
+pub fn segment(v: &str) -> String {
+    const KEPT: &[&str] = &["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
+    let t = ends(v);
+    let stem = t.split('.').next().unwrap_or("").trim();
+    if KEPT.iter().any(|k| k.eq_ignore_ascii_case(stem)) {
+        format!("_{t}")
+    } else {
+        t.to_string()
+    }
+}
+
 /// Make a value safe as one path segment.
 pub fn clean(v: &str) -> String {
     let t: String = v
         .chars()
         .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '-' } else { c })
         .collect();
-    t.trim().trim_matches('.').to_string()
+    ends(t.trim().trim_start_matches('.')).trim_start().to_string()
 }
 
 /// As `clean`, with runs of whitespace turned into single hyphens.
@@ -47,9 +68,10 @@ pub fn render(tpl: &str, tok: &HashMap<String, String>) -> String {
     for (k, v) in tok {
         out = out.replace(&format!("{{{k}}}"), v);
     }
+    // each part of the path as every system will take it ("." and ".." come to nothing)
     out.split('/')
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+        .map(segment)
+        .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -134,7 +156,7 @@ fn tidy_name(name: &str) -> String {
         }
         out.push(ch);
     }
-    out.trim_end_matches(['_', '-', ' ']).to_string()
+    out.trim_end_matches(['_', '-', ' ', '.']).to_string()
 }
 
 /// Path of a recording relative to the show folder, before collisions are resolved.
@@ -261,4 +283,21 @@ pub fn preview(c: &Connection, show_id: i64) -> Result<Value> {
         "unsorted": dest_rel(c, &unsorted, &show)?,
         "tokens": TOKENS.iter().map(|(k, d)| json!({"token": k, "help": d})).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_every_system_takes() {
+        // a folder whose name ends in a full stop or a space cannot be opened on Windows
+        assert_eq!((clean("Walter Pemberton Jr."), clean("Jr. ."), clean(" .hidden. "), slug("Walter Pemberton Jr.")), ("Walter Pemberton Jr".into(), "Jr".into(), "hidden".into(), "Walter-Pemberton-Jr".to_string()));
+        assert_eq!((segment("Day 1 ."), segment("con"), segment("NUL.txt"), segment("Console"), segment("..")), ("Day 1".into(), "_con".into(), "_NUL.txt".into(), "Console".into(), String::new()));
+        // wherever a name that ends so lands in a path, and however it came to (cut to length, typed that way)
+        let tok: HashMap<String, String> = [("speakers", "Walter-Pemberton-Jr."), ("space", "Room A. "), ("title", "What is v2."), ("start", "1115")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(render("01_REC/{space}/{start}_{speakers}/./../{title}/", &tok), "01_REC/Room A/1115_Walter-Pemberton-Jr/What is v2");
+        assert_eq!(render("{start}_{speakers}", &tok), "1115_Walter-Pemberton-Jr");
+        assert_eq!(tidy_name("1115_Walter-Pemberton-Jr._"), "1115_Walter-Pemberton-Jr");
+    }
 }

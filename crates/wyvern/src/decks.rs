@@ -429,9 +429,10 @@ fn scan_inner(ctx: &Ctx, job: &Job, intake: &Value, show: &Value) -> Result<Stri
     if !root.exists() {
         bail!("{} is not there", root.display());
     }
-    let (mut new, mut unsorted, mut waiting, mut failed, mut same) = (0, 0, 0, 0, 0);
+    let (mut new, mut unsorted, mut waiting, mut failed, mut same, mut left_out) = (0, 0, 0, 0, 0, 0);
     let mut first_error: Option<String> = None;
     let (files, bundles) = candidates(&root);
+    let filters = crate::rules::load(&ctx.db(), job.show_id, "presentation")?;
     for (n, path) in files.iter().enumerate() {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         match file_state(&ctx.db(), job.show_id, path)? {
@@ -446,10 +447,28 @@ fn scan_inner(ctx: &Ctx, job: &Job, intake: &Value, show: &Value) -> Result<Stri
         jobs::progress(ctx, job.id, n as f64 / files.len().max(1) as f64, &format!("bringing in {name}"));
         let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         let origin = if s(intake, "kind") == "url" { "link" } else { "intake" };
-        let target = forced.map(Target::Session).unwrap_or(Target::Auto);
-        match ingest_file(ctx, show, path, origin, Some(intake), &rel, target) {
+        // the show's filters: leave it out, or say which space or session it is for
+        let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+        let ruled = crate::rules::apply(&filters, &crate::rules::of_file(&rel, &path.to_string_lossy(), &s(intake, "label"), size, format_of(&name).unwrap_or("")));
+        if ruled["exclude"] == json!(true) {
+            left_out += 1;
+            gave_up().lock().unwrap().insert(path.to_string_lossy().to_string(), format!("left out by the filter \u{201c}{}\u{201d}", s(&ruled["by"], "exclude")));
+            continue;
+        }
+        let mut from = intake.clone();
+        if let Some(sp) = i(&ruled, "space_id") {
+            from["space_id"] = json!(sp);
+        }
+        let target = forced.or(i(&ruled, "session_id")).map(Target::Session).unwrap_or(Target::Auto);
+        let by_filter = forced.is_none() && i(&ruled, "session_id").is_some();
+        match ingest_file(ctx, show, path, origin, Some(&from), &rel, target) {
             Ok(Some(vid)) => {
                 new += 1;
+                if by_filter {
+                    // placed by a filter, not by a person: it can be matched again
+                    db::exec(&ctx.db(), "UPDATE decks SET sort_status='auto', sort_note=? WHERE id=(SELECT deck_id FROM deck_versions WHERE id=?) AND sort_note='placed by hand'",
+                             &[json!(format!("session by the filter \u{201c}{}\u{201d}", s(&ruled["by"], "session_id"))), json!(vid)])?;
+                }
                 let st = db::one(&ctx.db(), "SELECT d.session_id FROM deck_versions v JOIN decks d ON d.id=v.deck_id WHERE v.id=?", &[json!(vid)])?;
                 if st.map(|x| x["session_id"].is_null()).unwrap_or(false) {
                     unsorted += 1;
@@ -467,7 +486,7 @@ fn scan_inner(ctx: &Ctx, job: &Job, intake: &Value, show: &Value) -> Result<Stri
         }
     }
     let mut note = format!("{new} new");
-    for (n, what) in [(unsorted, "unsorted"), (same, "already in the show"), (waiting, "still arriving"), (failed, "failed"), (bundles, "Keynote package folder(s) skipped: zip them, or save as a single file")] {
+    for (n, what) in [(unsorted, "unsorted"), (same, "already in the show"), (left_out, "left out by a filter"), (waiting, "still arriving"), (failed, "failed"), (bundles, "Keynote package folder(s) skipped: zip them, or save as a single file")] {
         if n > 0 {
             note.push_str(&format!(", {n} {what}"));
         }

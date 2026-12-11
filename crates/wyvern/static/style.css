@@ -119,3 +119,19 @@ table.board td:nth-child(4) { min-width: 230px; }
 
 pre.filetext { max-height: 62vh; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin: 0; }
 td.nowrap { white-space: nowrap; }
+
+/* reports, ingest filters, corrections */
+#modal .box.wide { width: min(920px, 94vw); }
+#modal .box h3 { font-size: 12px; margin: 18px 0 8px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+.conds .cond { margin-bottom: 6px; flex-wrap: nowrap; }
+.conds .cond select { max-width: 250px; }
+.conds .cond input { min-width: 0; flex: 1; }
+label.tick { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; cursor: pointer; color: var(--text); }
+.handback { cursor: pointer; font-weight: 700; padding: 0 2px; }
+.handback:hover { color: var(--bad); }
+.outline { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; max-height: 46vh; overflow-y: auto; }
+.outline ul { list-style: none; margin: 4px 0; padding-left: 18px; border-left: 1px solid var(--line); }
+.outline > ul { padding-left: 0; border-left: 0; }
+.outline li { padding: 1px 0; }
+.outline > ul > li > .gt { font-weight: 650; }
+.outline .sub { color: var(--dim); font-size: 12px; }

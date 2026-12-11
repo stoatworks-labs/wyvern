@@ -11,6 +11,7 @@ use std::path::Path;
 const JSON_COLS: &[&str] = &[
     "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
     "deck_options", "meta", "copies", "colour", "finish", "sync", "bounds", "layers", "options",
+    "fixed", "ruled", "conditions", "actions",
 ];
 
 pub struct Table {
@@ -117,6 +118,12 @@ pub const TABLES: &[Table] = &[
         cols: &["role", "space_id", "session_id", "name", "note"],
         by_show: true,
         order: "role, space_id, name, id",
+    },
+    Table {
+        name: "ingest_rules",
+        cols: &["show_id", "strand", "name", "enabled", "sort_order", "match_all", "conditions", "actions", "stop", "notes"],
+        by_show: true,
+        order: "strand DESC, sort_order, id",
     },
     Table {
         name: "layouts",
@@ -330,6 +337,23 @@ CREATE TABLE layouts (
   fps REAL NOT NULL DEFAULT 25, layers TEXT, options TEXT, enabled INTEGER NOT NULL DEFAULT 1);
 "#;
 
+/// Version 9: what a person has set over what was worked out, what the show's ingest
+/// filters set, a note on a recording, and the filters themselves. Recordings placed by
+/// hand before this keep their places: all three are theirs.
+const SCHEMA_9: &str = r#"
+ALTER TABLE assets ADD COLUMN fixed TEXT;
+ALTER TABLE assets ADD COLUMN ruled TEXT;
+ALTER TABLE assets ADD COLUMN note TEXT DEFAULT '';
+UPDATE assets SET fixed=json_object('space_id', space_id, 'type_id', type_id, 'session_id', session_id) WHERE sort_status='manual';
+CREATE TABLE ingest_rules (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  strand TEXT NOT NULL DEFAULT 'recording', name TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0,
+  match_all INTEGER NOT NULL DEFAULT 1, conditions TEXT NOT NULL DEFAULT '[]',
+  actions TEXT NOT NULL DEFAULT '{}', stop INTEGER NOT NULL DEFAULT 0, notes TEXT DEFAULT '');
+CREATE INDEX ingest_rules_show ON ingest_rules(show_id, strand);
+"#;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
@@ -357,6 +381,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 8 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_8} PRAGMA user_version=8; COMMIT;"))?;
+    }
+    if v < 9 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_9} PRAGMA user_version=9; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

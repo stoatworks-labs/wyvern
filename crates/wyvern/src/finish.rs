@@ -34,6 +34,9 @@ pub fn defaults() -> Value {
         "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true},
         // one copy of every recording, by session: where, and the days that are final
         "backup": {"folder": "08_BACKUP", "final_days": []},
+        // reports of what was recorded and received: where they are written, and a
+        // Chromium browser to print them to PDF with (empty: the first one found)
+        "reports": {"folder": "09_REPORTS", "browser": ""},
         // the link to DaVinci Resolve: which project library (current: whichever Resolve
         // has open; disk: a local one by name; server: a project server by name and
         // address; cloud: a Blackmagic Cloud library, which Resolve must be signed in

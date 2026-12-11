@@ -14,6 +14,10 @@ system tray. Two strands of work sit on one shared core:
   uploads; matching to sessions; versions; inspection; a font library; optimised copies;
   download of online video; PDF and speaker-notes conversion; delivery to show machines.
   Wyvern stops at delivery: PowerPoint, Keynote or Presentation Commander presents.
+- **Across both** — ingest filters (rules of your own on file names and metadata, that
+  place, re-time or leave out what comes in), corrections (anything Wyvern worked out
+  can be set by hand, one thing or many at once, and handed back), and reports (a
+  record of the event with pictures of every recording and piece of content).
 - **Signage** — not built yet.
 
 Everything is in one SQLite file (`wyvern.db`) in the data folder.
@@ -31,6 +35,8 @@ The presentation strand also uses, when they are there:
 | `yt-dlp` | online video on slides (YouTube, Vimeo…); `brew install yt-dlp` |
 | `presentation-converter`, or LibreOffice (`soffice`) | deck to PDF. The command is set per show under Deck checks |
 | `pdfinfo`, `pdffonts` (poppler) | inspecting PDF decks |
+| `pdftoppm` (poppler) | pictures of the pages of a PDF deck, in reports |
+| Chrome, Chromium, Edge or Brave | printing a report to PDF. Found where it is usually installed, or named under Reports › Settings |
 
 Without one of them the step that needs it fails with a message saying what to install;
 nothing else is held up.
@@ -367,6 +373,129 @@ originals only read.
   but the link itself has **not yet been run against a real Resolve**, and project
   servers and Blackmagic Cloud cannot be tried on the machine it was built on.
 
+## Ingest filters
+
+*Ingest filters* (under the show) are rules of your own, read in order for every file
+that comes in. A filter is conditions and what to do when they hold.
+
+- **Conditions** look at the file name (whole, without its ending, or the ending), its
+  folder and path on the source, the source and its label, and its size; for recordings
+  also what ffprobe found (kind, length, width, height, frame rate, picture and sound
+  codec, profile, pixel format, channels, timecode, container, camera, any tag by name)
+  and the date and time of day it was recorded; for content also its format. A
+  condition can be *is*, *is not*, *contains*, *does not contain*, *starts with*, *ends
+  with*, *is like* a pattern (`*` any run of characters, `?` any one), *is empty*, *is
+  filled*, or more than, less than, at least, at most, between. Case is ignored, and
+  `|` separates alternatives (`CLIP|XDROOT`). A filter holds when all of its conditions
+  do, or any, as you choose.
+- **What it does**, for recordings: leave the file out, set its space, type or session,
+  say which clock to read its time from, and move its time by an amount (a recorder an
+  hour slow). For content: leave the file out, give it a session, or give it a space.
+- Filters are read top to bottom. Where two set the same thing the later one wins,
+  unless an earlier one says to stop there. One can be switched off without removing
+  it.
+- **Try it** in the editor says how many of the things already in the show the filter
+  matches, and names some, before it is saved. **Apply to what is already here** reads
+  every recording again through the filters as they now stand and says what changed;
+  take a filter away and what it did is undone.
+- A recording a filter leaves out is listed but not copied; one that was already copied
+  is not touched. Content a filter leaves out is not brought in, and the source says so.
+- Content filters are read when a folder, stick, remote or link is read, not for files
+  added in the browser.
+
+## Corrections
+
+Everything Wyvern works out for itself can be set by hand, and what is set by hand
+stays set: a later scan, filter, or placing by sound does not change it.
+
+- **One recording**: its drawer. Space, type, session (or *not in a session*), when it
+  was recorded, colour space, left out or brought back, and a note. Each thing set by
+  hand is listed there with a cross that hands it back to Wyvern.
+- **Many**: tick them on Recordings and choose *Correct…*. What is set there is set for
+  every one; anything left alone stays as it is for each. Time can be set, or moved
+  (`-5m`, `1h 2m 3s`, `0:00:21`), which is how a recorder with a wrong clock is put
+  right across a day. *Auto-sort again* hands everything back.
+- **Content**: *Correct…* on a deck's drawer or with several ticked on Decks: its
+  session (or none, or matched again from its name), the space of content that has no
+  session, whether it is a deck or media to play, and a note.
+- Who wins: for where a recording belongs, your hand, then a filter, then names and
+  times. For when it was recorded, your hand, then its sound (when it was placed by
+  sound against another recording), then its clock as a filter or the show says to read
+  it, moved by whatever a filter says. The sorting note on each recording says which
+  it was ("type by the filter “Clips on a camera card”", "time set by hand").
+- Files already on storage are re-filed when what they are filed by changes. Notes are
+  printed in reports.
+
+## Reports
+
+*Reports* (under the show) makes a record of the event to hand over or file, in the
+manner of a camera report: every recording, every piece of content, or both together,
+each with pictures of it, where it is filed, and what is known about it.
+
+- **Three kinds**: recordings, content, or both.
+- **In the order you choose**: any of day, space, session and type, in any order, each a
+  level of headings with its own count, length and size (day › space › session, space ›
+  day › session, space › type, one list…). Days and spaces can be left out.
+- **Pictures**: one, three or five of each. Frames from through a recording, captioned
+  with the time of day of each; the shape of the sound of a sound file; pages from
+  through a PDF deck; the first slide of a PowerPoint, Keynote or OpenDocument deck
+  (the picture the deck carries of itself, or failing that the one macOS draws); frames
+  of media; artwork as a sheet of tiles on grey so that transparent overlays show.
+  Pictures are kept in the data folder, so making a report again takes seconds.
+- **For each recording**: name, type, where it is filed (or where it is on its source if
+  it has not been copied), whether it is safe and how many copies there are, when it was
+  recorded and for how long, picture and sound format, container, bitrate and size,
+  colour, camera, start timecode, checksum, what inspection found, how it was placed by
+  sound, files that came with it, and your note.
+- **For each deck**: file and size, slides, shape, format, version and when it arrived,
+  whether it is approved or delivered, what made it, fonts, video and sound inside,
+  online video, speaker notes, checksum, what the checks found, where it came from.
+- **The cover** has the totals for each heading of the first two levels, and *To look
+  at*: every recording with issues or not yet safe, and every session that should have
+  had a recording or a deck and has none. Those sessions are also marked in place.
+- Optional: sessions with nothing, what the checks found, checksums, finished files,
+  artwork, recordings left out, the PDF.
+- **Three files** each time, in `09_REPORTS` in the show's folder: one HTML page that
+  carries its own pictures (it can be mailed or opened anywhere), the same printed to
+  A4 landscape PDF with numbered pages, and a CSV with a line for each thing and a
+  column for each fact. *See what will be in it* shows the headings and counts first. A
+  report made again under the same title replaces the last.
+
+### How filters, corrections and reports were checked
+
+On the scratch copy of the first day of the same job: 57 recordings, nine pieces of
+test content brought in from a folder, and the job's 186 pieces of artwork.
+
+- **Nothing moves by itself**: with no filters and nothing set by hand, all 57
+  recordings had the same space, type, session, times, state and place on storage after
+  the change as before it.
+- **Filters**: "length under a minute, leave it out" matched one stub of 50 and left it
+  out. "Folder contains CLIP or XDROOT and 50 frames a second, type camera ISO" matched
+  the six camera clips. A filter moving one room's recorder on by half an hour moved its
+  recording from 12:18 to 12:48, out of its session; removing the filter put it back. A
+  filter moving a room's files an hour left alone the one that had been placed by its
+  sound. A filter with a condition that cannot be met ("more than" with no number) is
+  refused with the reason. For content, a headshot PDF was left out by its folder name
+  and a sponsor loop was given a space by its name.
+- **Corrections**: two recordings were given a type, moved five minutes earlier and
+  given a note in one go; they were re-filed under the new type; handing the time back
+  on one restored its clock time; *Auto-sort again* returned both to exactly what they
+  had been, notes kept. Two pieces of content were given a space together, and one a
+  session.
+- **Reports**: a report of day one of both kinds by day, space and session (49
+  recordings, seven decks, one finished file, 31 hours, 110 GB) came to 29 A4 pages,
+  3.5 MB as a page and as a PDF; recordings alone by space, day and session, 25 pages;
+  content with artwork by space and type, 39 pages. Pages of each PDF were looked at.
+  The 147 frames of the 49 recordings took under half a minute to make the first time;
+  made again, a report takes one or two seconds. A six-page PDF deck showed pages 1, 4
+  and 6; a deck carrying a picture of itself showed it. The CSV had a line for each of
+  the 91 things and a column for each of 36 facts.
+- **Not shown working**: four of the test decks were written by a script, carry no
+  picture of themselves, and are ones the macOS preview cannot draw either, so they
+  print as "no picture could be made of it". The preview did draw a deck saved by
+  PowerPoint when tried by hand, but that path has not been seen working through
+  Wyvern.
+
 ## Layout
 
 ```
@@ -379,7 +508,9 @@ crates/wyvern/src
   api.rs        HTTP API, embedded UI
   tray.rs       menu-bar icon
   probe.rs      ffprobe metadata, recording time      (recording)
-  sort.rs       automatic sorting
+  sort.rs       automatic sorting, and what is set by hand
+  rules.rs      ingest filters                        (both strands)
+  report.rs     reports: what is in one, its pictures, the page, PDF and CSV
   inspect.rs    the checks
   colour.rs     colour spaces, ACES transforms, LUTs
   colourscan.rs what colour a recording is in, and its levels
@@ -404,12 +535,28 @@ crates/wyvern/src
   deckmedia.rs  optimised copies, web video, conversion
   fonts.rs      fonts on this computer, the show's font library
   deckapi.rs    HTTP API for the presentation strand
-crates/wyvern/static   the UI (plain JS, no build step), and resolve_link.py
+crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
+                       corrections and reports), and resolve_link.py
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 ```
 
 ## Known gaps
 
+- Reports: the PDF needs Chrome, Chromium, Edge or Brave on the computer; without one
+  the report is still made and its page prints from any browser. A PowerPoint, Keynote
+  or OpenDocument deck is shown by its first slide only (make a PDF of it for more), and
+  one with no picture of itself inside has a picture only on a Mac, and only if macOS
+  can draw it; when it cannot, that deck is not tried again until its file changes or
+  the `thumbs` folder in the data folder is emptied. Pictures are made from a copy on
+  storage that this computer can read as a folder, or from the source if it is still
+  attached: not from cloud or rclone storage. A report carries its pictures inside it,
+  so a long event makes a large page (about 60 KB a recording at three pictures).
+- Ingest filters: content filters are not read for files added in the browser. A filter
+  cannot rename a file or set its colour space. Dates and times of day in conditions
+  are in this computer's time zone. Filters for content were tried on folder intake
+  only.
+- Corrections: a recording's start can be set, not its end apart from its start. For
+  content only the session, space, kind and note can be set.
 - Resolve link: not yet run against a real DaVinci Resolve (see *How finishing was
   checked*). Until it has been, expect a first run to turn something up. Project
   servers and Blackmagic Cloud go through the same calls but have had no real test at

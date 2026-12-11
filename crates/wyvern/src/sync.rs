@@ -181,7 +181,8 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         }
     }
     db::exec(&c, "UPDATE assets SET sync=? WHERE id=?", &[sync, json!(asset_id)])?;
-    sort::autosort(&c, asset_id)?;
+    // everything worked out again around it: a time set by hand stays set
+    sort::derive(&c, asset_id)?;
     for comp in db::q(&c, "SELECT id FROM assets WHERE companion_of=?", &[json!(asset_id)])? {
         sort::autosort(&c, i(&comp, "id").unwrap_or(0))?;
     }

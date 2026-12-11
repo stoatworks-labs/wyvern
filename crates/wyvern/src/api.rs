@@ -42,6 +42,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/", get(file("index.html", include_str!("../static/index.html"), "text/html; charset=utf-8")))
         .route("/app.js", get(file("app.js", include_str!("../static/app.js"), "text/javascript; charset=utf-8")))
         .route("/finish.js", get(file("finish.js", include_str!("../static/finish.js"), "text/javascript; charset=utf-8")))
+        .route("/manage.js", get(file("manage.js", include_str!("../static/manage.js"), "text/javascript; charset=utf-8")))
         .route("/style.css", get(file("style.css", include_str!("../static/style.css"), "text/css; charset=utf-8")))
         .route("/api/meta", get(meta))
         .route("/api/fs", get(browse))
@@ -60,6 +61,9 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/assets/{id}", get(asset_detail))
         .route("/api/assets/update", post(assets_update))
         .route("/api/assets/action", post(assets_action))
+        .route("/api/rules/catalogue", get(|| async { Json(crate::rules::catalogue()) }))
+        .route("/api/shows/{id}/rules/try", post(rules_try))
+        .route("/api/shows/{id}/rules/apply", post(rules_apply))
         .route("/api/shows/{id}/jobs", get(jobs_list))
         .route("/api/shows/{id}/jobs/clear", post(jobs_clear))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
@@ -176,6 +180,9 @@ async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<V
                 .map(|r| r["id"].clone())
                 .unwrap_or(Value::Null);
         }
+    }
+    if table == "ingest_rules" && s(&body, "name").trim().is_empty() {
+        return Err(anyhow!("a filter needs a name").into());
     }
     let id = db::insert_row(&conn, t, &body)?;
     if table == "shows" {
@@ -423,51 +430,80 @@ fn queue_refile(conn: &rusqlite::Connection, id: i64) -> anyhow::Result<bool> {
     Ok(off.is_some())
 }
 
-/// Manual sorting: place recordings by hand, hand them back to the automatic sorter,
-/// or leave them out of the show.
+/// Corrections: set by hand what was worked out for recordings (their space, type,
+/// session and the time they were recorded), one or many at once, or hand any of it
+/// back; leave recordings out of the show or bring them back; a note on each.
+///
+/// `space_id`, `type_id`, `session_id`: a number, or null for "none". `rec_start`: a
+/// date and time. `shift`: seconds to move each recording's time by. `rec_date`: a
+/// date, keeping each recording's time of day. `unset`: the things to hand back.
+/// `auto`: hand everything back.
 async fn assets_update(State(c): S, Json(body): Json<Value>) -> R {
     let conn = c.db();
     let mut refiled = 0;
+    let stamp = |v: &str| -> anyhow::Result<chrono::NaiveDateTime> {
+        let v = v.trim().replace(' ', "T");
+        ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(&v, f).ok()).ok_or_else(|| anyhow!("{v} is not a date and time"))
+    };
     for id in ids_of(&body) {
+        let a = db::must(&conn, "SELECT * FROM assets WHERE id=?", &[json!(id)], "recording")?;
+        let mut set = serde_json::Map::new();
+        let mut unset: Vec<String> = body["unset"].as_array().map(|x| x.iter().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
         if body["auto"].as_bool() == Some(true) {
-            db::exec(&conn, "UPDATE assets SET sort_status='unsorted' WHERE id=?", &[json!(id)])?;
-            sort::autosort(&conn, id)?;
+            unset = sort::FIXABLE.iter().map(|k| k.to_string()).collect();
+        }
+        for col in ["space_id", "type_id", "session_id"] {
+            if let Some(v) = body.get(col) {
+                set.insert(col.to_string(), if v.as_i64().is_some() { v.clone() } else { Value::Null });
+            }
+        }
+        // the time it was recorded: given whole, moved by so much, or put on another day
+        let now = crate::probe::parse_dt(&s(&a, "rec_start"));
+        let fmt = |t: chrono::NaiveDateTime| json!(t.format("%Y-%m-%dT%H:%M:%S").to_string());
+        if let Some(v) = body["rec_start"].as_str().filter(|v| !v.trim().is_empty()) {
+            set.insert("rec_start".into(), fmt(stamp(v)?));
+        } else if let Some(n) = body["shift"].as_i64().filter(|n| *n != 0) {
+            match now {
+                Some(t) => set.insert("rec_start".into(), fmt(t + chrono::Duration::seconds(n))),
+                None if s(&a, "kind") == "other" => None,
+                None => return Err(anyhow!("{} has no time to move", s(&a, "file_name")).into()),
+            };
+        } else if let Some(d) = body["rec_date"].as_str().filter(|v| !v.trim().is_empty()) {
+            let day = chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").map_err(|_| anyhow!("{d} is not a date"))?;
+            if let Some(t) = now {
+                set.insert("rec_start".into(), fmt(day.and_time(t.time())));
+            }
+        }
+        match body["status"].as_str() {
+            Some("excluded") => {
+                db::exec(&conn, "UPDATE assets SET status='excluded' WHERE id=? AND status IN ('scanned','duplicate','failed')", &[json!(id)])?;
+                unset.push("include".into());
+            }
+            Some("scanned") => {
+                db::exec(&conn, "UPDATE assets SET status='scanned', duplicate_of=NULL WHERE id IN (SELECT id FROM assets WHERE id=?1 OR companion_of=?1) AND status IN ('excluded','duplicate')", &[json!(id)])?;
+                // a filter that leaves it out does not get to again
+                if a["ruled"]["exclude"] == json!(true) {
+                    set.insert("include".into(), json!(true));
+                }
+            }
+            _ => {}
+        }
+        if let Some(v) = body.get("note").filter(|v| v.is_string()) {
+            db::exec(&conn, "UPDATE assets SET note=? WHERE id=?", &[v.clone(), json!(id)])?;
+        }
+        // The colour space, set by hand over whatever was found; empty hands it back.
+        if let Some(v) = body.get("colour_space") {
+            let space = v.as_str().unwrap_or("").to_string();
+            if !space.is_empty() && space != "pq" && crate::colour::space(&space).is_none() {
+                return Err(anyhow!("{space} is not a colour space").into());
+            }
+            db::exec(&conn, "UPDATE assets SET colour_space=? WHERE id=? AND kind='video'", &[if space.is_empty() { Value::Null } else { json!(space) }, json!(id)])?;
+            // which answers "looks like log", and changes what it is compared with
+            crate::colourscan::rejudge(&conn, id)?;
+        }
+        if !set.is_empty() || !unset.is_empty() {
+            sort::fix(&conn, id, &set, &unset)?;
         } else {
-            let mut placed = false;
-            for col in ["space_id", "type_id", "session_id"] {
-                if let Some(v) = body.get(col) {
-                    db::exec(&conn, &format!("UPDATE assets SET {col}=? WHERE id=?"), &[v.clone(), json!(id)])?;
-                    placed = true;
-                }
-            }
-            // A session belongs to a space: choosing one settles the other.
-            if let Some(sid) = body.get("session_id").and_then(|v| v.as_i64()) {
-                if body.get("space_id").is_none() {
-                    db::exec(&conn, "UPDATE assets SET space_id=COALESCE((SELECT space_id FROM sessions WHERE id=?), space_id) WHERE id=?", &[json!(sid), json!(id)])?;
-                }
-            }
-            if placed {
-                db::exec(&conn, "UPDATE assets SET sort_status='manual', sort_note='placed by hand' WHERE id=?", &[json!(id)])?;
-            }
-            // The colour space, set by hand over whatever was found; empty hands it back.
-            if let Some(v) = body.get("colour_space") {
-                let space = v.as_str().unwrap_or("").to_string();
-                if !space.is_empty() && space != "pq" && crate::colour::space(&space).is_none() {
-                    return Err(anyhow!("{space} is not a colour space").into());
-                }
-                db::exec(&conn, "UPDATE assets SET colour_space=? WHERE id=? AND kind='video'", &[if space.is_empty() { Value::Null } else { json!(space) }, json!(id)])?;
-                // which answers "looks like log", and changes what it is compared with
-                crate::colourscan::rejudge(&conn, id)?;
-            }
-            match body["status"].as_str() {
-                Some("excluded") => {
-                    db::exec(&conn, "UPDATE assets SET status='excluded' WHERE id=? AND status IN ('scanned','duplicate','failed')", &[json!(id)])?;
-                }
-                Some("scanned") => {
-                    db::exec(&conn, "UPDATE assets SET status='scanned', duplicate_of=NULL WHERE id=? AND status IN ('excluded','duplicate')", &[json!(id)])?;
-                }
-                _ => {}
-            }
             scheme::refresh(&conn, id)?;
         }
         if queue_refile(&conn, id)? {
@@ -475,10 +511,48 @@ async fn assets_update(State(c): S, Json(body): Json<Value>) -> R {
         }
         // its sidecars have moved with it
         for comp in db::q(&conn, "SELECT id FROM assets WHERE companion_of=?", &[json!(id)])? {
-            queue_refile(&conn, i(&comp, "id").unwrap_or(0))?;
+            let cid = i(&comp, "id").unwrap_or(0);
+            sort::autosort(&conn, cid)?;
+            queue_refile(&conn, cid)?;
         }
     }
     Ok(Json(json!({"ok": true, "refiling": refiled})))
+}
+
+// ---------------------------------------------------------------- ingest filters
+
+/// Which of the files already in the show a filter (saved or not) would match.
+async fn rules_try(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    Ok(Json(crate::rules::matches(&c.db(), id, &body)?))
+}
+
+/// Read the show's filters over every recording already in it, and say what changed.
+async fn rules_apply(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let look = "SELECT id, space_id, type_id, session_id, rec_start, status, dest_rel FROM assets WHERE show_id=? AND status!='duplicate' ORDER BY companion_of IS NOT NULL, id";
+    let before = db::q(&conn, look, &[json!(id)])?;
+    for a in &before {
+        sort::derive(&conn, i(a, "id").unwrap_or(0))?;
+    }
+    let after = db::q(&conn, look, &[json!(id)])?;
+    let (mut moved, mut retimed, mut left_out, mut back, mut refiling) = (0, 0, 0, 0, 0);
+    for (b, a) in before.iter().zip(after.iter()) {
+        if ["space_id", "type_id", "session_id"].iter().any(|k| b[*k] != a[*k]) {
+            moved += 1;
+        }
+        if b["rec_start"] != a["rec_start"] {
+            retimed += 1;
+        }
+        match (s(b, "status") == "excluded", s(a, "status") == "excluded") {
+            (false, true) => left_out += 1,
+            (true, false) => back += 1,
+            _ => {}
+        }
+        if b["dest_rel"] != a["dest_rel"] && queue_refile(&conn, i(a, "id").unwrap_or(0))? {
+            refiling += 1;
+        }
+    }
+    Ok(Json(json!({"looked_at": before.len(), "placed_differently": moved, "retimed": retimed, "left_out": left_out, "brought_back": back, "refiling": refiling})))
 }
 
 async fn assets_action(State(c): S, Json(body): Json<Value>) -> R {

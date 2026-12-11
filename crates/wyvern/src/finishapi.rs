@@ -2,7 +2,7 @@
 
 use crate::api::{R, S};
 use crate::db::{self, i, s};
-use crate::{finish, graphics, handoff, jobs, render, resolve, storage, sync, talks, timeline, Ctx};
+use crate::{finish, graphics, handoff, jobs, render, report, resolve, storage, sync, talks, timeline, Ctx};
 use anyhow::anyhow;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -40,6 +40,10 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
         .route("/api/outputs/{id}/text", get(output_text))
+        .route("/api/shows/{id}/reports", get(reports_list).post(reports_make))
+        .route("/api/shows/{id}/reports/outline", post(reports_outline))
+        .route("/api/reports/{id}", axum::routing::delete(report_remove))
+        .route("/api/reports/{id}/{what}", get(report_file))
 }
 
 /// A file, or the part of it a player asked for.
@@ -58,6 +62,8 @@ pub async fn serve(path: PathBuf, headers: &HeaderMap) -> Response {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "edl" | "txt" | "csv" => "text/plain; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "pdf" => "application/pdf",
         _ => "application/octet-stream",
     };
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes=")).and_then(|v| {
@@ -552,4 +558,80 @@ async fn output_text(State(c): S, Path(id): Path<i64>, Query(q): Query<HashMap<S
     }
     let text = std::fs::read_to_string(PathBuf::from(s(&row, "path")).join(&name)).map_err(|e| anyhow!("{name}: {e}"))?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+}
+
+// ---------------------------------------------------------------- reports
+
+/// The reports made for a show, the days there is something for, and whether this
+/// computer can print one to a PDF.
+async fn reports_list(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let set = finish::section(&show, "reports");
+    let made = db::q(
+        &conn,
+        "SELECT o.id, o.label, o.status, o.error, o.detail, o.at, j.progress, j.message, j.status job_status FROM outputs o
+         LEFT JOIN jobs j ON j.id=(SELECT MAX(id) FROM jobs WHERE kind='report' AND ref_id=o.id AND status IN ('queued','running'))
+         WHERE o.show_id=? AND o.kind='report' ORDER BY o.id DESC",
+        &[json!(id)],
+    )?;
+    // the show's own days, and any other on which something was recorded
+    let mut days = db::show_dates(&show);
+    for r in db::q(&conn, "SELECT DISTINCT substr(rec_start,1,10) d FROM assets WHERE show_id=? AND rec_start IS NOT NULL AND kind IN ('video','audio') AND status!='duplicate'", &[json!(id)])? {
+        let d = s(&r, "d");
+        if d.len() == 10 && !days.contains(&d) {
+            days.push(d);
+        }
+    }
+    days.sort();
+    let with = report::browser(&s(&set, "browser"));
+    let folder = storage::work_root(&conn, &show)?.map(|r| r.join(s(&set, "folder")).to_string_lossy().to_string());
+    Ok(Json(json!({
+        "reports": made, "settings": set, "days": days, "folder": folder,
+        "pdf_with": with.map(|b| b.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+        "kinds": report::KINDS.iter().map(|k| json!({"id": k.0, "name": k.1})).collect::<Vec<_>>(),
+        "levels": report::LEVELS.iter().map(|k| json!({"id": k.0, "name": k.1})).collect::<Vec<_>>(),
+    })))
+}
+
+/// Make a report: what it holds and the order it is in are in the body.
+async fn reports_make(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let o = report::opts(&body)?;
+    let out = report::queue(&c.db(), id, &o)?;
+    Ok(Json(json!({"id": out, "title": o.title})))
+}
+
+/// The headings and counts a report would have, without making it.
+async fn reports_outline(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let o = report::opts(&body)?;
+    let r = report::collect(&c.db(), id, &o)?;
+    Ok(Json(report::outline(&r)))
+}
+
+async fn report_remove(State(c): S, Path(id): Path<i64>) -> R {
+    report::remove(&c.db(), id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A report's page, its PDF, or its table.
+async fn report_file(State(c): S, Path((id, what)): Path<(i64, String)>, headers: HeaderMap) -> Response {
+    if !matches!(what.as_str(), "html" | "pdf" | "csv") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = match db::one(&c.db(), "SELECT detail FROM outputs WHERE id=? AND kind='report' AND status='done'", &[json!(id)]) {
+        Ok(Some(o)) => PathBuf::from(s(&o["detail"]["files"], &what)),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if path.as_os_str().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut res = serve(path.clone(), &headers).await;
+    if what == "csv" && res.status().is_success() {
+        let name: String = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().chars().map(|ch| if ch.is_ascii() && ch != '"' && ch != '\\' { ch } else { '_' }).collect();
+        res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/csv; charset=utf-8"));
+        if let Ok(v) = header::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    res
 }

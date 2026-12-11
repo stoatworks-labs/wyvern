@@ -44,7 +44,7 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 9] = [
+    let pools: [(&'static [&'static str], usize); 10] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -54,6 +54,8 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         (&["render"], 1),
         // Folders for the editor and the one copy of everything: clones and short patch clips.
         (&["handoff", "backup"], 1),
+        // A report reads a few frames of each recording: it waits for nothing.
+        (&["report"], 1),
         // Resolve does one thing at a time.
         (&["resolve"], 1),
         // Decks are small and wanted quickly: they never queue behind footage.
@@ -110,6 +112,7 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "render" => render::run(&ctx, &job),
             "handoff" => handoff::run(&ctx, &job),
             "backup" => handoff::backup(&ctx, &job),
+            "report" => crate::report::run(&ctx, &job),
             "resolve" => resolve::run(&ctx, &job),
             "intake" => decks::scan_intake(&ctx, &job),
             "deck_inspect" => deckcheck::run(&ctx, &job),
@@ -245,7 +248,7 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
         if err.is_some() {
             db::exec(&c, "UPDATE assets SET verdict='ERROR' WHERE id=?", &[json!(id)])?;
         }
-        sort::autosort(&c, id)?;
+        sort::derive(&c, id)?;
         if dup.is_none() {
             new_ids.push((id, name));
         }
@@ -254,7 +257,11 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
     if i(off, "auto_copy") == Some(1) {
         let c = ctx.db();
         for (id, name) in new_ids {
-            enqueue(&c, "copy", job.show_id, Some(id), Some(off_id), None, &name)?;
+            // not what a filter left out, nor the sidecars of a recording it left out
+            let left_out = db::one(&c, "SELECT 1 x FROM assets a LEFT JOIN assets l ON l.id=a.companion_of WHERE a.id=? AND (a.status='excluded' OR l.status='excluded')", &[json!(id)])?.is_some();
+            if !left_out {
+                enqueue(&c, "copy", job.show_id, Some(id), Some(off_id), None, &name)?;
+            }
         }
     }
     let _ = scheme::TOKENS;

@@ -74,6 +74,55 @@ fn tag(raw: &Value, key: &str) -> Option<String> {
     look(&raw["format"]).or_else(|| raw["streams"].as_array().and_then(|a| a.iter().find_map(look)))
 }
 
+pub const TIME_SOURCES: &[(&str, &str)] = &[
+    ("auto", "the file's creation time, else the time it was last written less its length"),
+    ("creation_time", "the creation time written in the file"),
+    ("mtime_end", "the time the file was last written, less its length"),
+    ("mtime_start", "the time the file was last written"),
+    ("timecode", "the start timecode, as a time of day"),
+];
+
+/// When a recording started, by the clock chosen. `tags` is the probe (as ffprobe gave
+/// it, or as it was kept): the creation time and timecode are looked for in the
+/// format's tags, then each stream's.
+fn clock_start(tags: &Value, duration: Option<f64>, mtime: i64, time_source: &str) -> NaiveDateTime {
+    let timecode = tag(tags, "timecode");
+    let mt: DateTime<Local> = Local.timestamp_opt(mtime, 0).single().unwrap_or_else(Local::now);
+    let dur = Duration::milliseconds((duration.unwrap_or(0.0) * 1000.0) as i64);
+    let from_creation = || -> Option<NaiveDateTime> {
+        let t = tag(tags, "creation_time")?;
+        DateTime::parse_from_rfc3339(&t).ok().map(|d| d.with_timezone(&Local).naive_local())
+    };
+    let from_tc = || -> Option<NaiveDateTime> {
+        let tc = timecode.as_ref()?;
+        let p: Vec<u32> = tc.split([':', ';']).filter_map(|x| x.parse().ok()).collect();
+        if p.len() < 3 {
+            return None;
+        }
+        let t = NaiveTime::from_hms_opt(p[0] % 24, p[1], p[2])?;
+        Some((mt - dur).date_naive().and_time(t))
+    };
+    let mtime_end = (mt - dur).naive_local();
+    match time_source {
+        "creation_time" => from_creation(),
+        "mtime_start" => Some(mt.naive_local()),
+        "timecode" => from_tc(),
+        "mtime_end" => Some(mtime_end),
+        _ => from_creation().or(Some(mtime_end)),
+    }
+    .unwrap_or(mtime_end)
+}
+
+/// The same answer later, from what was kept of the probe with the recording: when it
+/// started and ended by the clock chosen, moved by `shift` seconds.
+pub fn span(kept: &Value, duration: Option<f64>, mtime: i64, time_source: &str, shift: i64) -> (String, String) {
+    // what was kept has the format's tags beside its streams
+    let tags = json!({"format": {"tags": kept["tags"]}, "streams": kept["streams"]});
+    let start = clock_start(&tags, duration, mtime, time_source) + Duration::seconds(shift);
+    let end = start + Duration::milliseconds((duration.unwrap_or(0.0) * 1000.0) as i64);
+    (start.format(FMT).to_string(), end.format(FMT).to_string())
+}
+
 /// Reduce an ffprobe result. `mtime` is the file's modification time (unix seconds);
 /// `time_source` is the show's choice of clock: auto, creation_time, mtime_end,
 /// mtime_start or timecode.
@@ -89,31 +138,8 @@ pub fn summarise(raw: &Value, mtime: i64, time_source: &str) -> Summary {
         if r > 0.0 { r } else { ratio(&x["r_frame_rate"]) }
     });
     let timecode = tag(raw, "timecode");
-    let mt: DateTime<Local> = Local.timestamp_opt(mtime, 0).single().unwrap_or_else(Local::now);
     let dur = Duration::milliseconds((duration.unwrap_or(0.0) * 1000.0) as i64);
-
-    let from_creation = || -> Option<NaiveDateTime> {
-        let t = tag(raw, "creation_time")?;
-        DateTime::parse_from_rfc3339(&t).ok().map(|d| d.with_timezone(&Local).naive_local())
-    };
-    let from_tc = || -> Option<NaiveDateTime> {
-        let tc = timecode.as_ref()?;
-        let p: Vec<u32> = tc.split([':', ';']).filter_map(|x| x.parse().ok()).collect();
-        if p.len() < 3 {
-            return None;
-        }
-        let t = NaiveTime::from_hms_opt(p[0] % 24, p[1], p[2])?;
-        Some((mt - dur).date_naive().and_time(t))
-    };
-    let mtime_end = (mt - dur).naive_local();
-    let start = match time_source {
-        "creation_time" => from_creation(),
-        "mtime_start" => Some(mt.naive_local()),
-        "timecode" => from_tc(),
-        "mtime_end" => Some(mtime_end),
-        _ => from_creation().or(Some(mtime_end)),
-    }
-    .or(Some(mtime_end));
+    let start = Some(clock_start(raw, duration, mtime, time_source));
 
     let kept = json!({
         "format": raw["format"]["format_long_name"],
@@ -150,4 +176,40 @@ pub fn summarise(raw: &Value, mtime: i64, time_source: &str) -> Summary {
 
 pub fn parse_dt(v: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(v, FMT).ok()
+}
+
+/// A metadata tag of a recording by name, whatever its case: the file's own first, then
+/// each stream's. Works on what was kept of the probe.
+pub fn kept_tag(kept: &Value, key: &str) -> Option<String> {
+    tag(&json!({"format": {"tags": kept["tags"]}, "streams": kept["streams"]}), key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was worked out when a file was first read is worked out the same again
+    /// from what was kept of it, for every clock; and a rule's shift moves both ends.
+    #[test]
+    fn the_clock_reads_the_same_from_what_was_kept() {
+        let raw = json!({
+            "format": {"duration": "1800.04", "format_long_name": "QuickTime / MOV", "tags": {"creation_time": "2026-12-10T10:20:05.000000Z"}},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "25/1", "tags": {"timecode": "10:19:58:12"}},
+                {"codec_type": "audio", "codec_name": "aac", "channels": 2},
+            ],
+        });
+        let mtime = 1_797_000_000;
+        for source in TIME_SOURCES.iter().map(|x| x.0) {
+            let sm = summarise(&raw, mtime, source);
+            let (a, b) = span(&sm.kept, sm.duration, mtime, source, 0);
+            assert_eq!((Some(a), Some(b)), (sm.rec_start.clone(), sm.rec_end.clone()), "{source}");
+        }
+        let sm = summarise(&raw, mtime, "timecode");
+        assert_eq!(&sm.rec_start.clone().unwrap()[11..], "10:19:58");
+        let (a, b) = span(&sm.kept, sm.duration, mtime, "timecode", -3600);
+        assert_eq!((&a[11..], &b[11..]), ("09:19:58", "09:49:58"));
+        assert_eq!(kept_tag(&sm.kept, "TimeCode").as_deref(), Some("10:19:58:12"));
+        assert_eq!(kept_tag(&sm.kept, "creation_time").as_deref(), Some("2026-12-10T10:20:05.000000Z"));
+    }
 }

@@ -270,6 +270,17 @@ async fn update(State(c): S, Json(body): Json<Value>) -> R {
                     db::exec(&conn, &format!("UPDATE decks SET {col}=? WHERE id=?"), &[v.clone(), json!(id)])?;
                 }
             }
+            // the space of a deck that is in no session (a session's deck is in its space)
+            if let Some(v) = body.get("space_id") {
+                db::exec(&conn, "UPDATE decks SET space_id=? WHERE id=? AND session_id IS NULL", &[if v.as_i64().is_some() { v.clone() } else { Value::Null }, json!(id)])?;
+            }
+            // what it is: a deck gets versions and is inspected as slides; media is a file to play
+            if let Some(k) = body["kind"].as_str() {
+                if !matches!(k, "deck" | "media") {
+                    anyhow::bail!("{k} is not a kind of content");
+                }
+                db::exec(&conn, "UPDATE decks SET kind=? WHERE id=?", &[json!(k), json!(id)])?;
+            }
         }
         Ok(Json(json!({"ok": true})))
     })

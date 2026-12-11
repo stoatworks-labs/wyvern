@@ -20,6 +20,38 @@ pub fn kind_of(name: &str) -> &'static str {
     }
 }
 
+/// What a file is, if it is on a source and is not footage; None for footage and for
+/// anything else that should be brought in.
+///
+/// - A **proxy**: a file in a folder named `Proxy` whose own folder holds the clip it is
+///   of (the same name, whatever its ending). DaVinci Resolve writes one beside every
+///   file a cloud project is shown, into ingest trees and camera card folders alike,
+///   and some cameras write their own the same way. A proxy is not a recording and not
+///   a fault, and is never copied, counted or inspected.
+/// - A **transfer record**: what a copying tool leaves with a card (`ascmhl` and
+///   `Transfer Logs` folders, `.mhl` lists). Wyvern keeps its own checksums.
+///
+/// A camera's own sidecar beside a clip is neither: it is part of the recording.
+pub fn not_footage(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_string();
+    if name.to_lowercase().ends_with(".mhl") {
+        return Some("transfer record");
+    }
+    if path.parent().into_iter().flat_map(|p| p.components()).any(|c| matches!(c.as_os_str().to_str(), Some("ascmhl") | Some("Transfer Logs"))) {
+        return Some("transfer record");
+    }
+    let dir = path.parent()?;
+    if !dir.file_name()?.to_string_lossy().eq_ignore_ascii_case("proxy") {
+        return None;
+    }
+    let stem = Path::new(&name).file_stem()?.to_string_lossy().to_lowercase();
+    let of = std::fs::read_dir(dir.parent()?).ok()?.flatten().any(|e| {
+        let p = e.path();
+        p.is_file() && p.file_stem().map(|s| s.to_string_lossy().to_lowercase() == stem).unwrap_or(false)
+    });
+    of.then_some("proxy")
+}
+
 pub fn ffprobe(path: &Path) -> Result<Value> {
     let out = crate::tool_cmd("ffprobe")?
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
@@ -190,6 +222,25 @@ mod tests {
 
     /// What was worked out when a file was first read is worked out the same again
     /// from what was kept of it, for every clock; and a rule's shift moves both ends.
+    #[test]
+    fn what_is_not_footage() {
+        let dir = std::env::temp_dir().join(format!("wyvern-notfootage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["CLIP/C0001.MP4", "CLIP/C0001M01.XML", "CLIP/Proxy/C0001.mov", "CLIP/Proxy/elsewhere.mov", "Proxy/show reel.mp4", "ascmhl/0001_card.mhl", "Transfer Logs/card.txt", "card.mhl", "PGM/Proxy/RoomA_ (2).mp4", "PGM/RoomA_ (2).mp4"] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let what = |f: &str| not_footage(&dir.join(f));
+        // a proxy beside its clip, in a card folder and in an ingest tree
+        assert_eq!((what("CLIP/Proxy/C0001.mov"), what("PGM/Proxy/RoomA_ (2).mp4")), (Some("proxy"), Some("proxy")));
+        // a folder that happens to be named Proxy, holding something that is a proxy of nothing here, is footage
+        assert_eq!((what("CLIP/Proxy/elsewhere.mov"), what("Proxy/show reel.mp4")), (None, None));
+        // the clip and the camera's own sidecar are the recording
+        assert_eq!((what("CLIP/C0001.MP4"), what("CLIP/C0001M01.XML"), what("PGM/RoomA_ (2).mp4")), (None, None, None));
+        assert_eq!((what("ascmhl/0001_card.mhl"), what("Transfer Logs/card.txt"), what("card.mhl")), (Some("transfer record"), Some("transfer record"), Some("transfer record")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_clock_reads_the_same_from_what_was_kept() {
         let raw = json!({

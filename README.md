@@ -77,7 +77,12 @@ LUT without starting the server; `wyvern lut --list` names the colour spaces.
    Anything unplaced is still copied, under `_UNSORTED`, and moves into place when sorted
    by hand. A card seen twice is recognised and not copied again. A file a camera wrote
    to go with a clip (`C0001M01.XML` beside `C0001.MP4`) is filed beside that clip, and
-   follows it if the clip is renamed or moved.
+   follows it if the clip is renamed or moved. What is on a source and is not footage
+   is passed over, and the offload says how much: a **proxy** (a file in a `Proxy`
+   folder beside the clip it is of, which DaVinci Resolve writes next to every file a
+   cloud project is shown and some cameras write themselves) and a copying tool's own
+   records (`ascmhl`, `Transfer Logs`, `.mhl`). A folder that only happens to be named
+   `Proxy` is footage.
 4. **Inspection** — every frame is reduced to a 32x18 grid and searched for black, flat
    colour, region dropouts, flicker, stutter and freezes; plus missing frames, decode
    errors, audio dropouts and silence, clipping, dead channels, loudness, track-length
@@ -308,6 +313,50 @@ what is made goes beside them, in the show folder.
    the link* asks Resolve which it is, which library it has open and which it knows,
    and changes nothing.
 
+   The link allows for what a real Resolve Studio 21.1 was found to do on the job
+   Wyvern is modelled on (a two-day conference finished by scripts, whose findings were
+   handed over):
+
+   - **One request at a time.** Two scripts at once lock a cloud project up. Every
+     request, *Check the link* included, takes a turn; a second one waits, or says who
+     has the turn. Another Wyvern on the same computer is kept out by a file that names
+     the one whose turn it is.
+   - **No answer is not a failure.** A call Resolve swallows never comes back. After
+     the time allowed (30 minutes a timeline unless set otherwise) Wyvern stops waiting
+     and marks the session *not known*, not failed. Before every build it first asks
+     Resolve, briefly, whether it is answering at all, and it gives a Resolve that has
+     only just been started a minute and a half before asking it for a project (asked
+     sooner, Resolve can stall for good).
+   - **A build that stopped half-way is found again.** The first thing put on a new
+     timeline is a marker on its first frame saying Wyvern is building it; the last
+     thing done is to change that marker to say it is built. A timeline still carrying
+     the first is cleared and built afresh whenever the session is sent again. One
+     carrying neither is somebody's own and is left alone unless replacing is on.
+   - **Read back.** After a build every clip is read back from Resolve (its track, where
+     it starts and ends, which file it is, how far into the file it starts) and compared
+     with what was asked, and so is every track's switch. What differs is listed with
+     the session and turns its badge amber. *Read back* does the same at any later time
+     and changes nothing.
+   - **Switches.** A track is switched off only on the Edit page (Resolve says yes on
+     any page and does nothing on the others), with the timeline open, and the switch
+     is read back afterwards.
+   - **Stills.** Resolve lays a still at one standard length whatever is asked, and
+     scripting cannot trim one. A still is laid end to end and folded into one clip in
+     the session's own bin; the last piece is a whole one, and how far it runs past
+     the end is said.
+   - **Nothing of yours is closed or lost.** Switching project library closes the open
+     project, and so does opening another: unless *May close the project that is open*
+     is ticked, Wyvern stops and says so with nothing changed. Before a timeline is
+     replaced the project is written to a `.drp` in the data folder
+     (`resolve/backups`).
+   - **Files are not made again under their names.** Resolve goes on reading the copy of
+     a file it first took in. In an editor's folder a file that has been made again
+     goes in beside the one before it as `name r2`, `name r3`…, the timelines point at
+     the newest, and the notes say which to use. If Resolve is pointed at the storage
+     instead, a file that has changed since it was shown is said with the session.
+   - **Markers** are counted from the start of the timeline and each carries a tag of
+     Wyvern's. Each track's clips go to Resolve in one call, not one call a clip.
+
 ### How finishing was checked
 
 Against a real two-day conference job, done by hand and by script before Wyvern had any
@@ -361,17 +410,30 @@ originals only read.
   spreadsheet opens in the system's own preview with its colours.
 - **Resolve link**: tested against a **stand-in** for Resolve's scripting module
   (`tests/fake_resolve`), not against Resolve. The stand-in answers each call the way
-  Resolve's documentation says Resolve does, and keeps what it was asked to build so
-  tests can read it back: a local library, a switch to a project server (saving the
-  open project first), a Blackmagic Cloud project opened or made, a project started
-  from a `.drp` and written to one, a camera at 50 frames a second in a 25 timeline, a
-  still laid end to end and folded into one clip, a file that has gone, a frame-rate
-  mismatch, Resolve not running. All 40 sessions were then sent through it from their
-  editor's folders: 40 timelines, every clip placed. The calls and their order follow
-  the scripts that built this job's timelines in a real Resolve 21 (each clip's place
-  counted in its own frames, picture and sound laid separately, long stills tiled),
-  but the link itself has **not yet been run against a real Resolve**, and project
-  servers and Blackmagic Cloud cannot be tried on the machine it was built on.
+  Resolve's documentation says Resolve does and, where the job's hand-over says a real
+  Resolve 21.1 does otherwise, the way it was found to (a still always at the standard
+  length; a switch that only takes on the Edit page and only reads true on the open
+  timeline; markers counted from the timeline's start; folding clips clearing the in
+  and out marks; a call that never comes back). It keeps what it was asked to build so
+  tests can read it back: a local library, a switch to a project server (refused while
+  somebody's project is open, done once Wyvern may close it), a Blackmagic Cloud
+  project opened or made, a project started from a `.drp` and written to one, a camera
+  at 50 frames a second in a 25 timeline, a still laid end to end and folded into one
+  clip in its bin, a still whose last piece overhangs, a Resolve left on the Deliver
+  page, one that will not change page (the switches are reported as not set), a build
+  cut short after two calls (not known; three clips and the "building" mark left; the
+  next send clears and rebuilds it), a project file written before a replace, a clip
+  removed afterwards (found by reading back), a timeline with no mark of Wyvern's (left
+  alone), a file that has gone, a frame-rate mismatch, Resolve not running, two
+  requests at once. On the scratch copy of the job two sessions were then replaced
+  through the page (5 of 5 and 146 of 146 clips read back as asked, a project file
+  written before each), one was sent to a stand-in that stopped answering (marked not
+  known after the six seconds allowed, read back as 2 of 5 with the building mark) and
+  sent again with replacing off (cleared and rebuilt, 5 of 5). The calls and their
+  order follow the scripts that built this job's timelines in a real Resolve 21, and
+  the link has been reviewed line by line by the session that ran them, but it has
+  **not yet been run against a real Resolve**, and project servers and Blackmagic
+  Cloud cannot be tried on the machine it was built on.
 
 ## Ingest filters
 
@@ -558,11 +620,17 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 - Corrections: a recording's start can be set, not its end apart from its start. For
   content only the session, space, kind and note can be set.
 - Resolve link: not yet run against a real DaVinci Resolve (see *How finishing was
-  checked*). Until it has been, expect a first run to turn something up. Project
+  checked*). Until it has been, expect a first run to turn something up; what the
+  stand-in does is what one real Resolve 21.1 was seen to do, no more. Project
   servers and Blackmagic Cloud go through the same calls but have had no real test at
   all; a library must already be connected in Resolve's Project Manager, and for
   Blackmagic Cloud Resolve must be signed in with the cloud library open. Resolve has to
-  be running on the same computer as Wyvern.
+  be running on the same computer as Wyvern. One request at a time is kept between
+  Wyverns, not against other scripts run in Resolve by hand. A still's overhang is
+  said, not trimmed. The link builds timelines only: it sets no grade, no level, no
+  Fairlight processing and starts no render. A file that has changed under its name
+  since Resolve was shown it is said when Resolve is pointed at the storage, and given
+  a new name only in an editor's folder.
 - Final Cut Pro and Premiere Pro: the FCPXML is valid against Final Cut's own format
   description but has not been imported into Final Cut; the Premiere XML has not been
   opened in Premiere (it was not on the machine). Both carry tracks, clips, switched-off

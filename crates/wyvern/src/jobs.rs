@@ -179,6 +179,19 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
             files.push(e.into_path());
         }
     }
+    // proxies Resolve or a camera made, and a copying tool's own records, are not footage: passed over, and said
+    let mut passed: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    files.retain(|f| match probe::not_footage(f) {
+        Some(what) => {
+            *passed.entry(what).or_default() += 1;
+            false
+        }
+        None => true,
+    });
+    if !passed.is_empty() {
+        let words = passed.iter().map(|(what, n)| format!("{n} {what}{}", if *n == 1 { "" } else if what.ends_with('y') { "" } else { "s" }).replace("proxy", if *n == 1 { "proxy" } else { "proxies" })).collect::<Vec<_>>().join(", ");
+        db::exec(&ctx.db(), "UPDATE offloads SET note=? WHERE id=?", &[json!(format!("Passed over, not footage: {words}")), json!(off_id)])?;
+    }
     let total = files.len().max(1);
     let time_source = s(show, "time_source");
     let mut new_ids = Vec::new();

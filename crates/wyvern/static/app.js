@@ -418,7 +418,7 @@ PAGES.offload = async () => {
         const dups = mine.filter((a) => a.status === 'duplicate').length;
         return h('tr', {},
           h('td', {}, h('b', {}, o.label), h('div', { class: 'sub mono' }, o.source_path), h('div', { class: 'sub' }, o.created_at.replace('T', ' '))),
-          h('td', {}, o.status === 'scanning' ? badge('reading…', 'info') : o.status === 'error' ? badge(o.note || 'error', 'bad') : live.length ? `${live.length} · ${bytes(live.reduce((t, a) => t + a.size, 0))}` : 'nothing new', dups ? h('div', { class: 'sub' }, dups + ' already brought in') : null),
+          h('td', {}, o.status === 'scanning' ? badge('reading…', 'info') : o.status === 'error' ? badge(o.note || 'error', 'bad') : live.length ? `${live.length} · ${bytes(live.reduce((t, a) => t + a.size, 0))}` : 'nothing new', dups ? h('div', { class: 'sub' }, dups + ' already brought in') : null, o.status !== 'error' && o.note ? h('div', { class: 'sub' }, o.note) : null),
           h('td', {}, uns ? badge(uns + ' unsorted', 'warn') : live.length ? badge('all sorted', 'good') : ''),
           h('td', {}, live.length && safe === live.length ? badge('all safe: source can be wiped', 'good') : [safe ? badge(safe + ' safe', 'good') : null, ' ', waiting ? badge(waiting + ' waiting') : null, ' ', failed ? badge(failed + ' failed', 'bad') : null]),
           h('td', {}, h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => { S.rec.offload = String(o.id); S.rec.filter = 'all'; location.hash = `#/s/${id}/recordings`; } }, 'Review'),

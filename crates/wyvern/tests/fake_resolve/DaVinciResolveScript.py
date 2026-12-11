@@ -1,18 +1,31 @@
 """A stand-in for DaVinci Resolve's scripting module, for testing Wyvern's link.
 
 It answers the calls the link makes the way Resolve's documentation says Resolve does,
-and keeps everything in one JSON file (WYVERN_FAKE_RESOLVE) so a test can start it in
-a known state and read back what was built. It is not Resolve: it proves the link asks
-for the right things in the right order, not that Resolve does them.
+and where a real Resolve Studio 21.1 was found to do otherwise on a two-day job, the
+way it was found to: a still is laid at the standard still length whatever is asked;
+a track switch only takes on the Edit page and gives no error on another; a switch
+only reads true on the timeline that is open; a marker's frame is counted from the
+start of the timeline; folding clips into one clears the in and out marks; switching
+library closes the open project. It keeps everything in one JSON file
+(WYVERN_FAKE_RESOLVE) so a test can start it in a known state and read back what was
+built. It is not Resolve: it proves the link asks for the right things in the right
+order, not that Resolve does them.
 
 State file:
   {"libraries": [{"DbType","DbName","IpAddress"?}], "current": 0, "cloud": false,
    "end_frame_counts": false,          # true: endFrame is the last frame used, not the one after
+   "page": "edit",                     # the page Resolve is on ("deliver" after a render)
+   "still_frames": 125,                # the standard still length
+   "frames": {"<file name>": n},       # how many frames a clip says it has
+   "hang_after_appends": n,            # AppendToTimeline never comes back after n calls
+   "no_marker_on_empty": false,        # true: a marker is refused on a timeline with nothing on it
+   "page_stuck": false,                # true: Resolve will not change page
    "projects": {"<library key>": {"<folder path>": {"<name>": project}}},
    "open": [library key, folder path, name] or null, "calls": [...]}
 """
 import json
 import os
+import time
 
 PATH = os.environ.get("WYVERN_FAKE_RESOLVE", "")
 
@@ -60,7 +73,9 @@ class Item:
             st = load()
             return "%g" % (self.fps(st) or float(Project(st["open"])._data(st)["settings"]["timelineFrameRate"]))
         if name == "Frames":
-            return ""
+            # a sound-only clip gives none
+            n = (load().get("frames") or {}).get(os.path.basename(self.path))
+            return "" if n is None or self.path.lower().endswith((".wav", ".aif", ".aiff")) else str(n)
         return {"File Path": self.path}
 
     def GetName(self):
@@ -84,6 +99,22 @@ class TimelineItem:
     def GetEnd(self, subframes=False):
         it = self._it()[1]
         return it["record"] + it["frames"]
+
+    def GetLeftOffset(self, subframes=False):
+        """How far into its file the clip starts, in timeline frames."""
+        st = load()
+        it = self.project._timeline(st, self.tl)["items"][self.n]
+        tfps = float(self.project._data(st)["settings"]["timelineFrameRate"])
+        return int(round(it["start"] * tfps / (Item(it["path"]).fps(st) or tfps)))
+
+    def GetMediaPoolItem(self):
+        it = self._it()[1]
+        # clips folded into one have no file behind them
+        return None if it.get("compound") else Item(it["path"])
+
+    def GetName(self):
+        it = self._it()[1]
+        return it.get("compound") or os.path.basename(it["path"])
 
 
 class Folder:
@@ -125,6 +156,9 @@ class MediaPool:
 
     def SetCurrentFolder(self, folder):
         self.current = list(folder.trail)
+        st = load()
+        st["pool_bin"] = list(folder.trail)
+        save(st)
         return True
 
     def ImportMedia(self, paths):
@@ -145,7 +179,8 @@ class MediaPool:
         if any(t["name"] == name for t in data["timelines"]):
             return None
         data["timelines"].append({"name": name, "bin": list(self.current), "start_tc": "01:00:00:00", "start_frame": int(float(data["settings"]["timelineFrameRate"])) * 3600,
-                                  "tracks": {"video": [{"name": "Video 1", "enabled": True}], "audio": [{"name": "Audio 1", "enabled": True, "kind": "stereo"}]}, "items": [], "markers": []})
+                                  "tracks": {"video": [{"name": "Video 1", "enabled": True}], "audio": [{"name": "Audio 1", "enabled": True, "kind": "stereo"}]}, "items": [], "markers": [],
+                                  "marks": None})
         save(st)
         return Timeline(self.project, name)
 
@@ -159,6 +194,10 @@ class MediaPool:
 
     def AppendToTimeline(self, infos):
         st = load()
+        st["appends"] = st.get("appends", 0) + 1
+        save(st)
+        if st.get("hang_after_appends") is not None and st["appends"] > st["hang_after_appends"]:
+            time.sleep(3600)
         data = self.project._data(st)
         tl = self.project._timeline(st, data["current"])
         out = []
@@ -169,7 +208,8 @@ class MediaPool:
             tfps = float(data["settings"]["timelineFrameRate"])
             frames = int(round(own * tfps / (info["mediaPoolItem"].fps(st) or tfps)))
             if info["mediaPoolItem"].path.lower().endswith((".png", ".jpg", ".tif")):
-                frames = min(frames, int(st.get("still_frames", 125)))
+                # whatever length is asked for
+                frames = int(st.get("still_frames", 125))
             track = info.get("trackIndex", 1)
             have = len(tl["tracks"]["audio" if kind == "audio" else "video"])
             if frames <= 0 or track < 1 or track > have:
@@ -220,18 +260,79 @@ class Timeline:
 
     def SetTrackEnable(self, kind, index, on):
         st = load()
-        self._tl(st)["tracks"][kind][index - 1]["enabled"] = bool(on)
-        save(st)
+        # only on the Edit page does it take; on another it says yes and does nothing
+        if st.get("page", "edit") == "edit":
+            self._tl(st)["tracks"][kind][index - 1]["enabled"] = bool(on)
+            save(st)
         return True
+
+    def GetIsTrackEnabled(self, kind, index):
+        st = load()
+        # every switch reads off unless this is the timeline that is open
+        if self.project._data(st)["current"] != self.name:
+            return False
+        return bool(self._tl(st)["tracks"][kind][index - 1]["enabled"])
+
+    def GetTrackName(self, kind, index):
+        return self._tl(load())["tracks"][kind][index - 1]["name"]
+
+    def GetStartTimecode(self):
+        return self._tl(load())["start_tc"]
+
+    def GetItemListInTrack(self, kind, index):
+        tl = self._tl(load())
+        found = [(it["record"], n) for n, it in enumerate(tl["items"]) if it["track"] == index and it["kind"] == kind]
+        return [TimelineItem(self.project, self.name, n) for _, n in sorted(found)]
+
+    def _length(self, tl):
+        return max([it["record"] + it["frames"] - tl["start_frame"] for it in tl["items"]] or [0])
 
     def AddMarker(self, frame, colour, name, note, duration, custom=None):
         st = load()
         tl = self._tl(st)
+        fps = float(self.project._data(st)["settings"]["timelineFrameRate"])
         if any(m["frame"] == frame for m in tl["markers"]) or colour not in ("Blue", "Cyan", "Green", "Yellow", "Red", "Pink", "Purple", "Fuchsia", "Rose", "Lavender", "Sky", "Mint", "Lemon", "Sand", "Cocoa", "Cream"):
             return False
-        tl["markers"].append({"frame": frame, "colour": colour, "name": name, "note": note, "frames": duration})
+        # counted from the start of the timeline: a frame of the day's timecode is hours past its end
+        if frame < 0 or frame > self._length(tl) + fps * 3600:
+            return False
+        if st.get("no_marker_on_empty") and not tl["items"]:
+            return False
+        tl["markers"].append({"frame": frame, "colour": colour, "name": name, "note": note, "frames": duration, "custom": custom or ""})
         save(st)
         return True
+
+    def GetMarkers(self):
+        return {m["frame"]: {"color": m["colour"], "duration": m["frames"], "note": m["note"], "name": m["name"], "customData": m.get("custom", "")} for m in self._tl(load())["markers"]}
+
+    def UpdateMarkerCustomData(self, frame, custom):
+        st = load()
+        for m in self._tl(st)["markers"]:
+            if m["frame"] == frame:
+                m["custom"] = custom
+                save(st)
+                return True
+        return False
+
+    def DeleteMarkerByCustomData(self, custom):
+        st = load()
+        tl = self._tl(st)
+        for n, m in enumerate(tl["markers"]):
+            if m.get("custom") == custom:
+                del tl["markers"][n]
+                save(st)
+                return True
+        return False
+
+    def SetMarkInOut(self, a, b, kind="all"):
+        st = load()
+        self._tl(st)["marks"] = [a, b]
+        save(st)
+        return True
+
+    def GetMarkInOut(self):
+        marks = self._tl(load()).get("marks")
+        return {"video": {"in": marks[0], "out": marks[1]}} if marks else {}
 
     def DeleteClips(self, items, ripple=False):
         st = load()
@@ -251,10 +352,13 @@ class Timeline:
         for a, b in zip(parts, parts[1:]):
             if a["track"] != b["track"] or a["record"] + a["frames"] != b["record"]:
                 return None
-        whole = dict(parts[0], frames=sum(p["frames"] for p in parts), end=sum(p["frames"] for p in parts), compound=(info or {}).get("name"), pieces=len(parts))
+        whole = dict(parts[0], frames=sum(p["frames"] for p in parts), end=sum(p["frames"] for p in parts), compound=(info or {}).get("name"), pieces=len(parts),
+                     bin=list(st.get("pool_bin") or []))
         for it in items:
             tl["items"][it.n] = None
         tl["items"] = [x for x in tl["items"] if x is not None] + [whole]
+        # it clears the timeline's in and out marks
+        tl["marks"] = None
         save(st)
         return TimelineItem(self.project, self.name, len(tl["items"]) - 1)
 
@@ -442,6 +546,18 @@ class Resolve:
 
     def GetProductName(self):
         return "DaVinci Resolve Studio (stand-in)"
+
+    def OpenPage(self, page):
+        st = load()
+        if st.get("page_stuck"):
+            return False
+        st["page"] = page
+        save(st)
+        call("OpenPage", page)
+        return True
+
+    def GetCurrentPage(self):
+        return load().get("page", "edit")
 
     def GetVersionString(self):
         return "21.1.0.stand-in"

@@ -371,11 +371,22 @@ const libWords = (d) => !d ? '' : `${d.DbType === 'PostgreSQL' ? 'project server
 // What Resolve said of one session's timeline.
 function resolveWords(o) {
   const d = o.detail || {}, t = d.timeline || {};
-  if (o.status === 'failed') return h('div', { class: 'warn sub' }, o.error || 'failed');
+  if (o.status === 'failed' || o.status === 'unknown') return h('div', { class: 'warn sub' }, o.error || o.status);
   if (o.status !== 'done') return h('div', { class: 'sub' }, o.status);
   return h('div', {},
     h('div', { class: 'sub' }, `Project “${d.project}” (${d.project_was}) in the ${libWords(d.library)}. Timeline “${t.name}”: ${t.status}` + (t.clips ? `, ${t.clips} clips, ${t.markers} markers, ${(t.tracks || {}).video} video and ${(t.tracks || {}).audio} sound tracks` : '') + `; from ${d.source}. ${d.saved ? 'Saved.' : 'NOT saved.'}` + (d.exported ? ` Project file written to ${d.exported}.` : '')),
+    readBackWords(t),
     (d.notes || []).map((n) => h('div', { class: 'warn sub' }, n)), h('div', { class: 'help' }, `Resolve ${d.version || ''} · ${o.at || ''}`));
+}
+// What reading a timeline back from Resolve found: its clips against what was asked for, and its switches.
+function readBackWords(t) {
+  const b = t.read_back, sw = t.switches || {};
+  if (!b) return null;
+  const bad = (b.wrong || []).length + (b.more_wrong || 0), off = (sw.not_as_asked || []).length;
+  return h('div', { class: bad || off ? 'warn sub' : 'sub' },
+    `Read back from Resolve: ${b.as_asked} of ${b.asked} clips are where they were asked to be` + (bad ? `, ${bad} not:` : '.') + ((sw.off || []).length ? ` Switched off: ${sw.off.join(', ')}.` : ''),
+    bad ? h('ul', {}, (b.wrong || []).map((w) => h('li', {}, w)), b.more_wrong ? h('li', {}, `and ${b.more_wrong} more`) : null) : null,
+    off ? h('div', {}, `Not switched as asked: ${sw.not_as_asked.join(', ')}.`) : null);
 }
 PAGES.handoff = async () => {
   const id = S.show.id, r = await get(`/api/shows/${id}/handoff`), ses = r.sessions, st = r.settings;
@@ -399,9 +410,13 @@ PAGES.handoff = async () => {
     { key: 'cloud_media', label: 'Cloud: media folder', help: 'Blackmagic Cloud projects need a folder on this computer for their media.' },
     { key: 'cloud_collab', label: 'Cloud: collaboration', type: 'check' },
     { key: 'cloud_sync', label: 'Cloud: sync', type: 'select', options: [['none', 'Nothing'], ['proxy', 'Proxies only'], ['all', 'Proxies and originals']] },
-    { key: 'replace', label: 'A timeline already there', type: 'check', help: 'Ticked: it is replaced. Not ticked: it is left as it is, with whatever the editor has done to it.' },
+    { key: 'replace', label: 'A timeline already there', type: 'check', help: 'Ticked: it is replaced, after the project has been written to a file in Wyvern\'s data folder. Not ticked: it is left as it is, with whatever the editor has done to it. A timeline Wyvern started and did not finish is always cleared and built again.' },
+    { key: 'take_over', label: 'May close the project that is open', type: 'check', help: 'Resolve has one project open at a time. Ticked: Wyvern saves and closes whatever is open to open this show\'s project, or to switch project library. Not ticked: it stops and says so, and nothing in Resolve changes.' },
+    { key: 'source', label: 'Point Resolve at', type: 'select', options: [['folders', 'The editor\'s folders, where they have been made (patch clips included)'], ['storage', 'The recordings where they are filed (no patch clips)']],
+      help: 'A Blackmagic Cloud project that syncs proxies writes a Proxy folder beside every file Resolve is shown. Wyvern leaves those folders out of what it copies and counts.' },
+    { key: 'limit_min', label: 'Minutes to wait for one timeline', type: 'number', help: 'A call Resolve swallows never comes back. After this long Wyvern stops waiting and marks the session "not known": the timeline carries a mark that it was not finished, and sending the session again clears it and builds it afresh.' },
     { key: 'python', label: 'Python', placeholder: r.python ? r.python.path : 'python3', help: r.python ? (r.python.own ? 'Resolve\'s own Python was found and is used.' : 'Resolve\'s own Python was not found: this one is told where Resolve\'s scripting module is.') : 'No Python was found on this computer.' }],
-  st.resolve, (v) => save('resolve', { ...v, cloud_collab: !!v.cloud_collab, replace: !!v.replace }));
+  st.resolve, (v) => save('resolve', { ...v, cloud_collab: !!v.cloud_collab, replace: !!v.replace, take_over: !!v.take_over, limit_min: Number(v.limit_min) || 30 }));
   const backupSettings = () => formDialog('One copy of every recording', [
     { key: 'folder', label: 'Where', help: 'Inside the show folder.' },
     { key: 'final', label: 'Days that are final', placeholder: 'Day 1, Day 2', help: 'A final day is never touched again, whatever changes in the schedule. ' + r.days.map((d) => `${d.day} is ${d.date}`).join(', ') + '.' }],
@@ -417,7 +432,14 @@ PAGES.handoff = async () => {
       (d.files || []).map((n) => h('div', { class: 'row' }, h('button', { class: 'small', onclick: view(n) }, 'Read'), h('span', { class: 'mono sub' }, n)))),
     h('button', { class: 'primary', onclick: closeModal }, 'Close'));
   };
-  const stat = (o, good) => !o ? h('span', { class: 'dimtext' }, '—') : badge(o.status === 'done' ? good(o) : o.status, o.status === 'done' ? ((o.detail || {}).timeline || {}).not_placed && o.detail.timeline.not_placed.length ? 'warn' : 'good' : o.status === 'failed' ? 'bad' : 'info');
+  const amber = (o) => { const t = (o.detail || {}).timeline || {}; return (t.not_placed || []).length || ((t.read_back || {}).wrong || []).length || ((t.switches || {}).not_as_asked || []).length; };
+  const stat = (o, good) => !o ? h('span', { class: 'dimtext' }, '—') : badge(o.status === 'done' ? good(o) : o.status === 'unknown' ? 'not known' : o.status, o.status === 'done' ? amber(o) ? 'warn' : 'good' : o.status === 'failed' ? 'bad' : o.status === 'unknown' ? 'warn' : 'info');
+  const readBack = (se) => guard(async () => {
+    toast('Asking Resolve…');
+    const got = await api('POST', `/api/sessions/${se.id}/resolve/check`, {}), t = got.timeline || {};
+    modal(se.name, h('div', {}, h('div', { class: 'sub' }, t.status === 'not there' ? `There is no timeline “${t.name}” in the project “${got.project}”.` : `Timeline “${t.name}” in “${got.project}”: ${t.status}. ` + (t.built_by === 'built' ? 'Wyvern finished building it.' : t.built_by === 'building' ? 'Wyvern started it and did not finish.' : 'It carries no mark of Wyvern\'s.')), readBackWords(t)),
+      h('button', { class: 'primary', onclick: closeModal }, 'Close'));
+  });
   const q = H.q.toLowerCase(), shown = ses.filter((x) => !q || [x.title, x.speakers, x.name, x.date, spaceName(x.space_id)].join(' ').toLowerCase().includes(q));
   const row = (se) => h('tr', {},
     h('td', {}, h('b', {}, se.title), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))),
@@ -426,10 +448,11 @@ PAGES.handoff = async () => {
       se.handoff && ['done', 'failed'].includes(se.handoff.status) ? h('button', { class: 'small', onclick: () => showFolder(se) }, 'Look') : null, ' ',
       h('button', { class: 'small', onclick: queue('handoff', { session_ids: [se.id] }, 'queued') }, se.handoff ? 'Again' : 'Make')] : h('span', { class: 'dimtext' }, 'no programme recording')),
     h('td', { class: 'nowrap' }, se.programme ? [stat(se.resolve, (o) => ((o.detail || {}).timeline || {}).status || 'built'), ' ',
-      se.resolve && ['done', 'failed'].includes(se.resolve.status) ? h('button', { class: 'small', onclick: () => modal(se.name, resolveWords(se.resolve), h('button', { class: 'primary', onclick: closeModal }, 'Close')) }, 'Look') : null, ' ',
+      se.resolve && ['done', 'failed', 'unknown'].includes(se.resolve.status) ? h('button', { class: 'small', onclick: () => modal(se.name, resolveWords(se.resolve), h('button', { class: 'primary', onclick: closeModal }, 'Close')) }, 'Look') : null, ' ',
+      se.resolve && ['done', 'unknown'].includes(se.resolve.status) ? h('button', { class: 'small', title: 'Read the timeline back from Resolve and compare it with what was asked for. Changes nothing.', onclick: readBack(se) }, 'Read back') : null, ' ',
       h('button', { class: 'small', onclick: queue('resolve', { session_ids: [se.id] }, 'queued') }, se.resolve ? 'Again' : 'Send')] : null));
   const rec = ses.filter((x) => x.programme), made = ses.filter((x) => x.handoff && x.handoff.status === 'done'), sent = ses.filter((x) => x.resolve && x.resolve.status === 'done');
-  const failed = ses.filter((x) => (x.handoff && x.handoff.status === 'failed') || (x.resolve && x.resolve.status === 'failed'));
+  const failed = ses.filter((x) => (x.handoff && x.handoff.status === 'failed') || (x.resolve && ['failed', 'unknown'].includes(x.resolve.status)));
   const rs = st.resolve, S_ = H.status, b = r.backup, bd = (b || {}).detail || {};
   const where = `${LIBRARY[rs.library] || rs.library}${rs.library_name ? ' “' + rs.library_name + '”' : ''}${rs.server ? ' at ' + rs.server : ''}, project “${rs.project || S.show.name}”${rs.folder ? ' in ' + rs.folder : ''}`;
   return [
@@ -444,11 +467,14 @@ PAGES.handoff = async () => {
       h('button', { onclick: folderSettings }, 'Settings…'), h('button', { class: 'primary', onclick: queue('handoff', {}, 'folders queued') }, 'Make every folder not made yet'))),
     h('h2', {}, 'DaVinci Resolve'),
     h('div', { class: 'card' }, h('div', { class: 'row' },
-      h('span', { class: 'grow sub' }, `Timelines go to ${where}. ${rs.replace ? 'A timeline already there is replaced.' : 'A timeline already there is left as it is.'} Resolve must be running on this computer, with external scripting set to Local.`),
+      h('span', { class: 'grow sub' }, `Timelines go to ${where}. ${rs.replace ? 'A timeline already there is replaced.' : 'A timeline already there is left as it is.'} ${rs.take_over ? 'A project open in Resolve is saved and closed if this one is another.' : 'A project already open in Resolve is never closed.'} One request at a time; each timeline is read back after it is built. Resolve must be running on this computer, with external scripting set to Local.`),
       h('button', { onclick: resolveSettings }, 'Settings…'), h('button', { onclick: check }, 'Check the link'), h('button', { class: 'primary', onclick: queue('resolve', {}, 'timelines queued') }, 'Send every session not sent yet')),
     !S_ ? null : S_.asking ? h('p', { class: 'sub' }, 'Asking Resolve…') : S_.ok
       ? h('div', { class: 'sub', style: 'margin-top:10px' }, h('b', {}, `${S_.product} ${S_.version}`), ` answers. It has the ${libWords(S_.library)} open` + (S_.project ? `, with the project “${S_.project}”.` : ', with no project open.'),
-        h('div', {}, 'Libraries it knows: ' + (S_.libraries || []).map(libWords).join('; ') + '.'), h('div', { class: 'help' }, 'Asked through ' + S_.python))
+        h('div', {}, 'Libraries it knows: ' + (S_.libraries || []).map(libWords).join('; ') + '.'),
+        S_.on_battery ? h('div', { class: 'warn' }, 'This computer is on its battery. Sleep or low power stops a long run, and a cloud project that loses its connection hangs Resolve: plug it in before sending many.') : null,
+        S_.running_for != null && S_.running_for < 95 ? h('div', { class: 'warn' }, 'Resolve has only just started. Wyvern waits a minute and a half from its launch before asking it for a project: asked sooner, it can stall for good.') : null,
+        h('div', { class: 'help' }, 'Asked through ' + S_.python + (S_.page ? ` · Resolve is on its ${S_.page} page` : '')))
       : h('div', { class: 'warn', style: 'margin-top:10px' }, S_.error)),
     h('h2', {}, 'Sessions'),
     h('div', { class: 'row' }, (() => { const i = h('input', { placeholder: 'Search', value: H.q, oninput: () => { H.q = i.value; render(); } }); return i; })(), h('span', { class: 'sub' }, `${shown.length} shown`)),

@@ -15,11 +15,27 @@ Requests ("do"):
            Blackmagic Cloud library Resolve is signed in to), open or create the project,
            bring the session's files into the media pool, and build its timeline: every
            clip on its track at its time of day, markers where something was found.
+           Then read the timeline back and say where it is not what was asked for.
+  check    read a timeline that is already there back against the request. Opens
+           nothing, builds nothing, saves nothing.
+
+What a real Resolve does that its documentation does not say, and this allows for
+(found on a two-day job in Resolve Studio 21.1, on a Blackmagic Cloud project):
+  - a still is laid at Resolve's standard still length whatever length is asked for;
+  - track switches only take on the Edit page, and only read true on the open timeline;
+  - a marker's frame is counted from the start of the timeline;
+  - folding clips into one clears the timeline's in and out marks;
+  - a script that is killed leaves its timeline half built, so a timeline carries a
+    marker saying whether Wyvern finished it.
 """
 import json
 import os
 import sys
+import time
 import traceback
+
+BUILDING = "wyvern:building"
+BUILT = "wyvern:built"
 
 
 class Fail(Exception):
@@ -36,6 +52,14 @@ def connect():
         raise Fail("DaVinci Resolve is not answering. Start it and, in Preferences > System > General, set "
                    "\"External scripting using\" to Local.")
     return resolve
+
+
+def quiet(fn, *args, default=None):
+    """A call some versions of Resolve do not have, or refuse: its answer, or the default."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def lib_words(d):
@@ -56,7 +80,20 @@ def status(resolve):
         "folder": pm.GetCurrentFolder(),
         "project": cur.GetName() if cur else None,
         "projects": pm.GetProjectListInCurrentFolder(),
+        "page": quiet(resolve.GetCurrentPage),
+        "timelines": int(quiet(cur.GetTimelineCount, default=0) or 0) if cur else None,
     }
+
+
+def may_close(pm, req, why):
+    """Resolve has one project open at a time. Opening another closes the one that is
+    open, which may be somebody's live job: only when the request says it may."""
+    cur = pm.GetCurrentProject()
+    if not cur or req.get("take_over"):
+        return
+    raise Fail("Resolve has the project '%s' open, and %s would close it. Nothing was changed. Open the project for this show in "
+               "Resolve yourself, or let Wyvern change what Resolve has open (Hand-off, DaVinci Resolve, \"May close the "
+               "project that is open\")." % (cur.GetName(), why))
 
 
 def open_library(pm, req, notes):
@@ -80,7 +117,8 @@ def open_library(pm, req, notes):
     if not match:
         raise Fail("Resolve does not know the %s. Connect to it once in Resolve's Project Manager; it knows: %s."
                    % (lib_words(want), "; ".join(lib_words(d) for d in known) or "none"))
-    # switching closes the open project: it is saved first
+    # switching closes the open project: only if that is allowed, and it is saved first
+    may_close(pm, req, "switching to the %s" % lib_words(want))
     if pm.GetCurrentProject():
         pm.SaveProject()
     if not pm.SetCurrentDatabase(match[0]):
@@ -113,6 +151,7 @@ def open_project(resolve, pm, req, notes):
                     key("CLOUD_SETTING_IS_COLLAB", "isCollab"): bool(req.get("cloud_collab")), key("CLOUD_SETTING_SYNC_MODE", "syncMode"): sync}
         if cur and cur.GetName() == name:
             return cur, "open"
+        may_close(pm, req, "opening the Blackmagic Cloud project '%s'" % name)
         if cur:
             pm.SaveProject()
         p = pm.LoadCloudProject(settings)
@@ -127,6 +166,7 @@ def open_project(resolve, pm, req, notes):
     here = pm.GetProjectListInCurrentFolder() or []
     if cur and cur.GetName() == name and name in here:
         return cur, "open"
+    may_close(pm, req, "opening '%s'" % name)
     if cur:
         pm.SaveProject()
     if name in here:
@@ -240,6 +280,14 @@ def find_timeline(project, name):
     return None
 
 
+def made_by(t):
+    """built: Wyvern finished this timeline. building: Wyvern started it and did not
+    finish. None: it carries no mark of Wyvern's."""
+    marks = quiet(t.GetMarkers, default={}) or {}
+    tags = [str((m or {}).get("customData") or "") for m in marks.values()]
+    return "built" if BUILT in tags else "building" if BUILDING in tags else None
+
+
 def source_range(item, c, tfps):
     """Where a clip starts and ends in its own file, counted in the file's own frames as
     Resolve counts them; the end is the frame after the last one used."""
@@ -254,49 +302,205 @@ def source_range(item, c, tfps):
     return first, last, max(1, int(round(cfps / tfps)))
 
 
-def place(mp, t, item, c, kind, track, record, tfps):
-    """One clip's picture (kind 1) or sound (kind 2) on a track. Where Resolve counts the
-    last frame in, it is taken off again."""
-    first, last, step = source_range(item, c, tfps)
-    if last <= first:
-        return False
-    info = {"mediaPoolItem": item, "startFrame": first, "endFrame": last, "mediaType": kind, "trackIndex": track, "recordFrame": record}
-    got = [g for g in (mp.AppendToTimeline([info]) or []) if g]
-    if not got:
-        return False
-    try:
-        over = int(got[0].GetDuration()) - int(c["frames"])
-    except Exception:  # noqa: BLE001
-        over = 0
-    if over == 1 and last - step > first:
-        t.DeleteClips(got, False)
-        got = [g for g in (mp.AppendToTimeline([dict(info, endFrame=last - step)]) or []) if g]
-    return bool(got)
+def plan(tl):
+    """Every clip of the request as a row of what is to lie where: one row for a clip's
+    picture, one for its sound. A track of picture that brings its sound with it has
+    that sound on A1, and the sound tracks come after it."""
+    own_sound = [v for v in tl["video"] if v.get("sound")]
+    a_base = 1 if own_sound else 0
+    rows = []
+    for v in tl["video"]:
+        for n, c in enumerate(v["clips"]):
+            rows.append({"kind": "video", "track": int(v["index"]), "clip": c, "who": ("video", int(v["index"]), n)})
+            if v.get("sound") and v is own_sound[0] and not c.get("still"):
+                rows.append({"kind": "audio", "track": 1, "clip": c, "who": ("video", int(v["index"]), n)})
+    for a in tl["audio"]:
+        for n, c in enumerate(a["clips"]):
+            rows.append({"kind": "audio", "track": int(a["index"]) + a_base, "clip": c, "who": ("audio", int(a["index"]), n)})
+    return rows, a_base, own_sound
 
 
-def place_still(mp, t, item, c, track, record):
-    """A still, for as long as it is wanted. Resolve lays a still no longer than its own
-    standard length and scripting cannot stretch one, so it is laid end to end and the
-    pieces folded into one clip."""
+def lay_rows(mp, t, rows, items, first, tl, tfps, quirk):
+    """One track's rows of one kind, in one call to Resolve where it will take them so
+    (each call is a round trip, and on a cloud project Resolve's window is frozen for
+    it). Gives back the rows that could not be laid."""
+    todo, failed = [], []
+    for r in rows:
+        c = r["clip"]
+        item = items.get(c["path"])
+        if not item:
+            failed.append(r)
+            continue
+        a, b, step = source_range(item, c, tfps)
+        if quirk.get("end_counts") and b - step > a:
+            b -= step
+        if b <= a:
+            failed.append(r)
+            continue
+        info = {"mediaPoolItem": item, "startFrame": a, "endFrame": b, "mediaType": 1 if r["kind"] == "video" else 2, "trackIndex": r["track"],
+                "recordFrame": first + int(c["record_frame"]) - int(tl["start_frame"])}
+        todo.append((r, info, step))
+    if not todo:
+        return failed
+
+    def over_by_one(got, group):
+        """For the clips that run at the timeline's own rate: is each a frame longer than asked?"""
+        return [quiet(g.GetDuration, default=0) - int(r["clip"]["frames"]) == 1 for g, (r, _, step) in zip(got, group) if step == 1]
+
+    got = mp.AppendToTimeline([info for _, info, _ in todo]) or []
+    whole = len(got) == len(todo) and all(got)
+    if whole and "end_counts" not in quirk:
+        told = over_by_one(got, todo)
+        if told and all(told):
+            # this Resolve counts a clip's last frame in: take what was laid off, and lay each a frame shorter
+            quirk["end_counts"] = True
+            t.DeleteClips(got, False)
+            return failed + lay_rows(mp, t, [r for r, _, _ in todo], items, first, tl, tfps, quirk)
+        if told:
+            quirk["end_counts"] = False
+    if whole:
+        return failed
+    # not all of them took: off with what did, and one at a time, to know which
+    laid = [g for g in got if g]
+    if laid:
+        t.DeleteClips(laid, False)
+    for r, info, step in todo:
+        one = [g for g in (mp.AppendToTimeline([info]) or []) if g]
+        if one and "end_counts" not in quirk and over_by_one(one, [(r, info, step)]) == [True] and info["endFrame"] - step > info["startFrame"]:
+            quirk["end_counts"] = True
+            t.DeleteClips(one, False)
+            one = [g for g in (mp.AppendToTimeline([dict(info, endFrame=info["endFrame"] - step)]) or []) if g]
+        if not one:
+            failed.append(r)
+    return failed
+
+
+def lay_still(mp, t, item, c, track, record, bin_):
+    """A still, for as long as it is wanted. Resolve lays a still at its own standard
+    length whatever is asked and scripting cannot trim one, so it is laid end to end and
+    the pieces folded into one clip. The last piece is a whole one too: the frames it
+    runs past the end are given back (None if it could not be laid)."""
     frames = int(c["frames"])
     piece = lambda at, n: {"mediaPoolItem": item, "startFrame": 0, "endFrame": n, "mediaType": 1, "trackIndex": track, "recordFrame": record + at}  # noqa: E731
     got = [g for g in (mp.AppendToTimeline([piece(0, frames)]) or []) if g]
     if not got:
-        return False
+        return None
     laid = int(got[0].GetDuration())
-    if laid >= frames - 1:
-        return True
     if laid <= 0:
-        return False
-    more = [piece(at, min(laid, frames - at)) for at in range(laid, frames, laid)]
+        t.DeleteClips(got, False)
+        return None
+    if laid >= frames:
+        return laid - frames
+    more = [piece(at, laid) for at in range(laid, frames, laid)]
     rest = [g for g in (mp.AppendToTimeline(more) or []) if g]
     if len(rest) != len(more):
-        return False
+        t.DeleteClips(got + rest, False)
+        return None
+    end = int(quiet(rest[-1].GetEnd, default=record + laid * (len(more) + 1)))
+    # the folded clip goes into the bin that is current: the session's, not wherever Resolve was left
+    mp.SetCurrentFolder(bin_)
     t.CreateCompoundClip(got + rest, {"name": os.path.splitext(c["name"])[0][:60], "startTimecode": "00:00:00:00"})
-    return True
+    return max(0, end - (record + frames))
 
 
-def build_timeline(resolve, project, req, notes):
+def set_switches(resolve, t, tl, a_base):
+    """Switch off the tracks that are to be off, and read every switch back. Resolve
+    only takes a switch on the Edit page, and gives no error on another."""
+    quiet(resolve.OpenPage, "edit")
+    want = [("video", int(v["index"]), v["name"], bool(v.get("enabled", True))) for v in tl["video"]]
+    want += [("audio", int(a["index"]) + a_base, a["name"], bool(a.get("enabled", True))) for a in tl["audio"]]
+    for kind, k, _, on in want:
+        if not on:
+            t.SetTrackEnable(kind, k, False)
+
+    def wrong():
+        out = []
+        for kind, k, name, on in want:
+            have = quiet(t.GetIsTrackEnabled, kind, k)
+            if have is not None and bool(have) != on:
+                out.append((kind, k, name, on))
+        return out
+
+    bad = wrong()
+    if bad:
+        # a switch that reads one thing and is another: off, on, then as wanted
+        quiet(resolve.OpenPage, "edit")
+        for kind, k, _, on in bad:
+            t.SetTrackEnable(kind, k, not on)
+            t.SetTrackEnable(kind, k, on)
+        bad = wrong()
+    return {"off": [name for _, _, name, on in want if not on], "not_as_asked": [name for _, _, name, _ in bad]}
+
+
+def read_back(t, tl, rows, a_base, tfps, skip=()):
+    """What lies on the timeline against what was asked for: every clip's start, end,
+    file and place in its file. Must be asked while the timeline is the open one."""
+    first = int(t.GetStartFrame())
+    wrong, ok, seen = [], 0, 0
+    by_track = {}
+    for r in rows:
+        if id(r) in skip:
+            continue
+        by_track.setdefault((r["kind"], r["track"]), []).append(r)
+    for (kind, k), want in sorted(by_track.items()):
+        have = {}
+        for it in quiet(t.GetItemListInTrack, kind, k, default=[]) or []:
+            have[int(it.GetStart())] = it
+        seen += len(have)
+        label = "%s%d" % ("V" if kind == "video" else "A", k)
+        for r in want:
+            c = r["clip"]
+            start = first + int(c["record_frame"]) - int(tl["start_frame"])
+            it = have.pop(start, None)
+            if it is None:
+                wrong.append("%s: %s is not at its place" % (label, c["name"]))
+                continue
+            end, frames = int(it.GetEnd()), int(c["frames"])
+            if c.get("still"):
+                good = end >= start + frames - 1
+            else:
+                good = abs(end - (start + frames)) <= 1
+            if not good:
+                wrong.append("%s: %s is %d frames long, not %d" % (label, c["name"], end - start, frames))
+                continue
+            if not c.get("still"):
+                pool = quiet(it.GetMediaPoolItem)
+                path = quiet(pool.GetClipProperty, "File Path") if pool else None
+                if path and os.path.basename(path) != os.path.basename(c["path"]):
+                    wrong.append("%s: %s is %s on the timeline" % (label, c["name"], os.path.basename(path)))
+                    continue
+                left = quiet(it.GetLeftOffset)
+                if left is not None and abs(float(left) - c["offset"] * tfps) > 2:
+                    wrong.append("%s: %s starts %.2f s into its file, not %.2f" % (label, c["name"], float(left) / tfps, c["offset"]))
+                    continue
+            ok += 1
+        for start in sorted(have):
+            wrong.append("%s: something Wyvern did not ask for, at frame %d" % (label, start - first))
+    tc = quiet(t.GetStartTimecode)
+    if tc and str(tc).replace(";", ":") != str(tl["start_timecode"]).replace(";", ":"):
+        wrong.append("the timeline starts at %s, not %s" % (tc, tl["start_timecode"]))
+    names = [("video", int(v["index"]), v["name"]) for v in tl["video"]] + [("audio", int(a["index"]) + a_base, a["name"]) for a in tl["audio"]]
+    for kind, k, name in names:
+        have = quiet(t.GetTrackName, kind, k)
+        if have is not None and have != name:
+            wrong.append("%s%d is named '%s', not '%s'" % ("V" if kind == "video" else "A", k, have, name))
+    return {"asked": sum(len(v) for v in by_track.values()), "as_asked": ok, "on_timeline": seen, "wrong": wrong[:20], "more_wrong": max(0, len(wrong) - 20)}
+
+
+def backup(pm, project, req, notes, why):
+    """A project file written before something of the project is thrown away."""
+    path = (req.get("backup") or "").strip()
+    if not path:
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    pm.SaveProject()
+    if pm.ExportProject(project.GetName(), path, False):
+        notes.append("Before %s the project was written to %s." % (why, path))
+    elif not req.get("replace_without_backup"):
+        raise Fail("The project could not be written to %s before %s, so nothing was changed." % (path, why))
+
+
+def build_timeline(resolve, pm, project, req, notes):
     tl = req["timeline"]
     tfps = float(tl["fps"])
     mp = project.GetMediaPool()
@@ -304,12 +508,20 @@ def build_timeline(resolve, project, req, notes):
     for part in req.get("bin") or ["Wyvern"]:
         bin_ = sub_bin(mp, bin_, part)
     old = find_timeline(project, tl["name"])
+    was = made_by(old) if old else None
     if old and not req.get("replace"):
-        return {"name": tl["name"], "status": "there already", "clips": 0}
+        if was == "built":
+            return {"name": tl["name"], "status": "there already", "clips": 0}
+        if was is None:
+            return {"name": tl["name"], "status": "there already, and not built by Wyvern: left alone", "clips": 0}
     items, missing = bring_in(mp, bin_, tl, notes)
     if old:
+        if was == "building":
+            notes.append("A build of this timeline that had stopped half-way was cleared and started again.")
+        else:
+            backup(pm, project, req, notes, "the timeline was replaced")
+            notes.append("The timeline that was there was replaced.")
         mp.DeleteTimelines([old])
-        notes.append("The timeline that was there was replaced.")
     mp.SetCurrentFolder(bin_)
     t = mp.CreateEmptyTimeline(tl["name"])
     if not t:
@@ -318,10 +530,8 @@ def build_timeline(resolve, project, req, notes):
     if not t.SetStartTimecode(tl["start_timecode"]):
         notes.append("The timeline's start timecode could not be set to %s." % tl["start_timecode"])
     first = int(t.GetStartFrame())
-    # a track of picture that brings its sound with it has that sound on A1; the sound
-    # tracks come after it
-    own_sound = [v for v in tl["video"] if v.get("sound")]
-    a_base = 1 if own_sound else 0
+    flagged = bool(quiet(t.AddMarker, 0, "Cream", "Wyvern is building this timeline", "If this is still here, the build did not finish.", 1, BUILDING))
+    rows, a_base, own_sound = plan(tl)
     while t.GetTrackCount("video") < len(tl["video"]):
         if not t.AddTrack("video"):
             break
@@ -330,48 +540,72 @@ def build_timeline(resolve, project, req, notes):
             break
     if own_sound:
         t.SetTrackName("audio", 1, own_sound[0]["name"])
-    placed, failed = 0, []
-
-    def lay(track, kinds):
-        """kinds: (1 for picture or 2 for sound, track number) pairs for every clip of the track."""
-        n = 0
-        for c in track["clips"]:
-            item = items.get(c["path"])
-            record = first + int(c["record_frame"]) - int(tl["start_frame"])
-            if not item:
-                ok = False
-            elif c.get("still"):
-                ok = place_still(mp, t, item, c, kinds[0][1], record)
-            else:
-                ok = all([place(mp, t, item, c, kind, k, record, tfps) for kind, k in kinds])
-            if ok:
-                n += 1
-            else:
-                failed.append(c["name"])
-        return n
-
     for v in tl["video"]:
         t.SetTrackName("video", v["index"], v["name"])
-        placed += lay(v, [(1, int(v["index"]))] + ([(2, 1)] if v.get("sound") and v is own_sound[0] else []))
     for a in tl["audio"]:
-        k = int(a["index"]) + a_base
-        t.SetTrackName("audio", k, a["name"])
-        placed += lay(a, [(2, k)])
-    # tracks are switched off last: a clip cannot be laid on some switched-off tracks
-    for v in tl["video"]:
-        if not v.get("enabled", True):
-            t.SetTrackEnable("video", v["index"], False)
-    for a in tl["audio"]:
-        if not a.get("enabled", True):
-            t.SetTrackEnable("audio", int(a["index"]) + a_base, False)
+        t.SetTrackName("audio", int(a["index"]) + a_base, a["name"])
+    quirk, lost, overhangs = {}, [], []
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["kind"], r["track"]), []).append(r)
+    for (kind, k), group in sorted(groups.items(), key=lambda g: (g[0][0] != "video", g[0][1])):
+        plain = [r for r in group if not r["clip"].get("still")]
+        lost += lay_rows(mp, t, plain, items, first, tl, tfps, quirk)
+        for r in group:
+            c = r["clip"]
+            if not c.get("still"):
+                continue
+            item = items.get(c["path"])
+            over = lay_still(mp, t, item, c, k, first + int(c["record_frame"]) - int(tl["start_frame"]), bin_) if item else None
+            if over is None:
+                lost.append(r)
+            elif over > 0:
+                overhangs.append({"name": c["name"], "track": "V%d" % k, "frames": over})
+        if not flagged:
+            flagged = bool(quiet(t.AddMarker, 0, "Cream", "Wyvern is building this timeline", "If this is still here, the build did not finish.", 1, BUILDING))
+    bad = set(r["who"] for r in lost)
+    clips = set(r["who"] for r in rows)
+    failed = sorted(set(r["clip"]["name"] for r in lost))
+    # switches last: a clip cannot be laid on some switched-off tracks
+    switches = set_switches(resolve, t, tl, a_base)
     marked = 0
-    for m in tl.get("markers") or []:
-        if t.AddMarker(int(m["frame"]), m.get("colour") or "Blue", m["name"][:120], m.get("note") or "", max(1, int(m.get("frames") or 1)), "wyvern"):
+    for n, m in enumerate(tl.get("markers") or []):
+        if t.AddMarker(max(1, int(m["frame"])), m.get("colour") or "Blue", m["name"][:120], m.get("note") or "", max(1, int(m.get("frames") or 1)), "wyvern:m:%d" % n):
             marked += 1
+    back = read_back(t, tl, rows, a_base, tfps, skip=set(id(r) for r in lost))
     if failed:
-        notes.append("Not placed: %s" % ", ".join(sorted(set(failed))))
-    return {"name": tl["name"], "status": "built" if not failed else "built, with pieces missing", "clips": placed, "not_placed": sorted(set(failed)),
-            "missing": [os.path.basename(p) for p in missing], "markers": marked, "tracks": {"video": int(t.GetTrackCount("video")), "audio": int(t.GetTrackCount("audio"))}}
+        notes.append("Not placed: %s" % ", ".join(failed))
+    if overhangs:
+        worst = max(o["frames"] for o in overhangs)
+        notes.append("%d still%s run%s on past the end by up to %.1f s: Resolve lays a still at one length and scripting cannot trim it. "
+                     "The timeline is that much longer than what was asked for: trim the still by hand, or mark the out point where the "
+                     "programme ends before rendering." % (len(overhangs), "" if len(overhangs) == 1 else "s", "s" if len(overhangs) == 1 else "", worst / tfps))
+    if switches["not_as_asked"]:
+        notes.append("These tracks would not switch as asked: %s. Check them on the Edit page." % ", ".join(switches["not_as_asked"]))
+    if back["wrong"]:
+        notes.append("Read back from Resolve, it is not all as asked: %s%s" % ("; ".join(back["wrong"][:6]), "; and more" if len(back["wrong"]) + back["more_wrong"] > 6 else ""))
+    # the last act: this timeline is finished, as far as Wyvern could finish it
+    done = "%s, %d clips" % (time.strftime("%Y-%m-%d %H:%M"), len(clips) - len(bad))
+    if not (flagged and quiet(t.UpdateMarkerCustomData, 0, BUILT)):
+        quiet(t.DeleteMarkerByCustomData, BUILDING)
+        quiet(t.AddMarker, 0, "Cream", "Built by Wyvern", done, 1, BUILT)
+    status = "built"
+    if failed:
+        status = "built, with pieces missing"
+    elif back["wrong"] or switches["not_as_asked"]:
+        status = "built, but not all as asked"
+    return {"name": tl["name"], "status": status, "clips": len(clips) - len(bad), "not_placed": failed, "missing": [os.path.basename(p) for p in missing], "markers": marked,
+            "tracks": {"video": int(t.GetTrackCount("video")), "audio": int(t.GetTrackCount("audio"))}, "switches": switches, "read_back": back, "overhangs": overhangs,
+            "end_counts": bool(quirk.get("end_counts")), "sound_fps": sound_fps(items, tl)}
+
+
+def sound_fps(items, tl):
+    """What Resolve says the frame rate of a sound-only file is: worth knowing, because
+    a clip's place in its file is counted at that rate."""
+    for m in tl["media"]:
+        if m["path"].lower().endswith((".wav", ".aif", ".aiff", ".flac", ".mp3")) and m["path"] in items:
+            return str(quiet(items[m["path"]].GetClipProperty, "FPS", default=""))
+    return None
 
 
 def build(resolve, req):
@@ -380,7 +614,7 @@ def build(resolve, req):
     lib = open_library(pm, req, notes)
     project, how = open_project(resolve, pm, req, notes)
     match_rate(project, req["timeline"], how == "created", notes)
-    made = build_timeline(resolve, project, req, notes)
+    made = build_timeline(resolve, pm, project, req, notes)
     saved = bool(pm.SaveProject())
     out = {"ok": True, "version": resolve.GetVersionString(), "library": lib, "project": project.GetName(), "project_was": how, "timeline": made, "saved": saved, "notes": notes}
     export = (req.get("export") or "").strip()
@@ -392,12 +626,42 @@ def build(resolve, req):
     return out
 
 
+def check(resolve, req):
+    """Read a timeline back against the request. The project must be the one that is
+    open: nothing is opened, built or saved. The timeline is made the open one, because
+    Resolve only reads switches truly there."""
+    pm = resolve.GetProjectManager()
+    cur = pm.GetCurrentProject()
+    name = (req.get("project") or "").strip()
+    if not cur or cur.GetName() != name:
+        raise Fail("The project '%s' is not the one open in Resolve (%s is). Open it there to have it read back."
+                   % (name, "'%s'" % cur.GetName() if cur else "nothing"))
+    tl = req["timeline"]
+    t = find_timeline(cur, tl["name"])
+    if not t:
+        return {"ok": True, "project": name, "timeline": {"name": tl["name"], "status": "not there"}}
+    cur.SetCurrentTimeline(t)
+    quiet(resolve.OpenPage, "edit")
+    rows, a_base, _ = plan(tl)
+    back = read_back(t, tl, rows, a_base, float(tl["fps"]))
+    off = []
+    want = [("video", int(v["index"]), v["name"], bool(v.get("enabled", True))) for v in tl["video"]] + [("audio", int(a["index"]) + a_base, a["name"], bool(a.get("enabled", True))) for a in tl["audio"]]
+    for kind, k, tname, on in want:
+        have = quiet(t.GetIsTrackEnabled, kind, k)
+        if have is not None and bool(have) != on:
+            off.append(tname)
+    marks = quiet(t.GetMarkers, default={}) or {}
+    return {"ok": True, "project": name, "timeline": {"name": tl["name"], "status": "as asked" if not back["wrong"] and not off else "not as asked", "built_by": made_by(t),
+                                                      "read_back": back, "switches": {"not_as_asked": off}, "markers": len(marks)}}
+
+
 def main():
     try:
         with open(sys.argv[1]) as fh:
             req = json.load(fh)
         resolve = connect()
-        out = status(resolve) if req.get("do") == "status" else build(resolve, req)
+        do = req.get("do")
+        out = status(resolve) if do == "status" else check(resolve, req) if do == "check" else build(resolve, req)
     except Fail as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:  # noqa: BLE001

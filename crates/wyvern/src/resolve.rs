@@ -17,9 +17,132 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 const SCRIPT: &str = include_str!("../static/resolve_link.py");
+
+/// Resolve gave no answer in the time allowed. That is not a failure: a call Resolve
+/// swallows never returns, and what it did before that is not known until it is
+/// looked at.
+#[derive(Debug)]
+pub struct NoAnswer(pub String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+static TALKING: Mutex<()> = Mutex::new(());
+
+/// A turn at Resolve. One request at a time reaches it: two scripts at once lock a
+/// cloud project up. Kept within this program by a mutex, and between programs on this
+/// computer by a file that names the one whose turn it is.
+pub struct Turn {
+    file: PathBuf,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    if cfg!(unix) {
+        Command::new("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    } else {
+        true
+    }
+}
+
+/// Wait for a turn, for as long as `patience`.
+pub fn turn(patience: Duration, stop: &dyn Fn() -> bool) -> Result<Turn> {
+    let file = std::env::temp_dir().join("wyvern-resolve.lock");
+    let began = Instant::now();
+    loop {
+        let guard = match TALKING.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let mut who = "Wyvern is".to_string();
+        if let Some(guard) = guard {
+            let other = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse::<u32>().ok()).filter(|p| *p != std::process::id() && alive(*p));
+            match other {
+                None => {
+                    std::fs::write(&file, std::process::id().to_string())?;
+                    return Ok(Turn { file, _guard: guard });
+                }
+                Some(pid) => who = format!("another Wyvern on this computer (process {pid}) is"),
+            }
+        }
+        if began.elapsed() > patience {
+            bail!("{who} already talking to Resolve. Two requests at once can lock Resolve up: try again when that one is done.");
+        }
+        if stop() {
+            bail!("cancelled");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// How long Resolve has been running on this computer, in seconds; None if it is not,
+/// or that cannot be told here.
+pub fn resolve_age() -> Option<u64> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let out = Command::new("ps").args(["-axo", "etime=,comm="]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let l = l.trim();
+        let (age, comm) = l.split_once(char::is_whitespace)?;
+        let name = Path::new(comm.trim()).file_name()?.to_string_lossy().to_string();
+        if !name.eq_ignore_ascii_case("resolve") {
+            return None;
+        }
+        etime(age)
+    })
+}
+
+/// `ps`'s elapsed time, [[dd-]hh:]mm:ss, as seconds.
+fn etime(t: &str) -> Option<u64> {
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, t),
+    };
+    let mut secs = 0u64;
+    for part in rest.split(':') {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(days * 86400 + secs)
+}
+
+/// A Resolve asked for a project in its first seconds can stall for good, with no
+/// window and no answer even to being told to quit. So it is given a minute and a half
+/// from its launch before anything is asked of it.
+const WARM: u64 = 95;
+
+fn warm(ctx: &Ctx, job: i64) -> Result<()> {
+    while let Some(age) = resolve_age().filter(|a| *a < WARM) {
+        jobs::progress(ctx, job, 0.05, &format!("Resolve has only just started: waiting {} s before asking anything of it", WARM - age));
+        if ctx.cancelled(job) {
+            bail!("cancelled");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// Running on its battery: sleep or low power stops a long run, and a cloud project
+/// that loses its connection hangs Resolve.
+pub fn on_battery() -> bool {
+    cfg!(target_os = "macos") && Command::new("pmset").args(["-g", "batt"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power")).unwrap_or(false)
+}
 
 /// The Python to run the link with, and what it must be told.
 #[derive(Clone, Debug)]
@@ -74,8 +197,11 @@ pub fn python(opt: &Value) -> Option<Python> {
     Some(Python { program, env, own: false })
 }
 
-/// Run one request through the link and give back what it said.
-pub fn ask(py: &Python, work: &Path, tag: &str, req: &Value, limit: Duration, stop: &dyn Fn() -> bool) -> Result<Value> {
+/// Run one request through the link and give back what it said. It waits its turn
+/// (for as long as `patience`), and gives Resolve `limit` to answer; no answer by then
+/// is a `NoAnswer`, not a failure.
+pub fn ask(py: &Python, work: &Path, tag: &str, req: &Value, limit: Duration, patience: Duration, stop: &dyn Fn() -> bool) -> Result<Value> {
+    let _turn = turn(patience, stop)?;
     std::fs::create_dir_all(work)?;
     let script = work.join("resolve_link.py");
     if std::fs::read_to_string(&script).map(|t| t != SCRIPT).unwrap_or(true) {
@@ -113,7 +239,7 @@ pub fn ask(py: &Python, work: &Path, tag: &str, req: &Value, limit: Duration, st
         if began.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            break Err(anyhow!("Resolve did not answer in {} s. Is it showing a question on screen?", limit.as_secs()));
+            break Err(anyhow::Error::new(NoAnswer(format!("Resolve did not answer in {} s. Is it busy with another script, or showing a question on screen?", limit.as_secs()))));
         }
         std::thread::sleep(Duration::from_millis(150));
     };
@@ -131,10 +257,27 @@ pub fn ask(py: &Python, work: &Path, tag: &str, req: &Value, limit: Duration, st
 pub fn status(ctx: &Ctx, show: &Value) -> Result<Value> {
     let opt = finish::section(show, "resolve");
     let py = python(&opt).ok_or_else(|| anyhow!("no Python was found to run the link with: Resolve's own is not installed here and there is no python3"))?;
-    let mut out = ask(&py, &ctx.data_dir.join("resolve"), "status", &json!({"do": "status"}), Duration::from_secs(40), &|| false)?;
+    let mut out = ask(&py, &ctx.data_dir.join("resolve"), "status", &json!({"do": "status"}), Duration::from_secs(40), Duration::from_secs(3), &|| false)?;
     out["python"] = json!(py.program.to_string_lossy());
     out["own_python"] = json!(py.own);
+    out["on_battery"] = json!(on_battery());
+    out["running_for"] = json!(resolve_age());
     Ok(out)
+}
+
+/// Read a session's timeline back from Resolve against what Wyvern would ask for.
+/// Opens nothing, builds nothing, saves nothing; the project must be the open one.
+pub fn check(ctx: &Ctx, show: &Value, session: &Value) -> Result<Value> {
+    let (mut req, py) = {
+        let c = ctx.db();
+        (request(&c, show, session)?, python(&finish::section(show, "resolve")).ok_or_else(|| anyhow!("no Python was found to run the link with"))?)
+    };
+    req["do"] = json!("check");
+    let got = ask(&py, &ctx.data_dir.join("resolve"), &format!("check{}", i(session, "id").unwrap_or(0)), &req, Duration::from_secs(120), Duration::from_secs(3), &|| false)?;
+    if got["ok"] != json!(true) {
+        bail!("{}", s(&got, "error"));
+    }
+    Ok(got)
 }
 
 /// The request that builds a session's timeline: where the project is, and the
@@ -145,7 +288,9 @@ pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
     let tok = scheme::tokens(c, &json!({"show_id": show["id"], "session_id": session["id"], "space_id": session["space_id"], "file_name": "", "rel_path": ""}), show)?;
     let fill = |key: &str| scheme::render(s(&opt, key).trim(), &tok);
     let made = db::one(c, "SELECT path, detail FROM outputs WHERE kind='handoff' AND session_id IS ? AND status='done' ORDER BY id DESC", &[session["id"].clone()])?;
-    let from_folder = made.as_ref().and_then(|o| {
+    // source "storage": Resolve is never pointed into the editor's folders (on a cloud
+    // project it writes a Proxy folder beside every file it is shown)
+    let from_folder = made.as_ref().filter(|_| s(&opt, "source") != "storage").and_then(|o| {
         let file = PathBuf::from(s(o, "path")).join(s(&o["detail"], "timeline"));
         serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()
     });
@@ -169,7 +314,7 @@ pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
     Ok(json!({
         "do": "build", "library": s(&opt, "library"), "library_name": s(&opt, "library_name"), "server": s(&opt, "server"), "project": project, "folder": fill("folder"),
         "cloud_media": fill("cloud_media"), "cloud_collab": opt["cloud_collab"], "cloud_sync": s(&opt, "cloud_sync"), "template": s(&opt, "template").trim(), "export": export,
-        "replace": opt["replace"], "bin": ["Wyvern", day.trim(), tok.get("space").cloned().unwrap_or_default(), tl["name"]], "source": source, "timeline": tl,
+        "replace": opt["replace"], "take_over": opt["take_over"], "bin": ["Wyvern", day.trim(), tok.get("space").cloned().unwrap_or_default(), tl["name"]], "source": source, "timeline": tl,
     }))
 }
 
@@ -185,22 +330,46 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         }
     };
     let res = (|| -> Result<Value> {
-        let (req, py) = {
+        let (mut req, py, before, limit_min) = {
             let c = ctx.db();
             let row = db::must(&c, "SELECT * FROM outputs WHERE id=?", &[json!(out_id)], "output")?;
             let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[row["session_id"].clone()], "session")?;
             let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
-            let py = python(&finish::section(&show, "resolve")).ok_or_else(|| anyhow!("no Python was found to run the link with"))?;
-            (request(&c, &show, &session)?, py)
+            let opt = finish::section(&show, "resolve");
+            let py = python(&opt).ok_or_else(|| anyhow!("no Python was found to run the link with"))?;
+            (request(&c, &show, &session)?, py, row["detail"]["shown"].clone(), db::f(&opt, "limit_min").unwrap_or(30.0).clamp(0.05, 600.0))
         };
+        // what Resolve is shown, as each file is now; and what it was shown before under the same name and is no longer the same
+        let (shown, changed) = shown(&req["timeline"], &before);
+        // before a timeline is replaced the project is written to a file: whatever was done to it by hand is in there
+        req["backup"] = json!(ctx.data_dir.join("resolve").join("backups").join(format!("{} {}.drp", scheme::clean(&s(&req, "project")), db::now().replace(':', "").replace('T', " "))).to_string_lossy());
         set("running", None, None);
+        warm(ctx, job.id)?;
+        let work = ctx.data_dir.join("resolve");
+        // is it answering at all? Asked first, and briefly, so that a Resolve that is busy or stuck is not left a half-built timeline
+        jobs::progress(ctx, job.id, 0.08, "asking Resolve whether it is answering");
+        let there = match ask(&py, &work, &format!("probe{}", job.id), &json!({"do": "status"}), Duration::from_secs(40), Duration::from_secs(600), &|| ctx.cancelled(job.id)) {
+            Ok(v) => v,
+            Err(e) if e.downcast_ref::<NoAnswer>().is_some() => bail!("{e} Nothing was asked of it."),
+            Err(e) => return Err(e),
+        };
+        if there["ok"] != json!(true) {
+            bail!("{}", s(&there, "error"));
+        }
         jobs::progress(ctx, job.id, 0.1, &format!("{}: in Resolve", s(&req["timeline"], "name")));
-        let got = ask(&py, &ctx.data_dir.join("resolve"), &format!("job{}", job.id), &req, Duration::from_secs(1800), &|| ctx.cancelled(job.id))?;
+        let got = ask(&py, &work, &format!("job{}", job.id), &req, Duration::from_secs_f64(limit_min * 60.0), Duration::from_secs(600), &|| ctx.cancelled(job.id))?;
         if got["ok"] != json!(true) {
             bail!("{}", s(&got, "error"));
         }
-        Ok(json!({"library": got["library"], "library_kind": req["library"], "project": got["project"], "project_was": got["project_was"], "timeline": got["timeline"], "notes": got["notes"],
-                  "saved": got["saved"], "exported": got["exported"], "version": got["version"], "source": req["source"]}))
+        let mut notes = got["notes"].as_array().cloned().unwrap_or_default();
+        for name in &changed {
+            notes.push(json!(format!("{name} has been made again since Resolve was first shown it. Resolve goes on reading what it took in then, whatever is in the file now. Make the editor's folder again and send this session again: a file made again goes into the folder under a new name, which Resolve takes in afresh.")));
+        }
+        if on_battery() {
+            notes.push(json!("This computer was on its battery. Sleep or low power stops a long run, and a cloud project that loses its connection hangs Resolve: plug it in before sending many."));
+        }
+        Ok(json!({"library": got["library"], "library_kind": req["library"], "project": got["project"], "project_was": got["project_was"], "timeline": got["timeline"], "notes": notes,
+                  "saved": got["saved"], "exported": got["exported"], "version": got["version"], "source": req["source"], "shown": shown}))
     })();
     match res {
         Ok(detail) => {
@@ -209,11 +378,42 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             jobs::progress(ctx, job.id, 1.0, &words);
             Ok(())
         }
+        Err(e) if e.downcast_ref::<NoAnswer>().is_some() => {
+            // not a failure: what Resolve did before it stopped answering is not known. The timeline carries Wyvern's
+            // mark that it was not finished, so sending it again clears it and builds it afresh.
+            let words = format!("{e} What it built is not known. Look at Resolve; once it answers, send this session again: a half-built timeline is cleared and built afresh.");
+            set("unknown", Some(&words), None);
+            Err(anyhow!(words))
+        }
         Err(e) => {
             set(if e.to_string() == "cancelled" { "cancelled" } else { "failed" }, Some(&e.to_string()), None);
             Err(e)
         }
     }
+}
+
+/// Each file of a timeline as it is on disk now (path, size, time), to be kept with what
+/// was sent; and the names of those Resolve was shown before that have changed since.
+/// A file that has changed keeps the record of when it was first shown, so that it goes
+/// on being said.
+fn shown(tl: &Value, before: &Value) -> (Value, Vec<String>) {
+    let mut out = serde_json::Map::new();
+    let mut changed = Vec::new();
+    for m in tl["media"].as_array().into_iter().flatten() {
+        let path = s(m, "path");
+        let Ok(md) = std::fs::metadata(&path) else { continue };
+        let now = json!([md.len(), filetime::FileTime::from_last_modification_time(&md).unix_seconds()]);
+        match before.get(&path) {
+            Some(was) if *was != now => {
+                changed.push(Path::new(&path).file_name().unwrap_or_default().to_string_lossy().to_string());
+                out.insert(path, was.clone());
+            }
+            _ => {
+                out.insert(path, now);
+            }
+        }
+    }
+    (Value::Object(out), changed)
 }
 
 /// Queue a session's timeline to be built in Resolve.
@@ -261,12 +461,12 @@ mod tests {
     }
 
     fn go(py: &Python, dir: &Path, req: &Value) -> Value {
-        ask(py, &dir.join("work"), "t", req, Duration::from_secs(60), &|| false).unwrap()
+        ask(py, &dir.join("work"), "t", req, Duration::from_secs(60), Duration::from_secs(300), &|| false).unwrap()
     }
 
     #[test]
     fn a_timeline_is_built_in_the_open_library() {
-        let Some((py, dir, file)) = stand_in("local", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "fps": {"ROOMBC0001.MP4": 50}})) else { return };
+        let Some((py, dir, file)) = stand_in("local", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "fps": {"ROOMBC0001.MP4": 50}, "page": "deliver"})) else { return };
         let st = go(&py, &dir, &json!({"do": "status"}));
         assert_eq!((st["ok"].as_bool(), st["library"]["DbName"].as_str(), st["libraries"].as_array().map(|a| a.len()), st["project"].is_null()), (Some(true), Some("Local Database"), Some(3), true));
         let got = go(&py, &dir, &request_for(&dir, json!({})));
@@ -302,7 +502,19 @@ mod tests {
         assert_eq!((over[0]["track"].as_i64(), over[0]["record"].as_i64(), over[0]["frames"].as_i64(), over[0]["pieces"].as_i64(), over[0]["compound"].as_str()), (Some(3), Some(930375), Some(15000), Some(120), Some("overlay")));
         let voice = of("RoomBC_ voice.wav")[0];
         assert_eq!((voice["kind"].as_str(), voice["track"].as_i64(), voice["start"].as_i64(), voice["frames"].as_i64()), (Some("audio"), Some(2), Some(80000), Some(10000)));
-        assert_eq!(t["markers"][1], json!({"frame": 3012, "colour": "Red", "name": "A box of the programme drops to black", "note": "0.12 s, in the slides box", "frames": 3}));
+        // markers are counted from the start of the timeline, each with a tag of Wyvern's; the one on the first frame says the build finished
+        let marks = t["markers"].as_array().unwrap();
+        assert_eq!(marks.iter().find(|m| m["frame"] == json!(3012)).unwrap(), &json!({"frame": 3012, "colour": "Red", "name": "A box of the programme drops to black", "note": "0.12 s, in the slides box", "frames": 3, "custom": "wyvern:m:1"}));
+        assert_eq!((marks.len(), marks.iter().find(|m| m["frame"] == json!(0)).unwrap()["custom"].as_str()), (3, Some("wyvern:built")));
+        // the switches were set on the Edit page, and everything read back as asked
+        assert!(state["calls"].as_array().unwrap().contains(&json!(["OpenPage", "edit"])));
+        let back = &got["timeline"]["read_back"];
+        assert_eq!((back["asked"].as_i64(), back["as_asked"].as_i64(), back["wrong"].as_array().map(|w| w.len())), (Some(7), Some(7), Some(0)), "{got}");
+        assert_eq!((got["timeline"]["switches"]["off"].clone(), got["timeline"]["switches"]["not_as_asked"].clone(), got["timeline"]["overhangs"].clone()), (json!(["Camera", "Overlay"]), json!([]), json!([])));
+        // the folded overlay is in the session's bin, not wherever Resolve was left
+        assert_eq!(over[0]["bin"], json!(["Wyvern", "Day 1 2026-12-10", "Room BC", "1020 BC Gil <Tarrant>"]));
+        // each track's clips went to Resolve in one call: the programme's picture, its sound, the camera, the overlay's first piece and the rest, the voice
+        assert_eq!(state["appends"], json!(6));
         // each file is in a bin of its own kind under the session's
         let mut node = &p["bins"];
         for part in ["Wyvern", "Day 1 2026-12-10", "Room BC", "1020 BC Gil <Tarrant>"] {
@@ -313,14 +525,105 @@ mod tests {
         // asked again: it is left as it is, and nothing is brought in twice
         let again = go(&py, &dir, &request_for(&dir, json!({})));
         assert_eq!((again["project_was"].as_str(), again["timeline"]["status"].as_str()), (Some("open"), Some("there already")));
-        // asked to replace it: one timeline still, the files used where they are
-        let over = go(&py, &dir, &request_for(&dir, json!({"replace": true})));
+        // read back on its own: nothing opened, built or saved
+        let mut look = request_for(&dir, json!({}));
+        look["do"] = json!("check");
+        let seen = go(&py, &dir, &look);
+        assert_eq!((seen["timeline"]["status"].as_str(), seen["timeline"]["built_by"].as_str(), seen["timeline"]["markers"].as_i64()), (Some("as asked"), Some("built"), Some(3)), "{seen}");
+        // asked to replace it: the project is written to a file first, then one timeline still, the files used where they are
+        let keep = dir.join("backups/before.drp");
+        let over = go(&py, &dir, &request_for(&dir, json!({"replace": true, "backup": keep.to_string_lossy()})));
         assert_eq!(over["timeline"]["status"], json!("built"), "{over}");
+        assert!(keep.is_file() && over["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("Before the timeline was replaced the project was written to")), "{over}");
         let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let p = &state["projects"]["Disk:Local Database:"][""]["Example Show 2026"];
         assert_eq!((p["timelines"].as_array().unwrap().len(), p["timelines"][0]["items"].as_array().unwrap().len()), (1, 7));
         assert_eq!(state["calls"].as_array().unwrap().iter().filter(|x| x[0] == json!("ImportMedia")).count(), 4);
+        // a clip that has gone from the timeline is found by reading it back
+        let mut state = state;
+        let items = state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["items"].as_array_mut().unwrap();
+        items.retain(|x| !s(x, "path").ends_with("RoomBC_ voice.wav"));
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let seen = go(&py, &dir, &look);
+        assert_eq!((seen["timeline"]["status"].as_str(), seen["timeline"]["read_back"]["wrong"][0].as_str()), (Some("not as asked"), Some("A2: RoomBC_ voice.wav is not at its place")), "{seen}");
+        // a timeline of that name with no mark of Wyvern's is somebody's own: left alone unless replacing is asked for
+        state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["markers"] = json!([]);
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mine = go(&py, &dir, &request_for(&dir, json!({})));
+        assert_eq!(mine["timeline"]["status"], json!("there already, and not built by Wyvern: left alone"), "{mine}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_build_cut_short_is_not_a_failure_and_is_built_again() {
+        // Resolve swallows the third call that lays clips, and never answers
+        let Some((py, dir, file)) = stand_in("cut", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "hang_after_appends": 2})) else { return };
+        let req = request_for(&dir, json!({}));
+        let err = ask(&py, &dir.join("work"), "t", &req, Duration::from_secs(4), Duration::from_secs(300), &|| false).unwrap_err();
+        assert!(err.downcast_ref::<NoAnswer>().is_some(), "{err}");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        // what was left: a timeline with the programme's picture and the camera on it and nothing else, carrying the mark that it was not finished
+        let t = &state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0];
+        assert_eq!((t["items"].as_array().unwrap().len(), t["markers"][0]["custom"].as_str()), (3, Some("wyvern:building")));
+        // Resolve answers again: the same request clears the wreck and builds the whole timeline
+        state.as_object_mut().unwrap().remove("hang_after_appends");
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let got = go(&py, &dir, &req);
+        assert_eq!((got["timeline"]["status"].as_str(), got["timeline"]["clips"].as_i64()), (Some("built"), Some(5)), "{got}");
+        assert!(got["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("A build of this timeline that had stopped half-way was cleared")), "{got}");
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let p = &state["projects"]["Disk:Local Database:"][""]["Example Show 2026"];
+        assert_eq!((p["timelines"].as_array().unwrap().len(), p["timelines"][0]["items"].as_array().unwrap().len()), (1, 7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_resolve_does_its_own_way_is_said() {
+        // a standard still of 9.6 s: the overlay's last piece runs on past its end, and that is said, not hidden.
+        // A Resolve that will not go to the Edit page: the switches do not take, and reading them back finds it.
+        let Some((py, dir, file)) = stand_in("own", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "still_frames": 240, "page": "deliver", "page_stuck": true, "no_marker_on_empty": true})) else { return };
+        let got = go(&py, &dir, &request_for(&dir, json!({})));
+        assert_eq!(got["timeline"]["status"], json!("built, but not all as asked"), "{got}");
+        assert_eq!(got["timeline"]["overhangs"], json!([{"name": "overlay.png", "track": "V3", "frames": 120}]));
+        assert_eq!(got["timeline"]["switches"]["not_as_asked"], json!(["Camera", "Overlay"]));
+        let notes: Vec<String> = got["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
+        assert!(notes.iter().any(|n| n.starts_with("1 still runs on past the end by up to 4.8 s")) && notes.iter().any(|n| n.starts_with("These tracks would not switch as asked: Camera, Overlay.")), "{notes:?}");
+        // a marker was refused while the timeline was empty: the mark that it is finished is there all the same
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let marks = state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["markers"].as_array().unwrap().clone();
+        assert!(marks.iter().any(|m| m["custom"] == json!("wyvern:built")) && !marks.iter().any(|m| m["custom"] == json!("wyvern:building")), "{marks:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_shown_is_said() {
+        let dir = std::env::temp_dir().join(format!("wyvern-shown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("voice.wav"), dir.join("programme.mp4"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"picture").unwrap();
+        let tl = json!({"media": [{"path": a.to_string_lossy()}, {"path": b.to_string_lossy()}, {"path": dir.join("gone.wav").to_string_lossy()}]});
+        let (first, changed) = shown(&tl, &Value::Null);
+        assert_eq!((first.as_object().unwrap().len(), changed.len()), (2, 0));
+        let (again, changed) = shown(&tl, &first);
+        assert_eq!((again == first, changed.len()), (true, 0));
+        // made again under its name: said this time, and every time after
+        std::fs::write(&a, b"another making").unwrap();
+        let (third, changed) = shown(&tl, &first);
+        assert_eq!((third == first, changed.clone()), (true, vec!["voice.wav".to_string()]));
+        assert_eq!(shown(&tl, &third).1, changed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_at_a_time() {
+        let mine = turn(Duration::from_secs(300), &|| false).unwrap();
+        let other = std::thread::spawn(|| turn(Duration::from_millis(400), &|| false).map(|_| ()).map_err(|e| e.to_string())).join().unwrap();
+        assert!(other.unwrap_err().starts_with("Wyvern is already talking to Resolve."));
+        drop(mine);
+        assert!(turn(Duration::from_secs(300), &|| false).is_ok());
+        assert_eq!((etime("03:56"), etime("01:02:03"), etime("2-00:00:05"), etime("soon")), (Some(236), Some(3723), Some(172805), None));
     }
 
     #[test]
@@ -329,7 +632,15 @@ mod tests {
         let template = dir.join("house style.drp");
         std::fs::write(&template, br#"{"fps": "25"}"#).unwrap();
         let export = dir.join("out/Example Show.drp");
-        let req = request_for(&dir, json!({"library": "server", "library_name": "showserver", "server": "10.0.0.20", "folder": "2026/Example Show", "template": template.to_string_lossy(), "export": export.to_string_lossy()}));
+        let mut req = request_for(&dir, json!({"library": "server", "library_name": "showserver", "server": "10.0.0.20", "folder": "2026/Example Show", "template": template.to_string_lossy(), "export": export.to_string_lossy()}));
+        // somebody's project is open: nothing is closed, switched or saved unless Wyvern has been told it may
+        let no = go(&py, &dir, &req);
+        assert!(s(&no, "error").starts_with("Resolve has the project 'Something else' open, and switching to the project server 'showserver' at 10.0.0.20 would close it. Nothing was changed."), "{no}");
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((state["current"].as_i64(), state["open"][2].as_str(), state["projects"]["Disk:Local Database:"][""]["Something else"]["saved"].as_i64()), (Some(0), Some("Something else"), Some(0)));
+        let same = go(&py, &dir, &request_for(&dir, json!({})));
+        assert!(s(&same, "error").starts_with("Resolve has the project 'Something else' open, and opening 'Example Show 2026' would close it."), "{same}");
+        req["take_over"] = json!(true);
         let got = go(&py, &dir, &req);
         assert_eq!(got["ok"], json!(true), "{got}");
         assert_eq!((got["library"]["DbType"].as_str(), got["library"]["IpAddress"].as_str(), got["project_was"].as_str(), got["exported"].as_str()), (Some("PostgreSQL"), Some("10.0.0.20"), Some("from a project file"), export.to_str()));
@@ -340,7 +651,7 @@ mod tests {
         assert_eq!(state["projects"]["Disk:Local Database:"][""]["Something else"]["saved"], json!(1));
         assert_eq!(state["projects"]["PostgreSQL:showserver:10.0.0.20"]["2026/Example Show"]["Example Show 2026"]["timelines"][0]["items"].as_array().unwrap().len(), 7);
         // a library Resolve has never been connected to is not guessed at
-        let lost = go(&py, &dir, &request_for(&dir, json!({"library": "server", "library_name": "elsewhere", "server": "10.9.9.9"})));
+        let lost = go(&py, &dir, &request_for(&dir, json!({"library": "server", "library_name": "elsewhere", "server": "10.9.9.9", "take_over": true})));
         assert_eq!(lost["ok"], json!(false));
         assert!(s(&lost, "error").starts_with("Resolve does not know the project server 'elsewhere' at 10.9.9.9."), "{lost}");
         let _ = std::fs::remove_dir_all(&dir);

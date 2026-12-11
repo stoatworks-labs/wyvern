@@ -36,6 +36,55 @@ pub fn place(src: &Path, dst: &Path) -> Result<&'static str> {
     Ok("copied")
 }
 
+/// Whether two files of one size hold the same thing, told from pieces taken along
+/// their length: enough to tell a sound file made again from the one before it.
+fn same_in_places(a: &Path, b: &Path, size: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    const PIECE: u64 = 64 * 1024;
+    let n = 24u64;
+    for k in 0..n {
+        let at = if size <= PIECE * n { k * PIECE } else { (size - PIECE) / (n - 1) * k };
+        if at >= size {
+            break;
+        }
+        let len = PIECE.min(size - at) as usize;
+        let (mut ba, mut bb) = (vec![0u8; len], vec![0u8; len]);
+        if fa.seek(SeekFrom::Start(at)).is_err() || fb.seek(SeekFrom::Start(at)).is_err() || fa.read_exact(&mut ba).is_err() || fb.read_exact(&mut bb).is_err() || ba != bb {
+            return false;
+        }
+    }
+    true
+}
+
+/// Put a copy of `src` in an editor's folder as `dst`, and never over a file that is
+/// there under that name and is not the same: Resolve, and any editing program that
+/// has a file open, goes on reading the copy it first took in whatever is done to the
+/// file behind it. A file that has been made again since goes in beside the one before
+/// it as `name r2`, `name r3`..., and the timelines point at the newest. Gives back
+/// where the file to use is, and which making of it that is (1: the first).
+pub fn place_new(src: &Path, dst: &Path) -> Result<(PathBuf, u32)> {
+    let sm = std::fs::metadata(src)?;
+    let when = |m: &std::fs::Metadata| filetime::FileTime::from_last_modification_time(m).unix_seconds();
+    let stem = dst.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let ext = dst.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let rev = |n: u32| if n < 2 { dst.to_path_buf() } else { dst.with_file_name(format!("{stem} r{n}{ext}")) };
+    let last = (1..100u32).rev().find(|n| rev(*n).is_file()).unwrap_or(0);
+    if last == 0 {
+        place(src, dst)?;
+        return Ok((dst.to_path_buf(), 1));
+    }
+    let there = rev(last);
+    // the same: the same size, and either put there after the source was last written, or the same wherever it is looked at
+    let same = std::fs::metadata(&there).map(|m| m.len() == sm.len() && (when(&m) + 1 >= when(&sm) || same_in_places(src, &there, sm.len()))).unwrap_or(false);
+    if same {
+        return Ok((there, last));
+    }
+    let next = rev(last + 1);
+    place(src, &next)?;
+    Ok((next, last + 1))
+}
+
 fn safe(v: &str) -> String {
     let t: String = v.chars().map(|ch| if "/\\:*?\"<>|".contains(ch) || ch.is_control() { '-' } else { ch }).collect();
     t.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches('.').trim().chars().take(90).collect()
@@ -300,12 +349,16 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             }
             jobs::progress(ctx, job.id, 0.05 + 0.6 * (n + 1) as f64 / todo.len() as f64, &format!("{}: patch clips", tl.name));
         }
-        // patches from an earlier run that are no longer wanted would only mislead
+        // patches from an earlier run that are no longer wanted would only mislead: set aside, not thrown away
+        // (a project that used one can be pointed at it again)
         if let Ok(rd) = std::fs::read_dir(dir.join("6 SLIDE PATCHES")) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.contains(" slidefix ") && name.ends_with(".mp4") && !todo.iter().any(|p| p.name == name) {
-                    let _ = std::fs::remove_file(e.path());
+                if e.path().is_file() && name.contains(" slidefix ") && name.ends_with(".mp4") && !todo.iter().any(|p| p.name == name) {
+                    let aside = dir.join("6 SLIDE PATCHES").join("no longer used");
+                    if std::fs::create_dir_all(&aside).is_ok() && std::fs::rename(e.path(), aside.join(&name)).is_ok() {
+                        extra.push(format!("The patch clip {name} is no longer wanted and is in \"6 SLIDE PATCHES/no longer used\"."));
+                    }
                 }
             }
         }
@@ -327,8 +380,14 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                     continue;
                 }
                 let dst = dir.join(m.folder).join(&m.name);
-                match place(&m.path, &dst) {
-                    Ok(_) => tl.media[k].path = dst,
+                match place_new(&m.path, &dst) {
+                    Ok((at, making)) => {
+                        if making > 1 {
+                            extra.push(format!("{} has been made again since this folder was first made. The one to use is \"{}\", and the timelines point at it. What was made before is still here under its own name: a project that has it open goes on reading it.",
+                                               m.name, at.file_name().unwrap_or_default().to_string_lossy()));
+                        }
+                        tl.media[k].path = at;
+                    }
                     Err(e) => extra.push(format!("{} could not be put in the folder ({e}): the timelines point at it where it is.", m.name)),
                 }
                 jobs::progress(ctx, job.id, 0.65 + 0.3 * (k + 1) as f64 / n as f64, &format!("{}: files", tl.name));
@@ -605,6 +664,33 @@ pub fn status_sheet(c: &Connection, show_id: i64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_made_again_gets_a_new_name() {
+        let dir = std::env::temp_dir().join(format!("wyvern-placenew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("made")).unwrap();
+        let (src, dst) = (dir.join("made/RoomA voice.wav"), dir.join("folder/3 VOICE/RoomA voice.wav"));
+        let old = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        std::fs::write(&src, vec![1u8; 300_000]).unwrap();
+        filetime::set_file_mtime(&src, old).unwrap();
+        assert_eq!(place_new(&src, &dst).unwrap(), (dst.clone(), 1));
+        // nothing changed: the same file, however often it is asked for
+        assert_eq!(place_new(&src, &dst).unwrap(), (dst.clone(), 1));
+        // made again, the same length: it goes in beside the first, which is not touched
+        std::fs::write(&src, vec![2u8; 300_000]).unwrap();
+        let r2 = dir.join("folder/3 VOICE/RoomA voice r2.wav");
+        assert_eq!(place_new(&src, &dst).unwrap(), (r2.clone(), 2));
+        assert_eq!((std::fs::read(&dst).unwrap()[0], std::fs::read(&r2).unwrap()[0]), (1, 2));
+        assert_eq!(place_new(&src, &dst).unwrap(), (r2.clone(), 2));
+        // the source is newer than the copy but holds the same thing (a disk copied without its times): no new making
+        filetime::set_file_mtime(&r2, old).unwrap();
+        assert_eq!(place_new(&src, &dst).unwrap(), (r2.clone(), 2));
+        // and once more, a different length this time
+        std::fs::write(&src, vec![3u8; 200_000]).unwrap();
+        assert_eq!(place_new(&src, &dst).unwrap(), (dir.join("folder/3 VOICE/RoomA voice r3.wav"), 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn columns_are_lettered() {

@@ -43,7 +43,12 @@ pub fn defaults() -> Value {
         // to), the project, the folder of the library it is in, a project file to start a
         // new project from, one to write afterwards, and the Python to run the link with
         "resolve": {"library": "current", "library_name": "", "server": "", "project": "", "folder": "", "cloud_media": "", "cloud_collab": false, "cloud_sync": "none",
-                    "template": "", "export": "", "python": "", "replace": false},
+                    "template": "", "export": "", "python": "", "replace": false,
+                    // take_over: Wyvern may save and close the project Resolve has open to open its own, or to
+                    // switch library; source: "folders" points Resolve at the editor's folders where they have
+                    // been made, "storage" always at the recordings where they are filed
+                    // limit_min: how long Resolve is given to build one timeline before Wyvern stops waiting
+                    "take_over": false, "source": "folders", "limit_min": 30},
     })
 }
 

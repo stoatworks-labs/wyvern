@@ -39,6 +39,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/backup", post(backup_queue))
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
+        .route("/api/sessions/{id}/resolve/check", post(resolve_check))
         .route("/api/outputs/{id}/text", get(output_text))
         .route("/api/shows/{id}/reports", get(reports_list).post(reports_make))
         .route("/api/shows/{id}/reports/outline", post(reports_outline))
@@ -542,6 +543,17 @@ async fn backup_queue(State(c): S, Path(id): Path<i64>) -> R {
 }
 
 /// Ask Resolve what it is and what it has open. Changes nothing in Resolve.
+/// Read one session's timeline back from Resolve against what would be asked for.
+async fn resolve_check(State(c): S, Path(id): Path<i64>) -> R {
+    let (show, session) = {
+        let conn = c.db();
+        let session = db::must(&conn, "SELECT * FROM sessions WHERE id=?", &[json!(id)], "session")?;
+        (db::must(&conn, "SELECT * FROM shows WHERE id=?", &[session["show_id"].clone()], "show")?, session)
+    };
+    let ctx = c.clone();
+    Ok(Json(tokio::task::spawn_blocking(move || resolve::check(&ctx, &show, &session)).await??))
+}
+
 async fn resolve_status(State(c): S, Path(id): Path<i64>) -> R {
     let show = db::must(&c.db(), "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
     let ctx = c.clone();

@@ -64,6 +64,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/snapshot/{asset}/{name}", get(snapshot))
         .merge(crate::deckapi::routes())
+        .merge(crate::colourapi::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }
@@ -156,7 +157,7 @@ fn after_change(conn: &rusqlite::Connection, table: &str, show_id: Option<i64>) 
 
 async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<Value>) -> R {
     let t = db::table(&table)?;
-    if matches!(table.as_str(), "offloads" | "intakes" | "decks") {
+    if matches!(table.as_str(), "offloads" | "intakes" | "decks" | "luts") {
         return Err(anyhow!("{table} are started from their own page").into());
     }
     let conn = c.db();
@@ -212,6 +213,15 @@ async fn t_delete(State(c): S, Path((table, id)): Path<(String, i64)>) -> R {
     };
     if let Some(why) = blocked {
         return Err(anyhow!(why).into());
+    }
+    if table == "luts" {
+        let users = crate::colourapi::lut_users(&conn, id)?;
+        if !users.is_empty() {
+            return Err(anyhow!("this LUT is used by the transcode preset \"{}\"", users.join("\", \"")).into());
+        }
+        if let Some(f) = row.as_ref().map(|r| s(r, "file_name")).filter(|f| !f.is_empty() && !f.contains(['/', '\\'])) {
+            let _ = std::fs::remove_file(crate::convert::luts_dir(&c).join(f));
+        }
     }
     db::exec(&conn, &format!("DELETE FROM {} WHERE id=?", t.name), &[json!(id)])?;
     if table != "shows" {
@@ -437,6 +447,16 @@ async fn assets_update(State(c): S, Json(body): Json<Value>) -> R {
             if placed {
                 db::exec(&conn, "UPDATE assets SET sort_status='manual', sort_note='placed by hand' WHERE id=?", &[json!(id)])?;
             }
+            // The colour space, set by hand over whatever was found; empty hands it back.
+            if let Some(v) = body.get("colour_space") {
+                let space = v.as_str().unwrap_or("").to_string();
+                if !space.is_empty() && space != "pq" && crate::colour::space(&space).is_none() {
+                    return Err(anyhow!("{space} is not a colour space").into());
+                }
+                db::exec(&conn, "UPDATE assets SET colour_space=? WHERE id=? AND kind='video'", &[if space.is_empty() { Value::Null } else { json!(space) }, json!(id)])?;
+                // which answers "looks like log", and changes what it is compared with
+                crate::colourscan::rejudge(&conn, id)?;
+            }
             match body["status"].as_str() {
                 Some("excluded") => {
                     db::exec(&conn, "UPDATE assets SET status='excluded' WHERE id=? AND status IN ('scanned','duplicate','failed')", &[json!(id)])?;
@@ -474,6 +494,12 @@ async fn assets_action(State(c): S, Json(body): Json<Value>) -> R {
                     continue;
                 }
                 jobs::enqueue(&conn, "inspect", show_id, Some(id), None, None, &name)?;
+            }
+            "colour" => {
+                if s(&a, "kind") != "video" || matches!(s(&a, "status").as_str(), "duplicate" | "excluded") {
+                    continue;
+                }
+                jobs::enqueue(&conn, "colour", show_id, Some(id), None, None, &name)?;
             }
             "transcode" => {
                 let pid = i(&body, "preset_id").ok_or_else(|| anyhow!("choose a preset"))?;

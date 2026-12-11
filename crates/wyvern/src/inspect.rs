@@ -55,10 +55,86 @@ pub const CHECKS: &[Check] = &[
     Check { id: "dead_channel", group: "Audio", name: "Dead channel", help: "One channel silent while another carries sound.", on: true, params: &[p("dead_db", "Dead below, dB RMS", -80.0), p("live_db", "Live above, dB RMS", -60.0)] },
     Check { id: "loudness", group: "Audio", name: "Loudness out of range", help: "Integrated loudness of the whole file, EBU R128.", on: true, params: &[p("min_lufs", "Quietest allowed, LUFS", -35.0), p("max_lufs", "Loudest allowed, LUFS", -10.0)] },
     Check { id: "slot_coverage", group: "Schedule", name: "Does not cover its session", help: "The recording starts after, or ends before, the session it is filed under.", on: true, params: &[p("min_percent", "Least of the slot covered, %", 95.0)] },
+    Check { id: "colour_range", group: "Colour", name: "Levels do not match the range", help: "A picture that sits below video black, or far above video white, though it is flagged video range; or one flagged full range that never leaves video range. Measured from frames sampled through the file.", on: true, params: &[p("deep_percent", "Picture well below black, %", 0.5)] },
+    Check { id: "colour_tags", group: "Colour", name: "Colour flags look wrong", help: "Flags that contradict each other or the picture: an SD matrix on an HD picture, an HDR transfer without BT.2020 primaries or in 8 bits.", on: true, params: &[] },
+    Check { id: "colour_mismatch", group: "Colour", name: "Colour differs from the rest", help: "Pixel format, range, matrix or colour space is not what most recordings of this type in the show use.", on: true, params: &[] },
+    Check { id: "colour_log", group: "Colour", name: "Looks like log, not flagged", help: "A camera recording whose blacks are lifted and whose colour is thin, with nothing in the file to say it is log.", on: true, params: &[] },
+    Check { id: "colour_depth", group: "Colour", name: "Fewer bits than the file has", help: "A 10-bit or deeper file whose picture only uses 8 bits' worth of values. Found when the recorder kept the picture exactly (uncompressed or lossless); a lossy codec smears the evidence.", on: true, params: &[] },
+    Check { id: "colour_untagged", group: "Colour", name: "Colour not stated", help: "The file carries no colour flags at all. Common and usually harmless; players then guess from the picture size.", on: false, params: &[] },
 ];
 
 const VIDEO_CHECKS: &[&str] = &["decode_errors", "black", "flat_colour", "region_dropout", "flicker", "stutter", "freeze"];
 const AUDIO_CHECKS: &[&str] = &["audio_dropout", "audio_silence", "audio_clipping", "dead_channel", "loudness"];
+
+/// How much of a video-range picture may sit well below black, from a show's settings.
+pub fn colour_opts(checks: &Value) -> f64 {
+    Cfg(checks.clone()).p("colour_range", "deep_percent")
+}
+
+fn fixed(v: &str) -> &'static str {
+    match v {
+        "high" => "high",
+        "medium" => "medium",
+        _ => "low",
+    }
+}
+
+/// What a colour investigation found, as (check, confidence, note).
+fn colour_findings(colour: &Value) -> Vec<(&'static str, &'static str, String)> {
+    colour["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| CHECKS.iter().find(|c| c.id == s(f, "check")).map(|c| (c.id, fixed(&s(f, "conf")), s(f, "note"))))
+        .collect()
+}
+
+/// Drop what checks the show has turned off found, so that a recording's colour notes
+/// and its inspection events agree.
+pub fn only_enabled(checks: &Value, colour: &mut Value) {
+    let cfg = Cfg(checks.clone());
+    if let Some(f) = colour["findings"].as_array_mut() {
+        f.retain(|x| cfg.on(&s(x, "check")));
+    }
+}
+
+/// After a colour investigation run on its own: replace the colour findings of a
+/// recording that has been inspected, and settle its verdict again.
+pub fn apply_colour(c: &rusqlite::Connection, asset_id: i64, checks: &Value, colour: &Value) -> Result<()> {
+    let a = db::must(c, "SELECT verdict, inspect_summary, inspected_at FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+    if s(&a, "inspected_at").is_empty() || s(&a, "verdict") == "ERROR" {
+        return Ok(());
+    }
+    let cfg = Cfg(checks.clone());
+    db::exec(c, "DELETE FROM events WHERE asset_id=? AND check_id LIKE 'colour!_%' ESCAPE '!'", &[json!(asset_id)])?;
+    for (check, conf, note) in colour_findings(colour) {
+        if cfg.on(check) {
+            db::exec(
+                c,
+                "INSERT INTO events (asset_id, check_id, start, end, confidence, detail) VALUES (?,?,0,0,?,?)",
+                &[json!(asset_id), json!(check), json!(conf), json!({"file_level": true, "note": note})],
+            )?;
+        }
+    }
+    let rows = db::q(c, "SELECT check_id, confidence FROM events WHERE asset_id=?", &[json!(asset_id)])?;
+    let verdict = if rows.iter().any(|r| s(r, "confidence") != "low") {
+        "ISSUES"
+    } else if !rows.is_empty() {
+        "CHECK"
+    } else {
+        "CLEAN"
+    };
+    let mut counts = Map::new();
+    for r in &rows {
+        let k = s(r, "check_id");
+        let n = counts.get(&k).and_then(|x| x.as_i64()).unwrap_or(0);
+        counts.insert(k, json!(n + 1));
+    }
+    let mut summary = a["inspect_summary"].as_object().cloned().unwrap_or_default();
+    summary.insert("counts".into(), Value::Object(counts));
+    db::exec(c, "UPDATE assets SET verdict=?, inspect_summary=? WHERE id=?", &[json!(verdict), Value::Object(summary), json!(asset_id)])?;
+    Ok(())
+}
 
 pub fn catalogue() -> Value {
     Value::Array(
@@ -673,6 +749,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     let mut notes: Vec<String> = Vec::new();
     let mut summary = Map::new();
     let mut error: Option<String> = None;
+    let mut colour: Option<Value> = None;
 
     match probe::ffprobe(&path) {
         Err(e) => error = Some(format!("unreadable: {e}")),
@@ -700,6 +777,19 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
 
             // container and schedule
             let fl = |d: Value| -> Value { let mut d = d; d["file_level"] = json!(true); d };
+            if has_video && error.is_none() {
+                jobs::progress(ctx, job.id, 0.88, "measuring the colour");
+                match crate::colourscan::investigate(ctx, &asset, &path, &content, cfg.p("colour_range", "deep_percent")) {
+                    Ok(mut col) => {
+                        only_enabled(&cfg.0, &mut col);
+                        for (check, conf, note) in colour_findings(&col) {
+                            events.push(ev(check, 0.0, 0.0, conf, fl(json!({"note": note}))));
+                        }
+                        colour = Some(col);
+                    }
+                    Err(e) => notes.push(format!("the colour could not be measured: {e}")),
+                }
+            }
             if has_video && astream.is_none() && content != "slides" {
                 events.push(ev("missing_audio", 0.0, 0.0, "medium", fl(json!({}))));
             }
@@ -819,5 +909,8 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         "UPDATE assets SET verdict=?, inspect_summary=?, inspected_at=? WHERE id=?",
         &[json!(verdict), Value::Object(summary), json!(db::now()), json!(asset_id)],
     )?;
+    if let Some(col) = colour {
+        db::exec(&c, "UPDATE assets SET colour=? WHERE id=?", &[col, json!(asset_id)])?;
+    }
     Ok(())
 }

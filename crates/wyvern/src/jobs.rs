@@ -3,7 +3,7 @@
 //! "cpu" workers, so a long transcode never holds up getting footage off a card.
 
 use crate::db::{self, i, s};
-use crate::{deckcheck, deckmedia, decks, inspect, probe, scheme, sort, storage, transcode, Ctx};
+use crate::{colourscan, deckcheck, deckmedia, decks, inspect, probe, scheme, sort, storage, transcode, Ctx};
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -44,9 +44,11 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 4] = [
+    let pools: [(&'static [&'static str], usize); 5] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
+        // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
+        (&["colour"], 1),
         // Decks are small and wanted quickly: they never queue behind footage.
         (&["intake", "deck_deliver", "deck_web"], 2),
         (&["deck_inspect", "deck_optimise", "deck_convert"], 2),
@@ -93,6 +95,7 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "refile" => storage::refile(&ctx, &job),
             "inspect" => inspect::run(&ctx, &job),
             "transcode" => transcode::run(&ctx, &job),
+            "colour" => colourscan::run(&ctx, &job),
             "intake" => decks::scan_intake(&ctx, &job),
             "deck_inspect" => deckcheck::run(&ctx, &job),
             "deck_optimise" => deckmedia::optimise(&ctx, &job),
@@ -182,12 +185,17 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
         let mut kind = probe::kind_of(&name);
         let mut sum = None;
         let mut err = None;
+        let mut colour = None;
         if kind != "other" {
             match probe::ffprobe(path) {
                 Ok(raw) => {
                     let sm = probe::summarise(&raw, mtime, &time_source);
                     if sm.kind != "other" {
                         kind = sm.kind;
+                    }
+                    if sm.kind == "video" {
+                        // what the file and the camera say; the picture is measured later
+                        colour = colourscan::describe(&raw, colourscan::camera_beside(path));
                     }
                     sum = Some(sm);
                 }
@@ -206,8 +214,8 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
         let id = db::insert(
             &c,
             "INSERT INTO assets (show_id, offload_id, source_path, rel_path, file_name, size, mtime, kind, probe, duration,
-               width, height, fps, vcodec, acodec, channels, timecode, rec_start, rec_end, status, duplicate_of, error, created_at)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               width, height, fps, vcodec, acodec, channels, timecode, rec_start, rec_end, status, duplicate_of, error, created_at, colour)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &[
                 json!(job.show_id), json!(off_id), json!(srcs), json!(rel), json!(name), json!(md.len()), json!(mtime),
                 json!(kind), z.map(|x| x.kept.clone()).unwrap_or(Value::Null), json!(z.and_then(|x| x.duration)),
@@ -216,6 +224,7 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
                 json!(z.and_then(|x| x.channels)), json!(z.and_then(|x| x.timecode.clone())),
                 json!(z.and_then(|x| x.rec_start.clone())), json!(z.and_then(|x| x.rec_end.clone())),
                 json!(if dup.is_some() { "duplicate" } else { "scanned" }), json!(dup), json!(err), json!(db::now()),
+                colour.unwrap_or(Value::Null),
             ],
         )?;
         if err.is_some() {

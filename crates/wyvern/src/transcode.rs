@@ -3,7 +3,7 @@
 
 use crate::db::{self, i, s};
 use crate::jobs::{self, Job};
-use crate::{scheme, storage, Ctx};
+use crate::{convert, scheme, storage, Ctx};
 use anyhow::{anyhow, bail, Result};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read};
@@ -50,7 +50,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             &[json!(asset_id), json!(preset_id), json!(status), json!(out), json!(err), json!(db::now())],
         );
     };
-    let res = (|| -> Result<String> {
+    let res = (|| -> Result<(String, Option<String>)> {
         let (asset, preset, src, out) = {
             let c = ctx.db();
             let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
@@ -72,12 +72,26 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         };
         let _ = storage::root_of;
         set("running", None, None);
+        // What the preset wants done about colour, as filters ahead of its own.
+        let mut args = split_args(&s(&preset, "args"));
+        let (mut cwd, mut note) = (None, None);
+        if s(&asset, "kind") == "video" && !args.iter().any(|a| a == "-vn") {
+            if let Some(plan) = convert::plan(ctx, &asset, &src, &preset["colour"])? {
+                args = convert::merge_args(args, &plan.vf)?;
+                cwd = plan.cwd;
+                note = Some(plan.note);
+            }
+        }
         std::fs::create_dir_all(out.parent().unwrap())?;
         let tmp = out.with_file_name(format!(".{}.part.{}", out.file_stem().unwrap_or_default().to_string_lossy(), s(&preset, "ext").trim_start_matches('.')));
-        let mut child = crate::tool_cmd("ffmpeg")?
+        let mut cmd = crate::tool_cmd("ffmpeg")?;
+        if let Some(dir) = &cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
             .arg(&src)
-            .args(split_args(&s(&preset, "args")))
+            .args(args)
             .args(["-progress", "pipe:1", "-nostats"])
             .arg(&tmp)
             .stdout(Stdio::piped())
@@ -111,11 +125,12 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         }
         std::fs::rename(&tmp, &out)?;
         let _ = i(&asset, "id");
-        Ok(out.to_string_lossy().to_string())
+        Ok((out.to_string_lossy().to_string(), note))
     })();
     match res {
-        Ok(out) => {
+        Ok((out, note)) => {
             set("done", Some(&out), None);
+            let _ = db::exec(&ctx.db(), "UPDATE transcodes SET note=? WHERE asset_id=? AND preset_id=?", &[json!(note), json!(asset_id), json!(preset_id)]);
             Ok(())
         }
         Err(e) => {

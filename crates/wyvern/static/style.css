@@ -30,7 +30,8 @@ button, .btn { font: inherit; color: var(--text); background: var(--panel2); bor
 button:hover { border-color: #4a5160; }
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 button.danger { color: var(--bad); }
-button.small { padding: 2px 8px; font-size: 12px; }
+button.small, .btn.small { padding: 2px 8px; font-size: 12px; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 button:disabled { opacity: .45; cursor: default; }
 input, select, textarea { font: inherit; color: var(--text); background: #101216; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; min-width: 0; }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }

@@ -109,7 +109,7 @@ function closeDrawer() { $('drawer').hidden = true; S.rec.open = null; S.deck.op
 // ------------------------------------------------------------------ routing
 const NAV = [
   ['Show', [['overview', 'Overview'], ['schedule', 'Spaces & schedule'], ['import', 'Import CSV'], ['storage', 'Storage'], ['activity', 'Activity']]],
-  ['Recording', [['offload', 'Offload'], ['recordings', 'Recordings'], ['checks', 'Checks'], ['scheme', 'Storage scheme'], ['transcode', 'Transcode']]],
+  ['Recording', [['offload', 'Offload'], ['recordings', 'Recordings'], ['checks', 'Checks'], ['colour', 'Colour'], ['scheme', 'Storage scheme'], ['transcode', 'Transcode']]],
   ['Presentation', [['intake', 'Intake'], ['decks', 'Decks'], ['deckchecks', 'Deck checks'], ['fonts', 'Fonts'], ['delivery', 'Delivery']]],
   ['Signage', [['-', 'Not built yet']]],
 ];
@@ -426,13 +426,23 @@ PAGES.offload = async () => {
 };
 
 // ------------------------------------------------------------------ recordings
-const FILTERS = [['all', 'All'], ['unsorted', 'Unsorted'], ['nosession', 'No session'], ['waiting', 'Waiting to copy'], ['notsafe', 'Not safe yet'], ['failed', 'Failed copies'], ['misfiled', 'To refile'], ['issues', 'Issues'], ['check', 'To check'], ['unchecked', 'Not inspected'], ['dupes', 'Duplicates & excluded']];
+const FILTERS = [['all', 'All'], ['unsorted', 'Unsorted'], ['nosession', 'No session'], ['waiting', 'Waiting to copy'], ['notsafe', 'Not safe yet'], ['failed', 'Failed copies'], ['misfiled', 'To refile'], ['issues', 'Issues'], ['check', 'To check'], ['unchecked', 'Not inspected'], ['log', 'Log or HDR colour'], ['colour', 'Colour findings'], ['dupes', 'Duplicates & excluded']];
 const live = (a) => a.status !== 'duplicate' && a.status !== 'excluded';
+// ---- colour: what a recording is in, in words
+let CAT = null;
+const colourCat = async () => CAT || (CAT = await get('/api/colour/catalogue'));
+const MATRIX = { bt709: 'BT.709', bt601: 'BT.601', bt2020: 'BT.2020', rgb: 'RGB', smpte240m: 'SMPTE 240M', fcc: 'FCC' };
+const spaceOf = (a) => a.colour_space || (a.colour || {}).space || '';
+const isDisplay = (a) => ['rec709', 'srgb', ''].includes(spaceOf(a));
+const spaceLabel = (a) => a.colour_space ? ((CAT && CAT.spaces.find((s) => s.id === a.colour_space)) || { name: a.colour_space === 'pq' ? 'PQ (HDR10)' : a.colour_space }).name : (a.colour || {}).label || '';
+const pixWords = (c) => c.model === 'rgb' ? `RGB ${c.bits}-bit` : c.model === 'yuv' ? `${c.sub} ${c.bits}-bit` : `${c.pix_fmt}`;
+const colourFindings = (a) => (a.colour || {}).findings || [];
 const FILTER_FN = {
   all: live, unsorted: (a) => live(a) && a.sort_status === 'unsorted', nosession: (a) => live(a) && !a.session_id && a.kind !== 'other',
   waiting: (a) => a.status === 'scanned', notsafe: (a) => live(a) && !a.safe, failed: (a) => a.status === 'failed', misfiled: (a) => live(a) && a.misfiled > 0,
   issues: (a) => live(a) && (a.verdict === 'ISSUES' || a.verdict === 'ERROR'), check: (a) => live(a) && a.verdict === 'CHECK',
   unchecked: (a) => live(a) && a.kind !== 'other' && !a.verdict, dupes: (a) => !live(a),
+  log: (a) => live(a) && a.kind === 'video' && !isDisplay(a), colour: (a) => live(a) && colourFindings(a).length > 0,
 };
 const verdictBadge = (a) => a.verdict ? badge({ ISSUES: 'issues', CHECK: 'check', CLEAN: 'clean', ERROR: 'unreadable' }[a.verdict], { ISSUES: 'bad', CHECK: 'warn', CLEAN: 'good', ERROR: 'bad' }[a.verdict]) : a.kind === 'other' ? '' : h('span', { class: 'dimtext' }, '—');
 const copyBadge = (a, want) => a.status === 'duplicate' ? badge('duplicate') : a.status === 'excluded' ? badge('excluded') : a.status === 'failed' ? badge('failed', 'bad') : a.status === 'copying' ? badge('copying…', 'info')
@@ -440,7 +450,7 @@ const copyBadge = (a, want) => a.status === 'duplicate' ? badge('duplicate') : a
 const sessionLabel = (s) => `${s.date || ''} ${s.start_time || ''} ${spaceName(s.space_id)}: ${s.title}`.trim();
 PAGES.recordings = async () => {
   const id = S.show.id, R = S.rec;
-  const [assets, sum, presets, offloads] = await Promise.all([get(`/api/shows/${id}/assets`), get(`/api/shows/${id}/summary`), get('/api/t/transcode_presets?show_id=' + id), get('/api/t/offloads?show_id=' + id)]);
+  const [assets, sum, presets, offloads, cat] = await Promise.all([get(`/api/shows/${id}/assets`), get(`/api/shows/${id}/summary`), get('/api/t/transcode_presets?show_id=' + id), get('/api/t/offloads?show_id=' + id), colourCat()]);
   const want = sum.standard.copies;
   const q = R.q.toLowerCase();
   const sessTitle = Object.fromEntries(S.sessions.map((s) => [s.id, s]));
@@ -462,7 +472,8 @@ PAGES.recordings = async () => {
     bulkSel('Set session…', [[null, 'No session'], ...sessOpts], (v) => update({ session_id: v })),
     h('button', { onclick: () => update({ auto: true }, 'Sorted automatically') }, 'Auto-sort again'),
     h('span', { class: 'grow' }),
-    h('button', { onclick: () => act('copy') }, 'Offload'), h('button', { onclick: () => act('inspect') }, 'Inspect'),
+    spacePick('Set colour…', cat, (v) => update({ colour_space: v }, v ? 'Colour space set by hand' : 'Colour space as found')),
+    h('button', { onclick: () => act('copy') }, 'Offload'), h('button', { onclick: () => act('inspect') }, 'Inspect'), h('button', { title: 'Measure the colour of the selected recordings without a full inspection', onclick: () => act('colour') }, 'Measure colour'),
     bulkSel('Transcode…', presets.filter((p) => p.enabled).map((p) => [p.id, p.name]), (v) => act('transcode', { preset_id: v })),
     selAssets.some((a) => a.misfiled) ? h('button', { onclick: () => act('refile') }, 'Refile') : null,
     R.filter === 'dupes' ? h('button', { onclick: () => update({ status: 'scanned' }, 'Brought back') }, 'Include') : h('button', { class: 'danger', onclick: () => update({ status: 'excluded' }, 'Excluded (only files not yet copied)') }, 'Exclude'),
@@ -475,7 +486,9 @@ PAGES.recordings = async () => {
       h('td', {}, cb),
       h('td', {}, a.file_name, h('div', { class: 'sub mono' }, a.dest_rel || ''), a.misfiled ? badge('filed elsewhere: refile', 'warn') : null),
       h('td', { class: 'mono' }, a.rec_start ? a.rec_start.slice(0, 10) : '', h('div', { class: 'sub' }, a.rec_start ? a.rec_start.slice(11, 16) + '–' + (a.rec_end || '').slice(11, 16) + ' · ' + dur(a.duration) : bytes(a.size))),
-      h('td', {}, a.kind === 'video' ? `${a.width}×${a.height} ${a.fps || ''}` : a.kind === 'audio' ? `${a.channels || '?'} ch audio` : 'file', h('div', { class: 'sub' }, [a.vcodec, a.acodec].filter(Boolean).join(' / '))),
+      h('td', {}, a.kind === 'video' ? `${a.width}×${a.height} ${a.fps || ''}` : a.kind === 'audio' ? `${a.channels || '?'} ch audio` : 'file', h('div', { class: 'sub' }, [a.vcodec, a.acodec].filter(Boolean).join(' / ')),
+        a.colour ? h('div', { class: 'sub', title: a.colour_space ? 'colour space set by hand' : a.colour.space_why }, [spaceLabel(a), pixWords(a.colour), a.colour.range === 'full' ? 'full range' : null].filter(Boolean).join(' · '),
+          isDisplay(a) ? null : [' ', badge(a.colour_space ? 'set' : 'log/HDR', 'info')], colourFindings(a).length ? [' ', badge(colourFindings(a).length + ' colour', 'warn')] : null) : null),
       h('td', {}, spaceName(a.space_id) || badge('?', 'warn')), h('td', {}, typeCode(a.type_id) || badge('?', 'warn')),
       h('td', {}, s ? [s.title, h('div', { class: 'sub' }, `${s.start_time || ''}–${s.end_time || ''} ${s.speakers || ''}`)] : a.kind === 'other' ? '' : h('span', { class: 'dimtext' }, 'none')),
       h('td', { title: a.sort_note || '' }, badge(a.sort_status, a.sort_status === 'unsorted' ? 'warn' : a.sort_status === 'manual' ? 'info' : '')),
@@ -493,6 +506,49 @@ PAGES.recordings = async () => {
     shown.length > 600 ? h('p', { class: 'dimtext' }, 'Showing the first 600. Narrow the filters to see the rest.') : null,
   ];
 };
+// A select of colour spaces by maker; `done` gets the id, or '' for "as found".
+function spacePick(blank, cat, done, value) {
+  const groups = [...new Set(cat.spaces.map((s) => s.group))];
+  // With no `value` this is a menu of things to do: its first line is only a title.
+  const menu = value === undefined;
+  const el = h('select', { onchange: () => { if (el.value !== '-') done(el.value); } },
+    menu ? h('option', { value: '-' }, blank) : null,
+    h('option', { value: '' }, menu ? 'As found in the file' : blank),
+    groups.map((g) => h('optgroup', { label: g }, cat.spaces.filter((s) => s.group === g).map((s) => h('option', { value: s.id }, s.name)))),
+    h('optgroup', { label: 'HDR' }, h('option', { value: 'pq' }, 'PQ (HDR10): cannot be transformed here')));
+  el.value = menu ? '-' : value || '';
+  return el;
+}
+const pct = (v) => (v * 100 >= 0.05 ? (v * 100).toFixed(1) : v > 0 ? '<0.1' : '0') + '%';
+// The Colour section of a recording's drawer.
+function colourSection(a, cat, one, act) {
+  const c = a.colour;
+  if (a.kind !== 'video') return null;
+  if (!c) return [h('div', { class: 'row spread' }, h('h2', {}, 'Colour'), h('button', { class: 'small', onclick: () => act('colour') }, 'Measure')), h('div', { class: 'dimtext' }, 'Not looked at yet.')];
+  const f = c.flags || {}, l = c.levels, cam = c.camera;
+  const flags = [f.range && 'range ' + f.range, f.matrix && 'matrix ' + f.matrix, f.transfer && 'transfer ' + f.transfer, f.primaries && 'primaries ' + f.primaries].filter(Boolean).join(' · ') || 'none in the file';
+  const rows = [
+    ['Colour space', h('div', {}, spacePick('As found: ' + c.label, cat, (v) => one({ colour_space: v }, v ? 'Colour space set by hand' : 'Colour space as found'), a.colour_space || ''),
+      h('div', { class: 'sub' }, a.colour_space ? `Set by hand. Found: ${c.label} (${c.space_why}).` : c.space_why))],
+    ['Picture', `${c.model === 'rgb' ? 'RGB' : c.model === 'yuv' ? 'YUV ' + c.sub : c.model} ${c.bits}-bit (${c.pix_fmt})`],
+    c.model === 'rgb' ? null : ['Matrix', `${MATRIX[c.matrix] || c.matrix} (${c.matrix_why})`],
+    ['Range', `${c.range === 'full' ? 'full' : 'video'} (${c.range_why})`],
+    ['Flags', flags],
+    cam ? ['Camera', [cam.make, cam.model, cam.gamma && 'gamma ' + cam.gamma, cam.gamut && 'gamut ' + cam.gamut].filter(Boolean).join(' · ') + (cam.from ? ` (${cam.from})` : '')] : null,
+    c.hdr ? ['HDR', Object.entries(c.hdr).map(([k, v]) => k.replace(/_/g, ' ') + ' ' + v).join(' · ')] : null,
+    l ? ['Levels', h('div', {}, `${c.model === 'yuv' ? 'luma' : 'RGB'} ${l.y.min}–${l.y.max} of 1023; middle 98% ${l.y.p01}–${l.y.p99}, median ${l.y.p50}`,
+      c.model === 'yuv' ? h('div', { class: 'sub' }, `chroma ${l.c.min}–${l.c.max}; ${pct(l.below_black)} below video black, ${pct(l.above_white)} above video white`) : null,
+      h('div', { class: 'sub' }, `${l.frames} frame(s) sampled` + (l.depth_used < l.bits ? `; only ${l.depth_used} of ${l.bits} bits used` : '')))] : null,
+    c.levels_error ? ['Levels', 'not measured: ' + c.levels_error] : null,
+  ].filter(Boolean);
+  return [
+    h('div', { class: 'row spread' }, h('h2', {}, 'Colour'), h('div', { class: 'row' }, isDisplay(a) ? null : badge(spaceOf(a) === 'pq' ? 'HDR' : 'needs a transform', 'info'), h('button', { class: 'small', onclick: () => act('colour') }, l ? 'Measure again' : 'Measure'))),
+    h('div', { class: 'kv' }, rows.flatMap(([k, v]) => [h('span', {}, k), h('span', {}, v)])),
+    (c.findings || []).map((x) => h('div', { class: 'note ' + (x.conf === 'low' ? 'info' : 'bad') }, x.note)),
+    !isDisplay(a) && cat.spaces.some((s) => s.id === spaceOf(a)) ? h('div', { class: 'sub', style: 'margin-top:6px' }, 'This is not a finished picture: a transcode preset with an ACES transform turns it into one. ',
+      h('a', { href: `/api/colour/lut?from=${spaceOf(a)}&to=aces_rec709` }, 'Download a LUT to Rec.709'), ' to use it elsewhere.') : null,
+  ];
+}
 const DESCRIBE = (e) => {
   const d = e.detail || {}, out = [];
   if (d.bbox && d.area < 1) out.push(`${Math.round(d.area * 100)}% of frame, x ${Math.round(d.bbox[0] * 100)}–${Math.round(d.bbox[2] * 100)}% y ${Math.round(d.bbox[1] * 100)}–${Math.round(d.bbox[3] * 100)}%`);
@@ -507,7 +563,7 @@ const DESCRIBE = (e) => {
 };
 async function openAsset(aid) {
   S.rec.open = aid;
-  const [d, checks] = await Promise.all([get('/api/assets/' + aid), get('/api/checks')]);
+  const [d, checks, cat] = await Promise.all([get('/api/assets/' + aid), get('/api/checks'), colourCat()]);
   if (S.rec.open !== aid) return;
   const a = d.asset, name = Object.fromEntries(checks.map((c) => [c.id, c.name]));
   const one = (body, msg) => guard(async () => { const r = await api('POST', '/api/assets/update', { ids: [aid], ...body }); toast((msg || 'Updated') + (r.refiling ? '; moving it on storage' : '')); await render(); openAsset(aid); })();
@@ -516,7 +572,11 @@ async function openAsset(aid) {
   const sess = S.sessions.filter((s) => !a.space_id || s.space_id === a.space_id).map((s) => [s.id, sessionLabel(s)]);
   const sm = a.inspect_summary || {};
   const streams = ((a.probe || {}).streams || []).map((s) => [s.type, s.codec, s.profile, s.width && `${s.width}×${s.height}`, s.pix_fmt, s.avg_frame_rate && s.type === 'video' && s.avg_frame_rate + ' fps', s.sample_rate && s.sample_rate + ' Hz', s.channels && s.channels + ' ch', s.channel_layout].filter(Boolean).join(' · '));
-  fill($('drawer'), 
+  // refreshed in place while work on it finishes: keep the reader's place
+  const dr = $('drawer'), keep = dr.dataset.aid === String(aid) && !dr.hidden ? dr.scrollTop : 0;
+  dr.dataset.aid = aid;
+  setTimeout(() => (dr.scrollTop = keep), 0);
+  fill($('drawer'),
     h('div', { class: 'row spread' }, h('h1', { style: 'word-break:break-all' }, a.file_name), h('button', { onclick: closeDrawer }, 'Close')),
     h('div', { class: 'sub mono', style: 'word-break:break-all' }, a.source_path),
     a.error ? h('div', { class: 'note bad' }, a.error) : null,
@@ -527,6 +587,7 @@ async function openAsset(aid) {
     h('h2', {}, 'Metadata'),
     h('div', { class: 'kv' }, ...[['Recorded', a.rec_start ? a.rec_start.replace('T', ' ') + ' → ' + (a.rec_end || '').slice(11) : 'unknown'], ['Length', dur(a.duration)], ['Size', bytes(a.size)], ['Start timecode', a.timecode || 'none'],
       ['Container', (a.probe || {}).format || a.kind], ...streams.map((s, n) => ['Stream ' + n, s]), ['Checksum', a.hash ? a.hash_algo + ' ' + a.hash : 'not yet taken']].flatMap(([k, v]) => [h('span', {}, k), h('span', {}, v)])),
+    colourSection(a, cat, one, act),
     h('div', { class: 'row spread' }, h('h2', {}, 'Copies'), h('button', { class: 'small', onclick: () => act('copy') }, d.copies.length ? 'Run cascade again' : 'Offload now')),
     d.copies.length ? h('div', { class: 'pathlist' }, d.copies.map((c) => h('div', {}, badge(c.status + (c.method && c.method !== 'none' ? ' · ' + c.method : ''), c.status === 'verified' ? 'good' : c.status === 'failed' ? 'bad' : 'warn'), ' ', h('b', {}, c.location || ''), h('div', { class: 'sub mono' }, c.path), c.error ? h('div', { class: 'note bad' }, c.error) : null)))
       : h('div', { class: 'dimtext' }, a.status === 'duplicate' ? 'A duplicate of a recording already in the show; not copied.' : 'Still only on the source.'),
@@ -539,7 +600,7 @@ async function openAsset(aid) {
         h('td', {}, badge(e.confidence, e.confidence === 'high' ? 'bad' : e.confidence === 'medium' ? 'warn' : '')), h('td', {}, DESCRIBE(e))),
         e.snapshot ? h('tr', {}, h('td', { colSpan: 5 }, h('img', { class: 'snap', src: '/api/snapshot/' + e.snapshot, title: 'before | during | after' }))) : null]; })))
       : a.verdict === 'CLEAN' ? h('div', { class: 'dimtext' }, 'Nothing found.') : null,
-    d.transcodes.length ? [h('h2', {}, 'Transcodes'), h('div', { class: 'pathlist' }, d.transcodes.map((t) => h('div', {}, badge(t.status, t.status === 'done' ? 'good' : t.status === 'failed' ? 'bad' : 'info'), ' ', h('b', {}, t.preset || ''), h('div', { class: 'sub mono' }, t.out_path || t.error || ''))))] : null);
+    d.transcodes.length ? [h('h2', {}, 'Transcodes'), h('div', { class: 'pathlist' }, d.transcodes.map((t) => h('div', {}, badge(t.status, t.status === 'done' ? 'good' : t.status === 'failed' ? 'bad' : 'info'), ' ', h('b', {}, t.preset || ''), t.note ? h('div', { class: 'sub' }, t.note) : null, h('div', { class: 'sub mono' }, t.out_path || t.error || ''))))] : null);
   $('drawer').hidden = false;
 }
 
@@ -550,7 +611,7 @@ PAGES.checks = async () => {
   const groups = [...new Set(checks.map((c) => c.group))];
   const auto = h('input', { type: 'checkbox', checked: !!sh.auto_inspect, onchange: guard(async () => { await api('PUT', '/api/t/shows/' + sh.id, { auto_inspect: auto.checked ? 1 : 0 }); toast('Saved'); }) });
   return [
-    head('Checks', 'What inspection looks for in each recording. Every frame is examined, nothing is sampled. Low-confidence findings mark a recording "to check"; anything stronger marks it as having issues.',
+    head('Checks', 'What inspection looks for in each recording. Every frame is examined for picture and audio faults; colour is measured from frames sampled through the file. Low-confidence findings mark a recording "to check"; anything stronger marks it as having issues.',
       h('button', { onclick: guard(async () => { const a = await get(`/api/shows/${sh.id}/assets`); const ids = a.filter((x) => live(x) && x.kind !== 'other' && x.copies).map((x) => x.id); const r = await api('POST', '/api/assets/action', { ids, action: 'inspect' }); toast(r.queued + ' inspections queued'); }) }, 'Inspect everything again')),
     h('div', { class: 'card row' }, auto, 'Inspect each recording automatically once it has been offloaded'),
     groups.map((g) => [h('h2', {}, g), h('table', {}, h('tbody', {}, checks.filter((c) => c.group === g).map((c) => {
@@ -559,6 +620,65 @@ PAGES.checks = async () => {
       return h('tr', {}, h('td', { style: 'width:30px' }, on), h('td', { style: 'width:36%' }, h('b', {}, c.name), h('div', { class: 'sub' }, c.help)),
         h('td', {}, c.params.map((p) => { const inp = h('input', { type: 'number', step: 'any', value: cur[p.key] == null ? p.default : cur[p.key], style: 'width:90px', onchange: () => { cur[p.key] = inp.value === '' ? p.default : Number(inp.value); save(); } }); return h('div', { class: 'row', style: 'margin-bottom:4px' }, inp, h('span', { class: 'dimtext' }, p.label + ` (default ${p.default})`)); })));
     })))]),
+  ];
+};
+
+// ------------------------------------------------------------------ colour
+const lutForm = { from: 'slog3_sgamut3cine', to: 'aces_rec709', size: '33', in: 'video', out: 'video' };
+PAGES.colour = async () => {
+  const id = S.show.id, [c, cat, luts, checks] = await Promise.all([get(`/api/shows/${id}/colour`), colourCat(), get('/api/t/luts'), get('/api/checks')]);
+  const checkName = Object.fromEntries(checks.map((x) => [x.id, x.name]));
+  const setSpace = (ids, v) => guard(async () => { await api('POST', '/api/assets/update', { ids, colour_space: v }); toast(v ? 'Colour space set by hand' : 'Colour space as found'); render(); })();
+  const measure = (ids) => guard(async () => { const r = await api('POST', '/api/assets/action', { ids, action: 'colour' }); toast(r.queued + ' queued'); render(); })();
+  const allIds = c.groups.flatMap((g) => g.ids);
+  const groupRow = (g) => h('tr', {},
+    h('td', {}, h('b', {}, g.label), ' ', g.display ? null : badge(g.space === 'pq' ? 'HDR' : 'needs a transform', 'info'), h('div', { class: 'sub' }, Object.entries(g.sources).map(([k, n]) => `${k} ${n}`).join(' · '))),
+    h('td', {}, g.model === 'rgb' ? `RGB ${g.bits}-bit` : `YUV ${g.sub} ${g.bits}-bit`, h('div', { class: 'sub mono' }, g.pix_fmt)),
+    h('td', {}, g.model === 'rgb' ? '—' : MATRIX[g.matrix] || g.matrix, h('div', { class: 'sub' }, g.range === 'full' ? 'full range' : 'video range')),
+    h('td', {}, g.count, h('div', { class: 'sub' }, dur(g.seconds))),
+    h('td', { class: 'sub' }, Object.entries(g.types).map(([k, n]) => `${k} ${n}`).join(' · ')),
+    h('td', {}, h('div', { class: 'row' }, spacePick('Set colour space…', cat, (v) => setSpace(g.ids, v)),
+      g.transformable && !g.display ? h('a', { class: 'btn small', href: `/api/colour/lut?from=${g.space}&to=aces_rec709&in=${g.range === 'full' || g.model === 'rgb' ? 'full' : 'video'}` }, 'LUT to Rec.709') : null)));
+  // a LUT through ACES, to take away
+  const pickOf = (key, opts) => { const el = h('select', { onchange: () => { lutForm[key] = el.value; link.href = lutHref(); } }, opts.map(([v, l]) => h('option', { value: v }, l))); el.value = lutForm[key]; return el; };
+  const lutHref = () => '/api/colour/lut?' + new URLSearchParams(lutForm);
+  const link = h('a', { class: 'btn primary', href: lutHref() }, 'Download .cube');
+  const levelOpts = [['video', 'video-range files (64–940)'], ['full', 'full-range code values']];
+  const addLuts = async (files) => {
+    for (const f of files) {
+      const r = await fetch('/api/luts/upload?' + new URLSearchParams({ name: f.name }), { method: 'POST', body: f });
+      const j = await r.json().catch(() => ({}));
+      toast(r.ok ? `${j.name}: ${j.size}×${j.size}×${j.size} LUT added` : j.error || r.statusText, !r.ok);
+    }
+    await render();
+  };
+  const editLut = (l) => formDialog('LUT', [{ key: 'name', label: 'Name' }, { key: 'notes', label: 'Notes', type: 'textarea', help: 'What it expects and what it gives: for example "S-Log3/S-Gamut3.Cine to Rec.709, video levels".' }], l, (v) => api('PUT', '/api/t/luts/' + l.id, v),
+    h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/luts/' + l.id); closeModal(); render(); }) }, 'Remove'));
+  return [
+    head('Colour', 'What colour each recording is in: its pixel format, range and matrix, and its colour space, taken from the camera\'s own metadata, the file\'s flags and the picture itself. Log and HDR recordings need a transform before they look right; a transcode preset can apply one through ACES, or a LUT of your own.',
+      h('button', { disabled: !allIds.length, onclick: () => measure(allIds) }, 'Measure every recording')),
+    h('div', { class: 'tiles' }, [[c.recordings, 'video recordings'], [c.measured, 'with levels measured'], [c.groups.filter((g) => !g.display).reduce((t, g) => t + g.count, 0), 'log or HDR'], [c.by_hand, 'set by hand'], [c.findings.length, 'colour findings', c.findings.length ? 'warn' : '']]
+      .map(([n, l, k]) => h('div', { class: 'tile ' + (k || '') }, h('b', {}, n), h('span', {}, l)))),
+    c.unknown ? h('div', { class: 'note info' }, `${c.unknown} recording(s) were brought in before colour was looked at: "Measure every recording" reads them.`) : null,
+    h('h2', {}, 'Recordings by colour'),
+    c.groups.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Colour space', 'Picture', 'Matrix and range', 'Recordings', 'Types', ''].map((t) => h('th', {}, t)))), h('tbody', {}, c.groups.map(groupRow)))
+      : h('div', { class: 'card' }, c.recordings ? 'Nothing looked at yet.' : 'No video recordings yet. Start with Offload.'),
+    h('p', { class: 'dimtext' }, 'A colour space set by hand overrides what was found, for transforms and for the "differs from the rest" check. Levels are measured from up to 24 frames spread through each recording, in the file\'s own pixel format.'),
+    c.findings.length ? [h('h2', {}, 'Findings'), h('table', {}, h('thead', {}, h('tr', {}, ['Recording', 'Check', 'What was found'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, c.findings.map((f) => h('tr', { class: 'click', onclick: () => openAsset(f.asset_id) }, h('td', {}, f.file_name), h('td', {}, checkName[f.check] || f.check, ' ', badge(f.conf, f.conf === 'low' ? '' : 'warn')), h('td', {}, f.note)))))] : null,
+    h('h2', {}, 'A LUT through ACES'),
+    h('div', { class: 'card' }, h('div', { class: 'form' },
+      h('label', {}, 'From'), pickOf('from', cat.spaces.map((s) => [s.id, `${s.group}: ${s.name}`])),
+      h('label', {}, 'To'), pickOf('to', [...cat.targets.map((t) => [t.id, t.name]), ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name} (no tone mapping)`])]),
+      h('label', {}, 'Input is'), pickOf('in', levelOpts), h('label', {}, 'Output is for'), pickOf('out', levelOpts),
+      h('label', {}, 'Size'), pickOf('size', [['17', '17 points a side'], ['33', '33 points a side'], ['65', '65 points a side']])),
+      h('div', { class: 'row', style: 'margin-top:10px' }, link),
+      h('p', { class: 'dimtext' }, 'The source curve is decoded to scene-linear light, taken to ACES2065-1, and either rendered for a Rec.709 or sRGB screen with the ACES 1.x output transform (100 nits, dim surround) or re-encoded in another camera space. "Video-range files" is right for a LUT used on RGB that was opened out from video levels, as most editors and ffmpeg do; "full-range code values" for tools that hand the LUT the code values as they are.')),
+    h('div', { class: 'row spread' }, h('h2', {}, 'LUT library'), filePicker('Add .cube files', '', addLuts, '.cube')),
+    luts.length ? h('table', {}, h('thead', {}, h('tr', {}, ['LUT', 'Size', 'Notes', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, luts.map((l) => h('tr', { class: 'click', onclick: () => editLut(l) }, h('td', {}, h('b', {}, l.name), l.title ? h('div', { class: 'sub' }, l.title) : null), h('td', {}, `${l.size}×${l.size}×${l.size}`), h('td', { class: 'sub' }, l.notes),
+        h('td', {}, h('a', { class: 'btn small', href: `/api/luts/${l.id}/file`, onclick: (e) => e.stopPropagation() }, 'Download'))))))
+      : h('div', { class: 'card dimtext' }, 'No LUTs yet. Add 3D .cube files here (a camera maker\'s or your own grade) and a transcode preset can apply them.'),
   ];
 };
 
@@ -596,9 +716,52 @@ PAGES.scheme = async () => {
 
 // ------------------------------------------------------------------ transcode
 PAGES.transcode = async () => {
-  const id = S.show.id, [presets, assets] = await Promise.all([get('/api/t/transcode_presets?show_id=' + id), get(`/api/shows/${id}/assets`)]);
+  const id = S.show.id, [presets, assets, cat, luts] = await Promise.all([get('/api/t/transcode_presets?show_id=' + id), get(`/api/shows/${id}/assets`), colourCat(), get('/api/t/luts')]);
+  const nameOf = (list, v) => (list.find((x) => String(x.id) === String(v)) || {}).name;
+  // what a preset does about colour, in a line
+  const colourWords = (c) => {
+    if (!c) return '';
+    const out = [];
+    if (c.transform === 'aces') out.push(`${!c.from || c.from === 'auto' ? 'each recording\'s own space' : nameOf(cat.spaces, c.from) || c.from} → ${nameOf(cat.targets, c.to) || nameOf(cat.spaces, c.to) || c.to}`);
+    if (c.transform === 'lut') out.push(`LUT "${nameOf(luts, c.lut_id) || 'missing'}"` + (c.levels === 'data' ? ' at data levels' : ''));
+    if (c.pix) out.push(nameOf(cat.pix, c.pix) || c.pix);
+    if (c.matrix) out.push(MATRIX[c.matrix] || c.matrix);
+    if (c.range) out.push(c.range === 'full' ? 'full range' : 'video range');
+    return out.join(' · ');
+  };
   const edit = (p) => {
     const chosen = new Set(p.type_ids || []);
+    const c0 = p.colour || {};
+    const pickC = (opts, v) => fieldInput({ type: 'select', options: opts }, v == null ? '' : v);
+    const C = {
+      transform: pickC([['', 'Leave it as it is'], ['aces', 'Transform through ACES'], ['lut', 'Apply a LUT from the library']], c0.transform === 'none' ? '' : c0.transform),
+      from: pickC([['auto', 'Whatever each recording is in'], ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name}`])], c0.from || 'auto'),
+      to: pickC([...cat.targets.map((t) => [t.id, t.name]), ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name} (no tone mapping)`])], c0.to || 'aces_rec709'),
+      lut_id: pickC(luts.length ? luts.map((l) => [l.id, l.name]) : [['', 'No LUTs in the library yet: add them on the Colour page']], c0.lut_id),
+      levels: pickC([['video', 'Video levels opened out to 0–1, as editors and ffmpeg do'], ['data', 'The code values as they are in the file (data levels)']], c0.levels || 'video'),
+      tag: pickC(cat.tags.map((t) => [t.id, t.name]), c0.tag || ''),
+      pix: pickC([['', 'As the recording, or as the ffmpeg options say'], ...cat.pix.map((x) => [x.id, `${x.name} (${x.id})`])], c0.pix),
+      matrix: pickC([['', 'Automatic: the target\'s, else the recording\'s'], ...cat.matrices.map((m) => [m.id, m.name])], c0.matrix),
+      range: pickC([['', 'As the recording'], ...cat.ranges.map((r) => [r.id, r.name])], c0.range),
+    };
+    const rowsOf = { aces: ['from', 'to'], lut: ['lut_id', 'levels', 'tag'] };
+    const LABEL = { transform: 'Colour', from: 'From', to: 'To', lut_id: 'LUT', levels: 'The LUT expects', tag: 'Flag the result as', pix: 'Pixel format', matrix: 'YUV matrix', range: 'Range' };
+    const HELP = {
+      transform: 'Done ahead of any filters in the options above. Audio-only presets (-vn) are left alone.',
+      from: 'Recordings that are already Rec.709 or sRGB pass through untouched when this is left to each recording.',
+      pix: 'RGB or YUV, and how deep. Converting between them uses the matrix and range found for each recording.',
+    };
+    const cells = {};
+    const colourRows = ['transform', 'from', 'to', 'lut_id', 'levels', 'tag', 'pix', 'matrix', 'range'].flatMap((k) => (cells[k] = [h('label', {}, LABEL[k]), C[k], HELP[k] ? h('div', { class: 'help' }, HELP[k]) : null].filter(Boolean)));
+    const show = () => { for (const [t, keys] of Object.entries(rowsOf)) for (const k of keys) for (const el of cells[k]) el.hidden = C.transform.value !== t; };
+    C.transform.onchange = show;
+    const readColour = () => {
+      const t = C.transform.value, out = { transform: t || 'none' };
+      if (t === 'aces') Object.assign(out, { from: C.from.value, to: C.to.value });
+      if (t === 'lut') Object.assign(out, { lut_id: C.lut_id.value === '' ? null : Number(C.lut_id.value), levels: C.levels.value, tag: C.tag.value });
+      for (const k of ['pix', 'matrix', 'range']) if (C[k].value) out[k] = C[k].value;
+      return Object.keys(out).length === 1 && !t ? null : out;
+    };
     const types = h('div', { class: 'row' }, S.types.map((t) => { const c = h('input', { type: 'checkbox', checked: chosen.has(t.id), onchange: () => (c.checked ? chosen.add(t.id) : chosen.delete(t.id)) }); return h('label', { class: 'row', style: 'gap:4px' }, c, t.code); }));
     const f = formDialog(p.id ? 'Edit transcode preset' : 'New transcode preset', [
       { key: 'name', label: 'Name' },
@@ -608,19 +771,25 @@ PAGES.transcode = async () => {
       { key: 'name_template', label: 'File name', help: '{stem} is the recording\'s filed name without its extension.' },
       { key: 'auto', label: 'Run automatically', type: 'check', help: 'On each matching recording as soon as it has been offloaded.' },
       { key: 'enabled', label: 'Enabled', type: 'check' },
-    ], p, (v) => { v.type_ids = [...chosen]; return p.id ? api('PUT', '/api/t/transcode_presets/' + p.id, v) : api('POST', '/api/t/transcode_presets', { ...v, show_id: id }); },
+    ], p, (v) => {
+      v.type_ids = [...chosen]; v.colour = readColour();
+      if (v.colour && v.colour.transform === 'lut' && !v.colour.lut_id) throw new Error('Choose a LUT, or add one on the Colour page first.');
+      return p.id ? api('PUT', '/api/t/transcode_presets/' + p.id, v) : api('POST', '/api/t/transcode_presets', { ...v, show_id: id });
+    },
       p.id ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/transcode_presets/' + p.id); closeModal(); render(); }) }, 'Delete') : null);
-    f.grid.append(h('label', {}, 'Recording types'), types, h('div', { class: 'help' }, 'None ticked means every type.'));
+    f.grid.append(h('label', {}, 'Recording types'), types, h('div', { class: 'help' }, 'None ticked means every type.'), ...colourRows);
+    show();
   };
   const runAll = (p) => guard(async () => {
     const ids = assets.filter((a) => live(a) && a.kind !== 'other' && a.copies && (!(p.type_ids || []).length || p.type_ids.includes(a.type_id))).map((a) => a.id);
     const r = await api('POST', '/api/assets/action', { ids, action: 'transcode', preset_id: p.id }); toast(r.queued + ' transcodes queued');
   })();
   return [
-    head('Transcode', 'Presets that turn offloaded recordings into proxies, mezzanine files or audio. A preset can run by itself after each offload, or on demand from here or the Recordings page. Transcodes always read a copy on storage, never the card.',
+    head('Transcode', 'Presets that turn offloaded recordings into proxies, mezzanine files or audio. A preset can run by itself after each offload, or on demand from here or the Recordings page. Transcodes always read a copy on storage, never the card. A preset can also change colour: transform log or HDR recordings through ACES, apply a LUT, and convert between RGB and YUV.',
       h('button', { onclick: () => edit({ enabled: 1, ext: 'mp4', args: '-c:v libx264 -crf 23 -c:a aac', folder_template: '02_TRANSCODES/{preset}/Day{daynum}_{date}/{space}', name_template: '{stem}', type_ids: [] }) }, 'Add preset')),
-    h('table', {}, h('thead', {}, h('tr', {}, ['Preset', 'ffmpeg options', 'For', 'Runs', ''].map((t) => h('th', {}, t)))),
+    h('table', {}, h('thead', {}, h('tr', {}, ['Preset', 'ffmpeg options', 'Colour', 'For', 'Runs', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, presets.map((p) => h('tr', { class: 'click' + (p.enabled ? '' : ' dim'), onclick: () => edit(p) }, h('td', {}, h('b', {}, p.name), h('div', { class: 'sub' }, '.' + p.ext)), h('td', { class: 'mono sub' }, p.args),
+        h('td', { class: 'sub' }, colourWords(p.colour) || '—'),
         h('td', {}, (p.type_ids || []).length ? p.type_ids.map(typeCode).join(', ') : 'every type'), h('td', {}, p.auto ? badge('automatically', 'info') : 'on demand'),
         h('td', {}, h('button', { class: 'small', disabled: !p.enabled, onclick: (e) => { e.stopPropagation(); runAll(p); } }, 'Run on all')))))),
   ];
@@ -630,7 +799,7 @@ PAGES.transcode = async () => {
 PAGES.activity = async () => {
   const id = S.show.id, j = await get(`/api/shows/${id}/jobs`);
   S.jobs = j;
-  const KIND = { scan: 'Read source', copy: 'Offload', refile: 'Refile', inspect: 'Inspect', transcode: 'Transcode', intake: 'Deck intake', deck_inspect: 'Inspect deck', deck_optimise: 'Optimise deck', deck_web: 'Web video', deck_convert: 'PDF + notes', deck_deliver: 'Deliver deck' };
+  const KIND = { scan: 'Read source', copy: 'Offload', refile: 'Refile', inspect: 'Inspect', colour: 'Measure colour', transcode: 'Transcode', intake: 'Deck intake', deck_inspect: 'Inspect deck', deck_optimise: 'Optimise deck', deck_web: 'Web video', deck_convert: 'PDF + notes', deck_deliver: 'Deliver deck' };
   const row = (x) => h('tr', {}, h('td', {}, KIND[x.kind] || x.kind), h('td', {}, x.label, x.message && x.status !== 'running' ? h('div', { class: 'sub' }, x.message) : null),
     h('td', {}, x.status === 'running' ? [h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(x.progress * 100)}%` })), h('div', { class: 'sub' }, Math.round(x.progress * 100) + '% ' + (x.message || ''))]
       : badge(x.status, x.status === 'done' ? 'good' : x.status === 'failed' ? 'bad' : '')),
@@ -956,9 +1125,10 @@ async function poll() {
       const busy = j.active.length > 0, changed = busy || lastBusy || (lastDone !== null && done !== lastDone);
       S.jobs = j; lastBusy = busy; lastDone = done; sidebar();
       const typing = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
-      if (changed && !typing && ['activity', 'offload', 'recordings', 'overview', 'intake', 'decks', 'fonts', 'delivery'].includes(r.page)) {
+      if (changed && !typing && ['activity', 'offload', 'recordings', 'colour', 'overview', 'intake', 'decks', 'fonts', 'delivery'].includes(r.page)) {
         await render();
         if (S.deck.open && r.page === 'decks') openDeck(S.deck.open);
+        if (S.rec.open && (r.page === 'recordings' || r.page === 'colour')) openAsset(S.rec.open);
       }
     }
   } catch { /* server away; try again */ }

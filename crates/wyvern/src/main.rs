@@ -4,6 +4,10 @@
 //! strand is `decks`, `pptx`, `deckcheck`, `fonts` and `deckmedia`. `jobs` drives both.
 
 mod api;
+mod colour;
+mod colourapi;
+mod colourscan;
+mod convert;
 mod csvimport;
 mod db;
 mod deckapi;
@@ -93,7 +97,38 @@ fn parse_args() -> Result<Args> {
     Ok(a)
 }
 
+/// `wyvern lut`: write a colour transform as a .cube LUT on standard output.
+fn lut_command(args: &[String]) -> Result<()> {
+    let (mut from, mut to, mut size, mut full_in, mut full_out) = (String::new(), "aces_rec709".to_string(), 33usize, false, false);
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--from" => from = it.next().cloned().unwrap_or_default(),
+            "--to" => to = it.next().cloned().unwrap_or_default(),
+            "--size" => size = it.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--size needs a number"))?,
+            "--full-in" => full_in = true,
+            "--full-out" => full_out = true,
+            "--list" => {
+                for s in colour::SPACES {
+                    println!("{:<20} {}", s.id, s.name);
+                }
+                for (id, name) in colour::TARGETS {
+                    println!("{id:<20} {name} (as --to only)");
+                }
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown argument {other}\n\nwyvern lut --from SPACE [--to SPACE] [--size 33] [--full-in] [--full-out]\nwyvern lut --list"),
+        }
+    }
+    print!("{}", colour::lut(&from, &to, !full_in, !full_out, size)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|a| a == "lut").unwrap_or(false) {
+        return lut_command(&argv[1..]);
+    }
     let args = parse_args()?;
     let data_dir = args
         .data_dir

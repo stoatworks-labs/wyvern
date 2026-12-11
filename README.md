@@ -7,8 +7,9 @@ system tray. Two strands of work sit on one shared core:
   with times, speakers, summaries and production requirements, CSV schedule import with
   column mapping, and storage: locations, standards and cascades.
 - **Recording** — offload from recording media, metadata analysis, automatic sorting with
-  manual override, inspection for capture faults, a per-type storage scheme inside the
-  show folder, and transcode presets.
+  manual override, inspection for capture faults, colour investigation, a per-type
+  storage scheme inside the show folder, and transcode presets that can transform
+  colour through ACES, apply a LUT, and convert between RGB and YUV.
 - **Presentation** — intake of decks from folders, sticks, rclone remotes, links and
   uploads; matching to sessions; versions; inspection; a font library; optimised copies;
   download of online video; PDF and speaker-notes conversion; delivery to show machines.
@@ -52,6 +53,9 @@ There is no login: keep it bound to localhost unless the network is trusted.
 `WYVERN_STATIC=crates/wyvern/static` serves the UI from disk instead of the copy compiled
 into the binary, for UI work without rebuilding.
 
+`wyvern lut --from slog3_sgamut3cine --to aces_rec709 --size 65 > s-log3.cube` writes a
+LUT without starting the server; `wyvern lut --list` names the colour spaces.
+
 ## How recording works
 
 1. **Storage** — add locations (local, DAS, NAS mount, cloud or rclone remote), pick a
@@ -71,8 +75,86 @@ into the binary, for UI work without rebuilding.
    errors, audio dropouts and silence, clipping, dead channels, loudness, track-length
    and format mismatches, and recordings that do not cover their session. Each check can
    be switched off and tuned per show. Findings come with before | during | after frames.
-5. **Transcode** — ffmpeg presets, run on demand or automatically after offload, always
-   from a copy on storage.
+5. **Colour** — what each recording is in: pixel format, bit depth, matrix, range and
+   colour space, and whether its levels agree with its flags. See below.
+6. **Transcode** — ffmpeg presets, run on demand or automatically after offload, always
+   from a copy on storage. A preset can also say what is done about colour.
+
+## Colour
+
+**Investigation.** The colour space of a recording is taken, in this order, from what was
+set by hand, the camera's own metadata (the `…M01.XML` a Sony camera writes beside each
+clip, and gamma words in the file's tags), the file's flags, and otherwise assumed to be
+ordinary video. Matrix and range come from the flags, or from the picture size when there
+are none. Up to 24 frames spread through the recording are then measured in the file's
+own pixel format, and these checks (group *Colour* on the Checks page) look at the result:
+
+| Check | Raised when |
+| --- | --- |
+| Levels do not match the range | a "video range" file has picture well below black or far above white, or a "full range" file never leaves the video range |
+| Colour flags look wrong | the flags contradict each other or the picture, such as an HD file flagged BT.601 |
+| Colour differs from the rest | a recording is not in the format and colour space most recordings of its type in the show are |
+| Looks like log, not flagged | a camera recording is flat and thin with nothing to say it is log. A hint, not a measurement |
+| Fewer bits than the file has | a 10-bit file's samples all sit on 8-bit steps. Only found when the recorder kept the picture exactly; a lossy codec smears the evidence |
+| Colour not stated | the file has no colour flags at all. Off by default |
+
+The Colour page lists the show's recordings by what they are, with the findings, and a
+colour space can be set by hand for one recording or many.
+
+**Transforms.** Every transform goes through ACES2065-1: the source curve is decoded to
+scene-linear light, taken to ACES, and then either rendered for a Rec.709 or sRGB screen
+with the ACES 1.x output transform (RRT and ODT, 100 nits, dim surround) or re-encoded in
+another camera space. Sources: Rec.709, sRGB, Rec.2020, HLG, S-Log3 (S-Gamut3 and
+S-Gamut3.Cine), S-Log2, LogC3, LogC4, V-Log, Canon Log 2 and 3, Blackmagic Film Gen 5,
+Log3G10, F-Log, F-Log2, Apple Log, ACEScct and ACEScc. A transform is applied as a LUT:
+
+- a transcode preset set to *Transform through ACES* builds the LUT for each recording's
+  own colour space and applies it with ffmpeg. Recordings that are already Rec.709 or
+  sRGB pass through untouched, so one preset can be run over a whole show;
+- a preset can instead apply a `.cube` file from the LUT library, given the picture
+  either opened out to 0–1 or as the file's own code values;
+- the Colour page and `wyvern lut` write `.cube` files to take to a monitor, a LUT box or
+  an editor.
+
+**RGB and YUV.** A preset can also set the pixel format (YUV 4:2:0, 4:2:2 or 4:4:4 at 8
+to 12 bits, or RGB at 8 to 16), the matrix (BT.601, BT.709, BT.2020) and the range,
+converting from whatever each recording was found to be, and writes the matching flags
+into the result. What was done is noted against each transcode.
+
+### How the colour maths was checked
+
+- **Against OpenColorIO.** 31 transforms, 12 colours each, were compared with OpenColorIO
+  2.4.2 and its built-in `studio-config-v2.2.0_aces-v1.3_ocio-v2.4`. They agree within
+  0.0002 of full scale between camera spaces and within 0.001 through the output
+  transform. The reference values are in `colour_reference.rs` and run as a unit test.
+- **Through ffmpeg.** Unit tests push known colours through the real filter chains and
+  compare the code values that come out with the standards' own arithmetic: YUV to RGB
+  and back within 2 codes of 1023, and 8-bit matrix and range changes within 1 code of
+  255 with white within half a code.
+- **End to end.** Transcodes made by the app from S-Log3 files (a test pattern, and a
+  real scene re-encoded as S-Log3) were read back and compared with OpenColorIO: flat
+  patches of the pattern were within 1.3 codes of 1023, and 144 patches of the scene 0.3
+  on average, 3.7 at worst. Matrix, range and bit-depth conversions were within 2.8
+  codes of 1023. The colour investigation was run on real Sony PXW-FX9 clips and on
+  files made with deliberately wrong flags and levels.
+
+Three things ffmpeg (8.1) does had to be worked around, and are tested for:
+
+- its scaler puts white about 0.4% out between video-range YUV and 16-bit RGB. Black and
+  white are measured once for each conversion and a levels step corrects them;
+- it loses about 1% of gain when it changes matrix or range in the same step as it goes
+  to or from 8 bits, so depth is changed first and matrix and range at 10 bits or more;
+- output flags given as options are overridden by the frames' own, so they are set in the
+  filter chain.
+
+**What a LUT costs.** A LUT is exact at its points and interpolated between them, and is
+furthest out in the channel nearest black of a very saturated colour. For its own
+transcodes Wyvern uses 129 points a side in two stages (a 3D LUT that is not clipped,
+then a 1D one for the display's gamma): of 240 very saturated colours nine in ten were
+within 0.8 codes of 1023 of the exact transform, and the worst 7. One clipped LUT of the
+same size, which is what a `.cube` file to take away has to be, was 20 out at worst, and
+a 33-point one 19 out on the pure colours of a test pattern. For anything but a monitor,
+download 65 points.
 
 ## How presentation works
 
@@ -124,6 +206,10 @@ crates/wyvern/src
   probe.rs      ffprobe metadata, recording time      (recording)
   sort.rs       automatic sorting
   inspect.rs    the checks
+  colour.rs     colour spaces, ACES transforms, LUTs
+  colourscan.rs what colour a recording is in, and its levels
+  convert.rs    the ffmpeg chain for a preset's colour settings
+  colourapi.rs  HTTP API for colour and the LUT library
   transcode.rs  ffmpeg presets
   decks.rs      intake, matching, versions, delivery  (presentation)
   pptx.rs       reading .pptx files, notes sidecar
@@ -156,4 +242,16 @@ crates/wyvern/static   the UI (plain JS, no build step)
 - Recording times are read in this computer's time zone, not a per-show one.
 - Speakers are stored as names on the session, not as their own records.
 - Transcodes are not moved when a recording is re-filed.
+- Colour: the output transform is ACES 1.x for a 100-nit Rec.709 or sRGB screen. There is
+  no ACES 2.0 and no HDR output; PQ (HDR10) recordings are recognised but cannot be
+  transformed.
+- Colour: S-Log2, F-Log, F-Log2, HLG, Rec.2020 and Canon Log 3 with BT.709 or BT.2020
+  primaries were not compared with another implementation: their curves were only
+  checked to run both ways and to put a grey card where the makers say.
+- Colour: camera metadata was read from real Sony XML sidecars (PXW-FX9) only. Other
+  makers' recordings are known by their flags or tags, or set by hand.
+- Colour: only the colour space can be set by hand. A recording with a wrong range or
+  matrix flag is reported, and still converted as flagged.
+- Colour: a LUT at data levels into a video-range result clips anything it puts below
+  code 64 or above 940.
 - No MHL export; the recordings index CSV carries each file's checksum.

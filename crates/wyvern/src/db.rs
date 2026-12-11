@@ -10,7 +10,7 @@ use std::path::Path;
 /// Columns stored as JSON text and handed out parsed.
 const JSON_COLS: &[&str] = &[
     "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
-    "deck_options", "meta", "copies",
+    "deck_options", "meta", "copies", "colour",
 ];
 
 pub struct Table {
@@ -82,10 +82,16 @@ pub const TABLES: &[Table] = &[
         name: "transcode_presets",
         cols: &[
             "show_id", "name", "type_ids", "args", "ext", "folder_template", "name_template",
-            "auto", "enabled",
+            "auto", "enabled", "colour",
         ],
         by_show: true,
         order: "id",
+    },
+    Table {
+        name: "luts",
+        cols: &["name", "notes"],
+        by_show: false,
+        order: "name, id",
     },
     Table {
         name: "intakes",
@@ -242,6 +248,25 @@ CREATE TABLE fonts (
   created_at TEXT NOT NULL, UNIQUE(show_id, file_name, family));
 "#;
 
+/// Version 3: colour. What each recording's colour was found to be (and what it has
+/// been set to by hand), what a transcode preset does about it, and imported LUTs.
+const SCHEMA_3: &str = r#"
+ALTER TABLE assets ADD COLUMN colour TEXT;
+ALTER TABLE assets ADD COLUMN colour_space TEXT;
+ALTER TABLE transcode_presets ADD COLUMN colour TEXT;
+ALTER TABLE transcodes ADD COLUMN note TEXT;
+CREATE TABLE luts (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, file_name TEXT NOT NULL, size INTEGER NOT NULL,
+  title TEXT DEFAULT '', notes TEXT DEFAULT '', created_at TEXT NOT NULL);
+-- Shows that were here already get the preset a new show starts with (see seed_show),
+-- in the folders their other presets use. It runs only when asked for.
+INSERT INTO transcode_presets (show_id, name, args, ext, folder_template, name_template, colour)
+SELECT s.id, 'ProRes 422 HQ, Rec.709 via ACES', '-c:v prores_ks -profile:v 3 -c:a pcm_s24le', 'mov',
+       COALESCE((SELECT p.folder_template FROM transcode_presets p WHERE p.show_id=s.id ORDER BY p.id LIMIT 1), '02_TRANSCODES/{preset}/Day{daynum}_{date}/{space}'),
+       '{stem}', '{"transform":"aces","from":"auto","to":"aces_rec709","pix":"yuv422p10le","matrix":"bt709","range":"limited"}'
+FROM shows s;
+"#;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
@@ -251,6 +276,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 2 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_2} PRAGMA user_version=2; COMMIT;"))?;
+    }
+    if v < 3 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_3} PRAGMA user_version=3; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;
@@ -425,5 +453,16 @@ pub fn seed_show(c: &Connection, show_id: i64) -> Result<()> {
             &[json!(show_id), json!(name), json!(args), json!(ext), json!(tfolder), json!("{stem}")],
         )?;
     }
+    // Log camera recordings to a finished Rec.709 picture; recordings that already are
+    // one pass through it untouched.
+    exec(
+        c,
+        "INSERT INTO transcode_presets (show_id, name, args, ext, folder_template, name_template, colour) VALUES (?,?,?,?,?,?,?)",
+        &[
+            json!(show_id), json!("ProRes 422 HQ, Rec.709 via ACES"), json!("-c:v prores_ks -profile:v 3 -c:a pcm_s24le"), json!("mov"),
+            json!(tfolder), json!("{stem}"),
+            json!({"transform": "aces", "from": "auto", "to": "aces_rec709", "pix": "yuv422p10le", "matrix": "bt709", "range": "limited"}),
+        ],
+    )?;
     Ok(())
 }

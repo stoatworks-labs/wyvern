@@ -127,6 +127,9 @@ pub fn summarise(raw: &Value, mtime: i64, time_source: &str) -> Summary {
             "sample_rate": x["sample_rate"], "channels": x["channels"],
             "channel_layout": x["channel_layout"], "bit_rate": x["bit_rate"],
             "bits": x["bits_per_raw_sample"], "tags": x["tags"],
+            "color_range": x["color_range"], "color_space": x["color_space"],
+            "color_transfer": x["color_transfer"], "color_primaries": x["color_primaries"],
+            "chroma_location": x["chroma_location"],
         })).collect::<Vec<_>>(),
     });
     Summary {

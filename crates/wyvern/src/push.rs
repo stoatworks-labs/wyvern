@@ -753,6 +753,23 @@ pub fn link_words(device: &str, bps: u64) -> Option<String> {
 // ---------------------------------------------------------------- the job
 
 /// Where a show sends what: its drives, from the finishing settings.
+/// Room left on the drive that holds `path`, in bytes, as `df` gives it; None where it
+/// cannot be told.
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-k").arg(path).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    // Filesystem 1024-blocks Used Available ...: the name of the filesystem can hold spaces, the numbers cannot
+    let nums: Vec<u64> = line.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    nums.get(2).map(|k| k * 1024)
+}
+
+/// What is said when what is to be sent does not fit on the drive: nothing is begun.
+pub fn too_big(to_go: u64, free: u64, drive: &str) -> Option<String> {
+    // a little left over for the folders and the record of what the drive holds
+    (to_go + (64 << 20) > free).then(|| format!("{} to send and {} free on {drive}: it does not fit, and nothing was copied. Use a bigger drive, or send less to this one.", size_words(to_go), size_words(free)))
+}
+
 pub fn drives(show: &Value) -> Vec<Value> {
     finish::section(show, "deliver")["drives"].as_array().cloned().unwrap_or_default()
 }
@@ -878,6 +895,11 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         wait_quiet(&dst, opts.quiet, &mut say)?;
         let look = Opts { dry: true, quiet: opts.quiet, small: opts.small };
         let mut t = Tally::default();
+        // a drive that cannot take it all is said before anything is written, not found file by file
+        let first = push(&src, &dst, &look, &mut |_, _| true)?;
+        if let Some(words) = free_bytes(home).and_then(|f| too_big(first.bytes, f, &drive)) {
+            bail!("{words}");
+        }
         loop {
             // what there is to do, so that progress means something
             let plan = push(&src, &dst, &look, &mut |_, _| true)?;
@@ -954,6 +976,21 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the Example Show dry run 935 GB was sent to a drive with 20 GB free: it filled, and 932 files failed one by
+    /// one. What does not fit is now said before anything is written.
+    #[test]
+    fn what_does_not_fit_is_said_first() {
+        let free = free_bytes(&std::env::temp_dir()).expect("df answers for the temporary folder");
+        assert!(free > 0);
+        assert!(free_bytes(Path::new("/no/such/place/at/all")).is_none());
+        let gb = 1u64 << 30;
+        assert!(too_big(10 * gb, 20 * gb, "Editor A").is_none());
+        let said = too_big(935 * gb, 20 * gb, "Editor A").unwrap();
+        assert!(said.contains("does not fit") && said.contains("Editor A"), "{said}");
+        // what only just fits leaves room for the folders and the record of what the drive holds
+        assert!(too_big(20 * gb - (32 << 20), 20 * gb, "Editor A").is_some());
+    }
 
     fn tree(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("wyvern-push-{name}-{}", std::process::id()));

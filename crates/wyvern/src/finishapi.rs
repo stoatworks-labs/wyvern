@@ -773,6 +773,10 @@ async fn deliver_check(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>
                 v["rate"] = json!(rate);
                 v["rate_measured"] = json!(measured > 0.0);
                 v["link"] = link.unwrap_or(Value::Null);
+                if let Some(free) = push::free_bytes(&home) {
+                    v["free"] = json!(free);
+                    v["fits"] = json!(push::too_big(v["to_go_bytes"].as_u64().unwrap_or(0), free, "the drive").is_none());
+                }
                 v
             };
             v["what"] = json!(what);

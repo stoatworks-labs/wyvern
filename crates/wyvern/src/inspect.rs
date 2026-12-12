@@ -50,7 +50,7 @@ pub const CHECKS: &[Check] = &[
     Check { id: "flicker", group: "Picture", name: "Flicker", help: "The picture, or part of it, jumps away and snaps back.", on: true, params: &[p("max_flicker", "Longest jump counted, seconds", 1.5)] },
     Check { id: "stutter", group: "Picture", name: "Stutter", help: "Isolated repeated frames in otherwise moving video.", on: true, params: &[] },
     Check { id: "freeze", group: "Picture", name: "Freeze", help: "The picture stops for a while in otherwise moving video.", on: true, params: &[p("max_freeze", "In programme, stills longer than this are content, seconds", 10.0)] },
-    Check { id: "window_black", group: "Picture", name: "A box of the programme drops to black", help: "The slide box or the camera box goes pure black for a moment and comes back: the capture device lost its signal. Looked for in programme recordings once the boxes are set on the Finishing page.", on: true, params: &[p("max_flash", "Longest flash, seconds", 3.0)] },
+    Check { id: "window_black", group: "Picture", name: "A box of the programme drops to black", help: "The slide box or the camera box goes pure black for a moment and comes back: the capture device lost its signal. A flash with another picture after it than before it is not that: a deck that turns its page through black, or a laptop changing what it shows, does the same, and is reported at low confidence and left unpatched. Looked for in programme recordings once the boxes are set on the Finishing page.", on: true, params: &[p("max_flash", "Longest flash, seconds", 3.0)] },
     Check { id: "window_freeze", group: "Picture", name: "The camera box freezes", help: "The camera box of the programme stops while the slides carry on, which the whole-frame checks cannot see. Needs the boxes set on the Finishing page.", on: true, params: &[p("min_seconds", "Shortest freeze, seconds", 0.5), p("long_seconds", "Longer than this may be a still on purpose, seconds", 60.0)] },
     Check { id: "audio_dropout", group: "Audio", name: "Audio dropout", help: "A short burst of digital silence on its own.", on: true, params: &[p("silence_db", "Silence level, dB", -90.0), p("silence_min", "Shortest dropout, seconds", 0.02)] },
     Check { id: "audio_silence", group: "Audio", name: "Audio silence", help: "Longer or repeated digital silence: muted, gated or unplugged.", on: true, params: &[] },
@@ -236,7 +236,24 @@ struct WinScan {
     still_from: Option<usize>,
     /// typical frame-to-frame movement while the box is live
     refm: f64,
+    /// is the file full range? (black is 0, not 16)
+    full: bool,
+    /// the last three frames with picture in the box, oldest first: what was there before it went black
+    recent: std::collections::VecDeque<Vec<u8>>,
+    /// a black stretch that is running: its first frame, and the picture before it
+    black_from: Option<(usize, Option<Vec<u8>>)>,
+    /// a black stretch that has ended: its first and last frames, the picture before it, the frames seen since
+    black_done: Option<(usize, usize, Vec<u8>, u8)>,
+    /// black stretches with picture either side: (first frame, last, how far the picture three frames after is
+    /// from the one three frames before: the mean difference of the box's levels, in the file's own 8-bit luma)
+    across: Vec<(usize, usize, f32)>,
 }
+
+/// The picture after a black flash is another one than before it when the box's levels
+/// differ by this much on average. Measured on the reference job: across real dropouts
+/// 0.0 to 0.1 (the same slide comes back), once 2.3; across a dark deck's page turns and
+/// a laptop going in and out of its slideshow, 5.4 and up.
+pub const TURN: f32 = 3.0;
 
 /// Rows a box adds to the stream of grids: its levels (32x18), then how much each of
 /// 8x8 blocks of it moved since the frame before.
@@ -255,6 +272,30 @@ impl WinScan {
         }
         self.mean.push(sum as f32 / levels.len() as f32);
         self.top.push(top[0]);
+        // Is the picture after a black stretch another one than before it? A dropout in the capture comes back
+        // to the same slide; a deck that turns its page through black, or a laptop changing what it shows, does
+        // not. Black is judged as black_flashes judges it.
+        let lv = |v: f32| if self.full { v } else { (v - 16.0) * 255.0 / 219.0 };
+        if lv(sum as f32 / levels.len() as f32) < 1.5 && lv(top[0] as f32) < 6.0 {
+            if self.black_from.is_none() {
+                self.settle(None);
+                self.black_from = Some((n, self.recent.front().cloned()));
+            }
+        } else {
+            if let Some((a, before)) = self.black_from.take() {
+                self.black_done = before.map(|b| (a, n - 1, b, 0));
+            }
+            if let Some(d) = self.black_done.as_mut() {
+                d.3 += 1;
+                if d.3 >= 3 {
+                    self.settle(Some(levels));
+                }
+            }
+            if self.recent.len() == 3 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(levels.to_vec());
+        }
         // as the job's window-freeze script did: still when nothing moved at all, or next to nothing
         // beside what this box usually does
         let s: f64 = (0..8).map(|r| moved[r * GW..r * GW + 8].iter().map(|x| *x as f64).sum::<f64>()).sum::<f64>() * gain;
@@ -266,6 +307,27 @@ impl WinScan {
                 self.still.push((a, n - 1));
             }
         }
+    }
+}
+
+impl WinScan {
+    /// Close a black stretch that has ended: how far the picture after it (`after`, or the latest there is) is
+    /// from the one before.
+    fn settle(&mut self, after: Option<&[u8]>) {
+        let Some((a, z, before, seen)) = self.black_done.take() else { return };
+        let far = |x: &[u8]| x.iter().zip(&before).map(|(p, q)| (*p as i32 - *q as i32).unsigned_abs()).sum::<u32>() as f32 / before.len().max(1) as f32;
+        let d = match (after, self.recent.back()) {
+            (Some(x), _) => far(x),
+            (None, Some(x)) if seen > 0 => far(x),
+            _ => return,
+        };
+        self.across.push((a, z, d));
+    }
+
+    /// How far the picture after the black stretch that holds `frame` is from the one before it, if both are
+    /// known.
+    fn across_at(&self, frame: usize) -> Option<f32> {
+        self.across.iter().find(|x| x.0 <= frame && frame <= x.1).map(|x| x.2)
     }
 }
 
@@ -322,10 +384,11 @@ fn hardware_failure(line: &str) -> bool {
 /// camera files it should read: it drops their frames and reports each one as an error.
 /// That is no fault in the recording, so such a file is read again in software.
 #[allow(clippy::too_many_arguments)]
-fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, wins: &[Win], full: bool, expected: usize) -> Result<Scan> {
+#[allow(clippy::too_many_arguments)]
+fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, wins: &[Win], full: bool, expected: usize, mask: Option<Mask>) -> Result<Scan> {
     let mut dropped = None;
     if cfg!(target_os = "macos") {
-        match scan_pass(ctx, job, path, fps, duration, cfg, wins, full, true)? {
+        match scan_pass(ctx, job, path, fps, duration, cfg, wins, full, true, mask)? {
             // it can also drop frames and say nothing a program can rely on: a pass that came back short of
             // the frames the file holds did not look at all of it, and is not a result
             Some(sc) if short(sc.frames, expected) => {
@@ -336,7 +399,7 @@ fn scan_video(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &C
             None => jobs::progress(ctx, job, 0.0, "the hardware decoder failed on this file: reading it in software"),
         }
     }
-    let mut sc = scan_pass(ctx, job, path, fps, duration, cfg, wins, full, false)?.ok_or_else(|| anyhow!("the picture could not be read"))?;
+    let mut sc = scan_pass(ctx, job, path, fps, duration, cfg, wins, full, false, mask)?.ok_or_else(|| anyhow!("the picture could not be read"))?;
     sc.software = cfg!(target_os = "macos");
     sc.dropped = dropped;
     Ok(sc)
@@ -348,11 +411,30 @@ fn short(frames: usize, expected: usize) -> bool {
     expected > 0 && frames + (expected / 500).max(3) < expected
 }
 
+/// A part of the picture the checks leave out: left, top, width, height, in percent.
+pub type Mask = (f64, f64, f64, f64);
+
+/// A mask as it is typed: four numbers, in percent of the picture. Nothing that is not
+/// four numbers inside the picture, and nothing over six tenths of it: a check that
+/// looked at little must not read as a pass.
+pub fn mask_of(v: &str) -> Option<Mask> {
+    let n: Vec<f64> = v.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|p| !p.is_empty()).map(|p| p.trim_end_matches('%').parse::<f64>()).collect::<Result<_, _>>().ok()?;
+    let [x, y, w, h] = n[..] else { return None };
+    if !(0.0..100.0).contains(&x) || !(0.0..100.0).contains(&y) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (w, h) = (w.min(100.0 - x), h.min(100.0 - y));
+    (w * h <= 6000.0).then_some((x, y, w, h))
+}
+
 /// The filter graph of a scan: the whole frame as a grid of levels over a grid of
-/// movement, then the same two things for each box of the programme picture.
-fn scan_graph(wins: &[Win]) -> String {
+/// movement, then the same two things for each box of the programme picture. A masked
+/// part is painted black before the whole frame is measured: black that never changes
+/// is neither movement nor a drop to black.
+fn scan_graph(wins: &[Win], mask: Option<Mask>) -> String {
+    let pre = mask.map(|(x, y, w, h)| format!("drawbox=x=iw*{:.4}:y=ih*{:.4}:w=iw*{:.4}:h=ih*{:.4}:color=black:t=fill,", x / 100.0, y / 100.0, w / 100.0, h / 100.0)).unwrap_or_default();
     let whole = format!(
-        "scale=640:360:flags=fast_bilinear,format=yuv420p,split[a][b];\
+        "{pre}scale=640:360:flags=fast_bilinear,format=yuv420p,split[a][b];\
          [a]scale={GW}:{GH}:flags=area,format=yuv444p[g];\
          [b]tblend=all_mode=difference,\
          lutyuv=y='clip(val*8,0,255)':u='clip(val*8,0,255)':v='clip(val*8,0,255)',\
@@ -379,15 +461,15 @@ fn scan_graph(wins: &[Win]) -> String {
 /// give up with `None` as soon as it reports a failure of its own. `full`: the file's
 /// levels are full range.
 #[allow(clippy::too_many_arguments)]
-fn scan_pass(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, wins: &[Win], full: bool, hardware: bool) -> Result<Option<Scan>> {
+fn scan_pass(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cfg, wins: &[Win], full: bool, hardware: bool, mask: Option<Mask>) -> Result<Option<Scan>> {
     let maxflick = ((cfg.p("flicker", "max_flicker") * fps).round() as usize).max(2);
     let min_blocks = cfg.p("region_dropout", "min_blocks") as usize;
-    let vf = scan_graph(wins);
+    let vf = scan_graph(wins, mask);
     // one plane of a frame of the stream: the two whole-frame grids, then each box's rows
     let plane = GW * (2 * GH + WIN_ROWS * wins.len());
     // movement was measured in the file's levels; Example Show's numbers are for full range
     let gain = if full { 1.0 } else { 255.0 / 219.0 };
-    let mut winscans: Vec<WinScan> = wins.iter().map(|_| WinScan::default()).collect();
+    let mut winscans: Vec<WinScan> = wins.iter().map(|_| WinScan { full, ..Default::default() }).collect();
     let mut cmd = crate::tool_cmd("ffmpeg")?;
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
     if hardware {
@@ -578,6 +660,7 @@ fn scan_pass(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cf
         if let Some(a) = ws.still_from.take() {
             ws.still.push((a, n - 1));
         }
+        ws.settle(None);
     }
     Ok(Some(Scan { frames: n, flat_runs, static_runs, raw, stderr, software: false, dropped: None, wins: winscans }))
 }
@@ -609,13 +692,18 @@ fn median(v: &[f64]) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, content: &str, cfg: &Cfg, wins: &[Win], full: bool, events: &mut Vec<Ev>, notes: &mut Vec<String>, summary: &mut Map<String, Value>) -> Result<()> {
+fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, content: &str, cfg: &Cfg, wins: &[Win], full: bool, mask: Option<Mask>, events: &mut Vec<Ev>, notes: &mut Vec<String>, summary: &mut Map<String, Value>) -> Result<()> {
     let mut pts = packet_times(path);
     // the frames the file holds: by its own list of them, else its length times its rate
     let expected = if pts.is_empty() { (duration * fps).round().max(0.0) as usize } else { pts.len() };
-    let sc = scan_video(ctx, job, path, fps, duration, cfg, wins, full, expected)?;
+    let sc = scan_video(ctx, job, path, fps, duration, cfg, wins, full, expected, mask)?;
     let nframes = sc.frames;
     summary.insert("frames".into(), json!(nframes));
+    if let Some((x, y, w, h)) = mask {
+        // what was not looked at is said with what was found
+        summary.insert("masked".into(), json!([x, y, w, h]));
+        notes.push(format!("a part of the picture was left out of the checks, as set for this space's camera: {w:.0}% by {h:.0}% of it, {x:.0}% from the left and {y:.0}% from the top"));
+    }
     match (sc.software, sc.dropped) {
         (_, Some(n)) => notes.push(format!("read with the software decoder: this Mac's hardware decoder gave {n} of the file's {expected} frames")),
         (true, None) => notes.push("read with the software decoder: this Mac's hardware decoder could not decode the file".into()),
@@ -670,7 +758,7 @@ fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, con
     let mut boxes = Vec::new();
     for (w, ws) in wins.iter().zip(&sc.wins) {
         let (bursts, long) = black_flashes(ws, fps, full, cfg.p("window_black", "max_flash"));
-        let mut black_frames = 0;
+        let (mut black_frames, mut turns) = (0, 0);
         for b in &bursts {
             let (f0, f1) = (b[0].0, b.last().unwrap().0 + b.last().unwrap().1 - 1);
             if covered(events, f0, f1, &["black", "flat_colour"]) {
@@ -678,10 +766,20 @@ fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, con
             }
             let frames: usize = b.iter().map(|x| x.1).sum();
             black_frames += frames;
-            events.push(mk("window_black", f0, f1, "high", json!({
+            // every flash of the burst between two different pictures: the talk's own, not the capture
+            let across: Vec<Option<f32>> = b.iter().map(|x| ws.across_at(x.0)).collect();
+            let turn = across.iter().all(|a| a.map(|v| v >= TURN).unwrap_or(false));
+            let mut d = json!({
                 "bbox": w.bbox, "window": w.name, "count": b.len(), "black_frames": frames,
                 "flashes": b.iter().map(|x| json!([x.0, x.1])).collect::<Vec<_>>(),
-            })));
+                "across": across.iter().map(|a| a.map(|v| (v as f64 * 10.0).round() / 10.0)).collect::<Vec<_>>(),
+            });
+            if turn {
+                turns += b.len();
+                d["turn"] = json!(true);
+                d["note"] = json!("black only where the picture changes to another one: a deck that turns its page through black, or a laptop changing what it shows. A dropout in the capture comes back to the same picture");
+            }
+            events.push(mk("window_black", f0, f1, if turn { "low" } else { "high" }, d));
         }
         for (f0, f1) in &long {
             if covered(events, *f0, *f1, &["black", "flat_colour"]) {
@@ -721,7 +819,7 @@ fn picture_events(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, con
         if w.content != "camera" && frac > 0.9995 && duration > 300.0 {
             notes.push(format!("the {} box never changes in this recording", w.name));
         }
-        boxes.push(json!({"name": w.name, "content": w.content, "still_fraction": r3(frac), "flashes": bursts.iter().map(|b| b.len()).sum::<usize>(),
+        boxes.push(json!({"name": w.name, "content": w.content, "still_fraction": r3(frac), "flashes": bursts.iter().map(|b| b.len()).sum::<usize>(), "turns": turns,
                           "black_frames": black_frames, "long_black": long.len(), "freezes": freezes}));
     }
     if !boxes.is_empty() {
@@ -1011,8 +1109,8 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         // what recordings of the same type in this show mostly look like
         let peers = db::one(
             &c,
-            "SELECT width, height, fps, vcodec, COUNT(*) n, (SELECT COUNT(*) FROM assets WHERE show_id=?1 AND type_id IS ?2 AND kind='video' AND status!='duplicate') total
-             FROM assets WHERE show_id=?1 AND type_id IS ?2 AND kind='video' AND status!='duplicate' GROUP BY width, height, fps, vcodec ORDER BY n DESC LIMIT 1",
+            "SELECT width, height, fps, vcodec, COUNT(*) n, (SELECT COUNT(*) FROM assets WHERE show_id=?1 AND type_id IS ?2 AND kind='video' AND status NOT IN ('duplicate','replaced')) total
+             FROM assets WHERE show_id=?1 AND type_id IS ?2 AND kind='video' AND status NOT IN ('duplicate','replaced') GROUP BY width, height, fps, vcodec ORDER BY n DESC LIMIT 1",
             &[a["show_id"].clone(), a["type_id"].clone()],
         )?;
         let path = storage::readable(&c, &a)?;
@@ -1049,7 +1147,13 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                     "" => flagged == "pc",
                     r => r == "full",
                 };
-                if let Err(e) = picture_events(ctx, job.id, &path, fps, duration, &content, &cfg, &wins, full, &mut events, &mut notes, &mut summary) {
+                // the room's own screen in a locked-off camera shot changes slide: that part is left out
+                let mask = if content == "camera" {
+                    i(&asset, "space_id").and_then(|sp| db::one(&ctx.db(), "SELECT camera_mask FROM spaces WHERE id=?", &[json!(sp)]).ok().flatten()).and_then(|sp| mask_of(&s(&sp, "camera_mask")))
+                } else {
+                    None
+                };
+                if let Err(e) = picture_events(ctx, job.id, &path, fps, duration, &content, &cfg, &wins, full, mask, &mut events, &mut notes, &mut summary) {
                     if e.to_string() == "cancelled" {
                         return Err(e);
                     }
@@ -1210,11 +1314,71 @@ mod tests {
         Win { name: content.into(), content: content.into(), x, y, w, h, bbox: [0.0, 0.0, 1.0, 1.0] }
     }
 
+    /// A locked-off camera with the room's own screen in a corner of the shot. The screen goes dark between two
+    /// slides: read as it is, part of the picture has dropped out. With that corner left out, nothing is found,
+    /// and what was left out is said.
+    #[test]
+    fn a_rooms_screen_in_a_camera_shot_is_left_out() {
+        assert_eq!(mask_of("75, 0, 25, 25"), Some((75.0, 0.0, 25.0, 25.0)));
+        assert_eq!(mask_of("90 80 30% 40%"), Some((90.0, 80.0, 10.0, 20.0)));
+        assert_eq!((mask_of(""), mask_of("1,2,3"), mask_of("a,b,c,d"), mask_of("0,0,100,100"), mask_of("120,0,10,10")), (None, None, None, None, None));
+        assert!(scan_graph(&[], mask_of("75,0,25,25")).starts_with("[0:v:0]drawbox=x=iw*0.7500:y=ih*0.0000:w=iw*0.2500:h=ih*0.2500:color=black:t=fill,scale=640:360"));
+        if crate::tool("ffmpeg").is_none() {
+            eprintln!("ffmpeg is not installed: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("wyvern-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h, frames) = (640usize, 360usize, 75usize);
+        let clip = dir.join("camera.mkv");
+        let mut enc = crate::tool_cmd("ffmpeg").unwrap()
+            .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "640x360", "-r", "25", "-i", "-", "-pix_fmt", "yuv420p", "-color_range", "tv", "-c:v", "ffv1", "-y"])
+            .arg(&clip).stdin(Stdio::piped()).spawn().unwrap();
+        {
+            let mut pipe = enc.stdin.take().unwrap();
+            let mut seed = 7u32;
+            for n in 0..frames {
+                // the room: mid grey with a little grain
+                let mut f = vec![0u8; w * h];
+                for v in f.iter_mut() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = 96 + (seed >> 29) as u8;
+                }
+                // its screen, top right: bright, dark for five frames as the slide changes
+                let lit = if (30..=34).contains(&n) { 0 } else { 210 };
+                for y in 0..90 {
+                    for x in 480..640 {
+                        f[y * w + x] = lit;
+                    }
+                }
+                pipe.write_all(&f).unwrap();
+            }
+        }
+        assert!(enc.wait().unwrap().success());
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        let ctx = Ctx { db: std::sync::Mutex::new(conn), data_dir: dir.clone(), cancels: std::sync::Mutex::new(Default::default()) };
+        let cfg = Cfg(Value::Null);
+        let look = |mask: Option<Mask>| {
+            let (mut events, mut notes, mut summary) = (Vec::new(), Vec::new(), Map::new());
+            picture_events(&ctx, 0, &clip, 25.0, 3.0, "camera", &cfg, &[], false, mask, &mut events, &mut notes, &mut summary).unwrap();
+            (events.iter().map(|e| e.check).collect::<Vec<_>>(), notes, summary)
+        };
+        let (found, _, summary) = look(None);
+        assert!(found.contains(&"region_dropout") || found.contains(&"flicker"), "{found:?}");
+        assert!(summary.get("masked").is_none());
+        let (found, notes, summary) = look(mask_of("75, 0, 25, 25"));
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(summary["masked"], json!([75.0, 0.0, 25.0, 25.0]));
+        assert!(notes.iter().any(|n| n.starts_with("a part of the picture was left out of the checks")), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_graph_is_unchanged_without_boxes() {
-        let g = scan_graph(&[]);
+        let g = scan_graph(&[], None);
         assert!(g.starts_with("[0:v:0]scale=640:360") && g.ends_with("[g][d]vstack"), "{g}");
-        let g = scan_graph(&[win("camera", 70, 384, 340, 330), win("slides", 492, 384, 1116, 624)]);
+        let g = scan_graph(&[win("camera", 70, 384, 340, 330), win("slides", 492, 384, 1116, 624)], None);
         assert!(g.starts_with("[0:v:0]split=3[m][w0][w1];[m]scale=640:360"), "{g}");
         assert!(g.contains("[w1]crop=1116:624:492:384,format=yuv444p,split[w1a][w1b]") && g.ends_with("[g][d][w0g][w0d][w1g][w1d]vstack=inputs=6"), "{g}");
     }
@@ -1289,6 +1453,64 @@ mod tests {
         assert_eq!(ws.top[0], 100);
     }
 
+    /// A black frame with another slide after it than before it is the deck turning its page, or the laptop changing
+    /// what it shows; one with the same slide either side is the capture dropping out.
+    #[test]
+    fn a_page_turned_through_black_is_told_from_a_dropout() {
+        let moving = [9u8; GW * 8];
+        let (a, mut b, black) = (vec![120u8; NB], vec![120u8; NB], vec![16u8; NB]);
+        b[..NB / 8].iter_mut().for_each(|v| *v = 60); // another slide: an eighth of the box is not as it was
+        let mut ws = WinScan::default();
+        let mut n = 0;
+        // slide A, a dropout, A again, the page turned through black to B, B black once more and back, and then
+        // black with only two frames of B after it before the recording ends
+        for (frames, lv) in [(30, &a), (2, &black), (30, &a), (1, &black), (30, &b), (3, &black), (30, &b), (1, &black), (2, &a)] {
+            for _ in 0..frames {
+                n += 1;
+                ws.frame(n, lv, &moving, 1.0);
+            }
+        }
+        ws.settle(None);
+        let got: Vec<(usize, usize, bool)> = ws.across.iter().map(|x| (x.0, x.1, x.2 >= TURN)).collect();
+        assert_eq!(got, vec![(31, 32, false), (63, 63, true), (94, 96, false), (127, 127, true)]);
+        assert_eq!(ws.across[1].2, 7.5);
+        assert_eq!((ws.across_at(32).map(|v| v >= TURN), ws.across_at(63).map(|v| v >= TURN), ws.across_at(40)), (Some(false), Some(true), None));
+        // black from the very first frame has nothing before it to compare with
+        let mut ws = WinScan::default();
+        for (k, lv) in [&black, &black, &a, &a, &a, &a].into_iter().enumerate() {
+            ws.frame(k + 1, lv, &moving, 1.0);
+        }
+        assert!(ws.across.is_empty());
+    }
+
+    /// Real recordings, when a spec names them (WYVERN_TURNS_REAL): the black flashes found in the slide box, and
+    /// how far the picture after each is from the one before.
+    #[test]
+    #[ignore]
+    fn real_turns() {
+        let Ok(spec) = std::env::var("WYVERN_TURNS_REAL") else { return };
+        let spec: Value = serde_json::from_str(&std::fs::read_to_string(spec).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("wyvern-turns-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        let ctx = Ctx { db: std::sync::Mutex::new(conn), data_dir: dir.clone(), cancels: std::sync::Mutex::new(Default::default()) };
+        let cfg = Cfg(Value::Null);
+        for r in spec["runs"].as_array().unwrap() {
+            let g = |k: usize| r["box"][k].as_i64().unwrap();
+            let wins = [win("slides", g(0), g(1), g(2), g(3))];
+            let (mut events, mut notes, mut summary) = (Vec::new(), Vec::new(), Map::new());
+            picture_events(&ctx, 0, Path::new(r["file"].as_str().unwrap()), r["fps"].as_f64().unwrap(), r["seconds"].as_f64().unwrap(), "programme", &cfg, &wins, false, None, &mut events, &mut notes, &mut summary).unwrap();
+            let mut out = Vec::new();
+            for e in events.iter().filter(|e| e.check == "window_black" && e.d.get("long").is_none()) {
+                for (fl, ac) in e.d["flashes"].as_array().unwrap().iter().zip(e.d["across"].as_array().unwrap()) {
+                    out.push(json!([fl[0], fl[1], ac, e.d.get("turn").is_some(), e.conf]));
+                }
+            }
+            println!("REAL {}", json!({"file": r["file"], "flashes": out, "windows": summary["windows"]}));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The real filter graph over a small recording made for the test: a camera box that
     /// moves and then holds for 20 frames, and a slide box that drops to black twice.
     #[test]
@@ -1341,7 +1563,7 @@ mod tests {
         let conn = db::open(&dir.join("t.db")).unwrap();
         let ctx = Ctx { db: std::sync::Mutex::new(conn), data_dir: dir.clone(), cancels: std::sync::Mutex::new(Default::default()) };
         let cfg = Cfg(Value::Null);
-        let sc = scan_pass(&ctx, 0, &clip, 25.0, 3.0, &cfg, &[cam, slides], false, false).unwrap().unwrap();
+        let sc = scan_pass(&ctx, 0, &clip, 25.0, 3.0, &cfg, &[cam, slides], false, false, None).unwrap().unwrap();
         assert_eq!(sc.frames, frames);
         assert_eq!(sc.wins.len(), 2);
         // the camera box held from frame 31 to 50; the slide box changed only around the flashes
@@ -1350,15 +1572,20 @@ mod tests {
         let (bursts, long) = black_flashes(&sc.wins[1], 25.0, false, 3.0);
         assert_eq!(bursts, vec![vec![(20, 3), (60, 1)]]);
         assert!(long.is_empty());
+        // the same slide comes back after each: dropouts, not page turns
+        let ac = &sc.wins[1].across;
+        assert_eq!(ac.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), vec![(20, 22), (60, 60)]);
+        assert!(ac.iter().all(|x| x.2 < 1.0), "{ac:?}");
         assert!(black_flashes(&sc.wins[0], 25.0, false, 3.0).0.is_empty());
         // the same boxes on the whole chain: events with the box they were found in
         let (mut events, mut notes, mut summary) = (Vec::new(), Vec::new(), Map::new());
         let wins = [win("camera", 20, 120, 120, 120), win("slides", 160, 120, 460, 220)];
-        picture_events(&ctx, 0, &clip, 25.0, 3.0, "programme", &cfg, &wins, false, &mut events, &mut notes, &mut summary).unwrap();
+        picture_events(&ctx, 0, &clip, 25.0, 3.0, "programme", &cfg, &wins, false, None, &mut events, &mut notes, &mut summary).unwrap();
         let of = |k: &str| events.iter().filter(|e| e.check == k).map(|e| (e.f0, e.frames, e.conf)).collect::<Vec<_>>();
         assert_eq!(of("window_freeze"), vec![(31, 20, "high")]);
         assert_eq!(of("window_black"), vec![(20, 41, "high")]);
         let flash = events.iter().find(|e| e.check == "window_black").unwrap();
+        assert!(flash.d.get("turn").is_none() && flash.d["across"].as_array().unwrap().len() == 2, "{:?}", flash.d);
         assert_eq!((flash.d["count"].clone(), flash.d["black_frames"].clone(), flash.d["window"].clone()), (json!(2), json!(4), json!("slides")));
         assert!(of("flicker").is_empty() && of("stutter").is_empty() && of("region_dropout").is_empty(), "{:?}", events.iter().map(|e| (e.check, e.f0, e.frames)).collect::<Vec<_>>());
         assert_eq!(summary["windows"][0]["freezes"], json!(1));

@@ -225,11 +225,11 @@ pub fn collect(c: &Connection, show_id: i64, o: &Opts) -> Result<Report> {
             copies.entry(i(&cp, "asset_id").unwrap_or(0)).or_default().push((s(&cp, "status"), s(&cp, "name")));
         }
         let mut sidecars: HashMap<i64, i64> = HashMap::new();
-        for r in db::q(c, "SELECT companion_of, COUNT(*) n FROM assets WHERE show_id=? AND companion_of IS NOT NULL AND status NOT IN ('duplicate','excluded') GROUP BY companion_of", &[json!(show_id)])? {
+        for r in db::q(c, "SELECT companion_of, COUNT(*) n FROM assets WHERE show_id=? AND companion_of IS NOT NULL AND status NOT IN ('duplicate','excluded','replaced') GROUP BY companion_of", &[json!(show_id)])? {
             sidecars.insert(i(&r, "companion_of").unwrap_or(0), i(&r, "n").unwrap_or(0));
         }
         let checks: HashMap<String, String> = crate::inspect::catalogue().as_array().cloned().unwrap_or_default().iter().map(|x| (s(x, "id"), s(x, "name"))).collect();
-        let hide = if o.left_out { "('duplicate')" } else { "('duplicate','excluded')" };
+        let hide = if o.left_out { "('duplicate','replaced')" } else { "('duplicate','excluded','replaced')" };
         for a in db::q(
             c,
             &format!(
@@ -571,17 +571,18 @@ pub fn collect(c: &Connection, show_id: i64, o: &Opts) -> Result<Report> {
                     when: String::new(), name: text, path: String::new(), facts: vec![], flags: vec![(state, String::new())], seconds: 0.0, bytes: 0, pic: Pic::None, thumbs: vec![],
                 });
             };
-            // a cancelled session is owed nothing: it is listed as cancelled, with why
-            if i(se, "cancelled") == Some(1) {
+            // a session that was cancelled, or that the client asked not to have recorded, is owed nothing: it is
+            // listed as what it is, with why
+            if let Some(why) = crate::changes::off(se) {
                 if !items.iter().any(|x| x.session_id == sid) {
-                    say("info", crate::changes::words(c, se).unwrap_or_else(|| "This session was cancelled.".into()));
+                    say("info", crate::changes::words(c, se).unwrap_or_else(|| format!("This session: {why}.")));
                 }
                 continue;
             }
             if recs && i(se, "record").unwrap_or(1) != 0 && !items.iter().any(|x| x.what == "recording" && x.session_id == sid) {
                 // a recording filed under another session may still run through this one
                 let span = sort::session_span(se);
-                let through = db::q(c, "SELECT file_name, rec_start, rec_end, session_id FROM assets WHERE show_id=? AND space_id IS ? AND kind IN ('video','audio') AND status NOT IN ('duplicate','excluded')", &[json!(show_id), json!(space)])?
+                let through = db::q(c, "SELECT file_name, rec_start, rec_end, session_id FROM assets WHERE show_id=? AND space_id IS ? AND kind IN ('video','audio') AND status NOT IN ('duplicate','excluded','replaced')", &[json!(show_id), json!(space)])?
                     .into_iter()
                     .find(|a| match (span, probe::parse_dt(&s(a, "rec_start")), probe::parse_dt(&s(a, "rec_end"))) {
                         (Some((sa, sb)), Some(ra), Some(rb)) => (rb.min(sb) - ra.max(sa)).num_seconds() >= 60,

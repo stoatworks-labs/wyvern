@@ -23,6 +23,7 @@ mod finishapi;
 mod fonts;
 mod graphics;
 mod handoff;
+mod held;
 mod inspect;
 mod jobs;
 mod keep;

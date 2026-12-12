@@ -583,6 +583,22 @@ has **Change on the day…** beside its ordinary editing:
 - **Back to how it was** undoes the change; setting a session back by hand to what the
   schedule had does the same.
 
+**Not recorded at the client's request** is a state of its own, beside *on* and
+*cancelled*: a session that took place and that the client asked not to have filmed.
+It is not missing and not cancelled. Nothing is owed for it: the board, the report, the
+editor's notes and the list of decks awaited say so, and where there is nothing its
+cells read "not needed" with the reason, not "not yet". A recording that runs through
+such a session is flagged, because that is something to be told.
+
+**Artwork is for a speaker and a title, not for a slot.** Each piece filed to a session
+keeps who it was made for (the session's title and speakers when it was filed; if the
+session had already changed and the file's name carries the earlier speaker's name,
+that speaker). After a swap the overlay the slot had is the other speaker's: it is not
+laid on the new speaker's timeline or finished file, the board's Artwork cell says
+"made for another speaker" with the piece and both names, and the editor's notes say
+it. Reading the same pack again does not make it the new speaker's. Setting the
+piece's session again by hand on the Artwork page says it is right after all.
+
 **Names.** Windows cannot open a folder whose name ends in a full stop or a space, and
 a speaker who is "Jr." or a title cut to length at a full stop makes one. No part of any
 path Wyvern makes ends in either, wherever the name came from, and none is one of the
@@ -643,6 +659,51 @@ otherwise it is made again and the one before kept as `OLD`.
 **A computer on its battery** is said on the Hand-off page above the drives: a long
 copy started on one can run it flat part-way.
 
+**A page turned through black is the deck's own.** A dark deck that animates its page
+turn, and a laptop going between its editing view and its slideshow, put one or two
+black frames in the slide box at every change. A capture dropout falls anywhere and the
+same slide comes back; these fall only where the slide changes. So each flash carries
+how far the picture before it is from the picture after it (the slide box as a 32 by 18
+grid, three frames either side, mean difference out of 255), and a burst in which every
+flash is across a change of 3 or more is called a page turn: low confidence, so not on
+the board or the timeline as a fault, and **not patched**. A burst with any flash that
+returns to the same slide is a dropout and is patched as before. On the Talks page a
+session can overrule either way, with the reason: *the deck's own, leave them all* or
+*faults all the same, patch them*. The editor's notes say how many flashes were left,
+why, and that nobody has looked at them unless somebody said so.
+
+**Where a talk's level is reached.** The level detector starts a talk on the room's
+murmur when a recording is quiet, and a time set by hand "where the sound starts" can
+be off-microphone sound two minutes before the first word. So a start, found or set,
+is checked against the talk's own usual level: the first whole minute whose median is
+within 3 dB of it, then the biggest step up near that minute. A start more than 8 dB
+under the usual level, whose level is not reached for 15 seconds or more, is flagged
+on the board, the Talks page and in the notes with the time the level is reached.
+Where the camera's sound was laid into the programme's, the talk is found in the
+repaired sound, not in the dead original.
+
+**Dead sound at an edge.** A talk that begins or ends where the recording's sound is
+dead (a minute or more of it, well inside the slot) is not cut clean: it may have
+begun, or run on, in the dead part. The board and the notes say which.
+
+**A part of a camera's picture can be left out.** The room's own projection screen in
+the corner of a locked-off camera changes slide, and reads as flicker or as part of
+the picture dropping out; so does a speaker's arm crossing it. A space has *Left out
+of camera checks* (left, top, width, height, in percent): that part is painted black
+before the whole picture is measured for camera recordings of that space, and the
+inspection says what was left out. Over six tenths of the picture is refused: a check
+that looked at little must not read as a pass.
+
+**A finding nobody has looked at is a place to look.** The Hand-off page lists what
+the detectors found on the job by kind, each with *I have looked at one*. Until that
+is said for a kind, the editor's notes mark every finding of it with a star and say
+so underneath: found by a detector, not yet looked at by a person on this job, a place
+to look and not a fault.
+
+**Where a finding falls.** In the editor's notes, a finding in the seconds kept before
+the talk starts or after it ends says so; and patch clips that fall after the last
+word are said to be most likely the laptop being unplugged, not the feed losing lock.
+
 ### How this was checked
 
 - **Far too quiet**, on the job's own faulty recording (read where it lies, nothing
@@ -679,6 +740,26 @@ copy started on one can run it flat part-way.
   what a Mac says of its power read.
 - **Not checked**: a scan that comes back short has not been seen on this machine
   since the software fallback went in (the rule is tested on numbers only).
+- **Page turns**, on four of the job's own recordings, read where they lie
+  (`WYVERN_TURNS_REAL=<list> cargo test -- --ignored real_turns`, ten minutes): the
+  dark deck the job found by eye to be turning its own pages, 33 flashes, all 33 across
+  a change (6.9 to 17.3), all left; the talk with real dropouts, 231 flashes (the job's
+  own log: 231), 218 of them back to the same slide (0.0 to 2.6), no burst called a
+  turn, all patched, 851 black frames (the job: 851); a talk with two flashes, one of
+  each. A fourth talk's 14 flashes, which the job patched as faults, are all across a
+  change (15.7 to 41.7): frames show the laptop going between Keynote's editor and its
+  slideshow. Wyvern leaves them and says so; a person can overrule it.
+- **Where the level is reached**, on the scratch copy of the reference job: 39 talks
+  found, five starts flagged, between 18 and 78 seconds under their level. The rule
+  was first written another way and gave wrong times on the job's real murmur
+  recording; the one described is the one that matched it.
+- **The camera mask**: a made clip of a room with a bright screen in one corner that
+  goes dark for five frames. Unmasked, part of the picture is reported as dropping out;
+  with that corner left out nothing is, and the inspection says what was left out.
+  Not tried on a real camera recording.
+- Unit tests for the rest: an edge against dead sound, a page turn left and a dropout
+  patched, what the notes say of a finding outside the talk and of a kind nobody has
+  looked at.
 
 ## What leaves the building
 
@@ -795,6 +876,113 @@ a report, a LUT or a font from its page is a request, and does delete it.
   against names written in both spellings, and the link reading against this Mac's own
   `ioreg` output). The clone check is macOS only: elsewhere every file is read.
 
+## After a thing is made
+
+What is made does not stay true by itself: a file is replaced, a talk's times are
+corrected, a drive leaves and something is made after it. All of this comes from the
+last day and a half of the job Wyvern is modelled on.
+
+**A file replaced under its own name.** A recording that arrives first as a copy taken
+while the recorder ran, then whole under the same name and path, is a new recording:
+it gets a row of its own, and the one before is marked *replaced* and points to it.
+Nothing measured from the short one (its length, its inspection, where its talk is)
+describes the whole one, because none of it is carried over; what a person had set by
+hand for it (session, space, kind) is. In storage the earlier file is set aside as
+`name OLD.ext`, never written over.
+
+**What each thing was made from.** An editor's folder, a finished file and a timeline
+in Resolve each keep what they were made from: the talk's times, each track's files
+(name, size, time, where it is cut), what inspection had found, what is done about
+the slide blacks, the layout. *Deliverables* compares that with now: a thing made
+before a change is amber, "behind", and says what is no longer as it was ("the talk's
+start or end", "the voice track", "what inspection found"). Making it again brings it
+up to date; the one there is kept.
+
+**The drive leaves when its owner says so.** The last act of every copy out is a
+record of exactly what the drive holds: every file's place, size and time, and a
+checksum of the small ones. It is taken while the copy still holds the drive, kept in
+Wyvern's data folder, one file a copy, never written over. A drive that is not there
+is refused; nothing is made under `/Volumes` and nothing waits for it.
+
+**An update for a drive that has gone.** *Make an update…* (Hand-off page, beside the
+drive) compares the folder here with that record and with every update made since,
+and writes a zip of what is new or changed to `09_UPDATES/<drive>` in the show folder:
+
+- laid out from the top of the drive, so it merges into the folders that are there;
+- names put together as an exFAT or NTFS drive holds them (a Mac hands "é" over as
+  two characters; Wyvern's own table of Unicode's composed forms puts them together,
+  made from Python's `unicodedata` 16.0.0 and checked against it);
+- pictures and sound stored as they are, text squeezed, each file's time kept;
+- a READ ME inside and beside it: what it is, its number, that updates go on in order,
+  the command for a Mac (`ditto -x -k "<zip>" "/Volumes/<drive>"`; a double-click
+  does *not* merge a zip into folders that are there, it makes a second folder), what
+  to do on Windows, and every file it adds or replaces. Where the earlier version of
+  a file was kept here as `OLD`, that goes too.
+
+The zip is written under a temporary name, read back and counted before it gets its
+name; one of the same name is set aside, not written over. Each update is kept with
+what it carried, so the next carries only what came after; a new copy to the drive
+starts the list again. With nothing new, no zip is made and that is said. *Sent…*
+notes how an update went (by what route, to whom, the link, a note) against what it
+carried. Wyvern does not send anything itself.
+
+**Resolve, when its library goes.** When the network under a cloud or server project
+goes, Resolve gives no error: it goes on answering, saves nothing and writes half a
+project file. The link asks Resolve for its project library before anything, after
+the project is opened, after the timeline is built, after the save and after the
+project file is written; the first step found to have run without one stops
+everything after it and says which. A save that did not happen is a failure, not a
+note. Every send asks first, so a run of sessions stops at once and asks nothing more
+of a Resolve in that state.
+
+**In and Out marks.** A timeline is built with In and Out marks round what was asked
+for (set last: folding clips into one clears them), so a render of the marked range
+ends where the programme does even when a still runs on. A restart of Resolve was
+seen to clear the marks of 78 timelines of 80. Wyvern keeps what it set; *Put In/Out
+marks back* sets them again on the timelines of the open project that have none, one
+call each, and saves. Marks that are there, moved or not, are left. Reading a
+timeline back says whether its marks are as set, moved or gone, and waits and reads
+again before calling a track switch wrong: a timeline only just opened can still read
+as the one before.
+
+**Smaller things.** Every file a long job depends on is written whole or not at all
+(a temporary file, then a rename), and every text file with its encoding named: a
+Python started by another program is not in UTF-8 and one accented name emptied a
+state file. A running job that has said nothing for 25 minutes says so on the Activity
+page: a job that is stuck looks like one that is running.
+
+### How this was checked
+
+- Unit tests on scratch folders: a file replaced under its name takes the place of
+  the one before and keeps what was set by hand; what changed since a thing was made
+  is named; a drive is recorded, a note is written again, a track made again at the
+  same length and a new session's timeline arrives, and the update carries those four
+  and nothing else, unpacks with `ditto` into the folders that are there with the
+  times kept, after which nothing is left to send; the next update carries only what
+  came after; a zip of the same name is kept as `OLD`; one stopped part-way leaves
+  nothing. 44 names put together and compared with Python's answer.
+- On the scratch copy of the reference job: the editor's folders were copied to a
+  folder standing in for a drive (60 files copied, 577 there already) and the record
+  taken, 637 files; one session's folder was then made again with a new note; the
+  update carried 10 files (6 new, 4 in place of the one there, 539 MB), unpacked with
+  `ditto` to the same bytes at the right places; marked as sent; asked for again, it
+  said there was nothing new; a drive with no record was refused.
+- A folder made before a change was marked behind on *Deliverables* when the session's
+  slide blacks were set to be left, and not once that was undone. With seven of its 79
+  sessions carrying what they were made from, the board loaded in 0.03 s; with every
+  session carrying it, it has not been timed.
+- The Resolve link against the stand-in only: a library that goes after the second
+  clip is laid stops the send before the save, and nothing is saved or exported; one
+  gone beforehand has nothing opened or made; through the running app, two sends to a
+  stand-in with no library both failed saying so and asked nothing of it, and built
+  once it was back. Marks: set at build, cleared in the stand-in's state as a restart
+  does, put back on the one timeline that had none, the one moved by hand left.
+- **Not checked:** an update on a real exFAT or NTFS drive (the reference job proved
+  the same layout and command on a scratch exFAT image; here it was APFS). What a real
+  Resolve gives for its library when a cloud project loses its network is taken from
+  the job's script, which tests the same call for an empty answer; nothing was run
+  against a real Resolve, and `SetMarkInOut` is used as the job's scripts use it.
+
 ## Reports
 
 *Reports* (under the show) makes a record of the event to hand over or file, in the
@@ -901,6 +1089,7 @@ crates/wyvern/src
   handoff.rs    the editor's folders, slide patches, status sheet
   onecopy.rs    one copy of every recording: built, proved, final days, late footage
   push.rs       copies out to drives: only what is lacking, every file proved
+  held.rs       what a drive held when it left, and an update zip for it once it has gone
   names.rs      names that are the same however a disk spells them (names_data.rs: tables)
   keep.rs       nothing deleted or written over: what is replaced is kept as "name OLD"
   resolve.rs    the link to DaVinci Resolve
@@ -1028,6 +1217,22 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
   not by dates in the files. Unpacking a `.zip` anywhere but on a Mac uses a built-in
   reader that has not been run.
 - Captions and a who-speaks-when list are not made: Wyvern has no transcriber.
+- Sending: Wyvern makes the update and notes where it went; it does not upload to a
+  transfer service or write the message that goes with the link.
+- Sound recorders that drop blocks (a desk recording to a USB stick that loses a
+  second or two every half minute): such a file is not followed two minutes at a time
+  to place it, so it is placed badly or not at all, and Wyvern does not say that this
+  is why.
+- A talk given wholly outside its published slot, on the recording of the session
+  before, is found only if its times are set by hand; the one copy of every recording
+  files recordings by the schedule, so set the times (or record a change on the day)
+  before a day is made final.
+- A person's report against a check that passed ("the overlay is wrong") has nowhere
+  to be recorded against that check; a change on the day or a note is the nearest.
+- Page turns are told from dropouts by what is either side of the black. A fault that
+  happens to fall exactly on a slide change is called a page turn and left.
+- A shared sheet that people also type into is not something Wyvern writes to: its
+  status is its own pages and the files it makes.
 - Colour: only the colour space can be set by hand. A recording with a wrong range or
   matrix flag is reported, and still converted as flagged.
 - Colour: a LUT that gives code values, into a video-range result, clips anything it

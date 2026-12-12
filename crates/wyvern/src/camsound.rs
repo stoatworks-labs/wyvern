@@ -117,7 +117,7 @@ impl Plan {
                 c,
                 "SELECT a.*, t.content AS content FROM assets a JOIN recording_types t ON t.id=a.type_id
                  WHERE a.show_id=? AND a.space_id=? AND t.content IN ('camera','programme') AND a.kind IN ('video','audio')
-                   AND a.status NOT IN ('duplicate','excluded') AND a.acodec IS NOT NULL ORDER BY a.rec_start, a.id",
+                   AND a.status NOT IN ('duplicate','excluded','replaced') AND a.acodec IS NOT NULL ORDER BY a.rec_start, a.id",
                 &[asset["show_id"].clone(), asset["space_id"].clone()],
             )? {
                 let (Some(start), Some(dur)) = (finish::start_of(&a), f(&a, "duration")) else { continue };

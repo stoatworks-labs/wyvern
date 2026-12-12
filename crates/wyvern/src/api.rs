@@ -210,6 +210,10 @@ async fn t_update(State(c): S, Path((table, id)): Path<(String, i64)>, Json(body
         }
     }
     db::update_row(&conn, t, id, &body)?;
+    // a start or end set by hand gets the same look as one found in the sound
+    if table == "sessions" && (body.get("cut_start").is_some() || body.get("cut_end").is_some()) {
+        crate::talks::recheck(&conn, &c.data_dir, id)?;
+    }
     let row = db::must(&conn, &format!("SELECT * FROM {} WHERE id=?", t.name), &[json!(id)], "row")?;
     after_change(&conn, &table, if table == "shows" { Some(id) } else { i(&row, "show_id") })?;
     Ok(Json(row))
@@ -293,14 +297,14 @@ async fn summary(State(c): S, Path(id): Path<i64>) -> R {
                     COALESCE(SUM({safe}),0) safe,
                     COALESCE(SUM(a.verdict='ISSUES'),0) issues, COALESCE(SUM(a.verdict='CHECK'),0) to_check,
                     COALESCE(SUM(a.verdict='CLEAN'),0) clean, COALESCE(SUM(a.verdict='ERROR'),0) unreadable
-             FROM (SELECT * FROM assets WHERE show_id=?1 AND status NOT IN ('duplicate','excluded')) a"
+             FROM (SELECT * FROM assets WHERE show_id=?1 AND status NOT IN ('duplicate','excluded','replaced')) a"
         ),
         &[json!(id)],
         "summary",
     )?;
     let recorded = db::must(
         &conn,
-        "SELECT COUNT(*) want, COALESCE(SUM(EXISTS(SELECT 1 FROM assets a WHERE a.session_id=s.id AND a.status NOT IN ('duplicate','excluded'))),0) have
+        "SELECT COUNT(*) want, COALESCE(SUM(EXISTS(SELECT 1 FROM assets a WHERE a.session_id=s.id AND a.status NOT IN ('duplicate','excluded','replaced'))),0) have
          FROM sessions s WHERE show_id=? AND record=1 AND cancelled=0",
         &[json!(id)],
         "summary",
@@ -545,7 +549,7 @@ async fn rules_try(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) ->
 /// Read the show's filters over every recording already in it, and say what changed.
 async fn rules_apply(State(c): S, Path(id): Path<i64>) -> R {
     let conn = c.db();
-    let look = "SELECT id, space_id, type_id, session_id, rec_start, status, dest_rel FROM assets WHERE show_id=? AND status!='duplicate' ORDER BY companion_of IS NOT NULL, id";
+    let look = "SELECT id, space_id, type_id, session_id, rec_start, status, dest_rel FROM assets WHERE show_id=? AND status NOT IN ('duplicate','replaced') ORDER BY companion_of IS NOT NULL, id";
     let before = db::q(&conn, look, &[json!(id)])?;
     for a in &before {
         sort::derive(&conn, i(a, "id").unwrap_or(0))?;
@@ -632,8 +636,17 @@ async fn assets_action(State(c): S, Json(body): Json<Value>) -> R {
 
 async fn jobs_list(State(c): S, Path(id): Path<i64>) -> R {
     let conn = c.db();
+    // how long each running job has said nothing: a job is watched by its output, not by its being there
+    let now = chrono::Local::now().naive_local();
+    let mut active = db::q(&conn, "SELECT * FROM jobs WHERE show_id=? AND status IN ('queued','running') ORDER BY status='queued', id LIMIT 300", &[json!(id)])?;
+    for j in active.iter_mut().filter(|j| s(j, "status") == "running") {
+        let last = if s(j, "said_at").is_empty() { s(j, "started_at") } else { s(j, "said_at") };
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(&last, "%Y-%m-%dT%H:%M:%S") {
+            j["quiet_s"] = json!((now - t).num_seconds().max(0));
+        }
+    }
     Ok(Json(json!({
-        "active": db::q(&conn, "SELECT * FROM jobs WHERE show_id=? AND status IN ('queued','running') ORDER BY status='queued', id LIMIT 300", &[json!(id)])?,
+        "active": active,
         "recent": db::q(&conn, "SELECT * FROM jobs WHERE show_id=? AND status NOT IN ('queued','running') ORDER BY finished_at DESC, id DESC LIMIT 100", &[json!(id)])?,
         "queued": db::must(&conn, "SELECT COUNT(*) n FROM jobs WHERE show_id=? AND status='queued'", &[json!(id)], "count")?["n"],
     })))
@@ -672,7 +685,7 @@ async fn recordings_csv(State(c): S, Path(id): Path<i64>) -> Result<Response, E>
                 s.speakers, s.title, a.verdict, a.hash_algo, a.hash, a.size, a.sort_status, a.sort_note, a.status
          FROM assets a LEFT JOIN spaces sp ON sp.id=a.space_id LEFT JOIN recording_types t ON t.id=a.type_id
          LEFT JOIN sessions s ON s.id=a.session_id
-         WHERE a.show_id=? AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.file_name",
+         WHERE a.show_id=? AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.file_name",
         &[json!(id)],
     )?;
     let mut w = csv::Writer::from_writer(Vec::new());

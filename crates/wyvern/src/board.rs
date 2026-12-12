@@ -30,7 +30,7 @@ pub fn recordings(c: &Connection, show_id: i64) -> Result<Vec<Rec>> {
     for a in db::q(
         c,
         "SELECT a.*, t.content AS content FROM assets a JOIN recording_types t ON t.id=a.type_id
-         WHERE a.show_id=? AND a.space_id IS NOT NULL AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.id",
+         WHERE a.show_id=? AND a.space_id IS NOT NULL AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.id",
         &[json!(show_id)],
     )? {
         let (Some(start), Some(dur)) = (finish::start_of(&a), f(&a, "duration")) else { continue };
@@ -94,6 +94,53 @@ fn cell(state: &str, text: impl Into<String>, items: Vec<Value>) -> Value {
     json!({"state": state, "text": text.into(), "items": items})
 }
 
+/// Mark what was made before a later change: a finished file, an editor's folder or a
+/// Resolve timeline whose session's times, files, findings or layout are no longer what
+/// it was made from. Each such item says which; its cell turns to a warning.
+pub fn mark_behind(c: &Connection, show_id: i64, board: &mut Value) -> Result<()> {
+    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[json!(show_id)], "show")?;
+    let layouts = db::q(c, "SELECT * FROM layouts WHERE show_id=?", &[json!(show_id)])?;
+    let Some(rows) = board["sessions"].as_array_mut() else { return Ok(()) };
+    for row in rows.iter_mut() {
+        let kept = |it: &Value| it["status"] == json!("done") && it["detail"]["made_from"].is_object();
+        if !row["cells"].as_object().map(|m| m.values().any(|cl| cl["items"].as_array().into_iter().flatten().any(kept))).unwrap_or(false) {
+            continue;
+        }
+        let Some(se) = db::one(c, "SELECT * FROM sessions WHERE id=?", &[row["id"].clone()])? else { continue };
+        let Ok(now) = crate::handoff::made_from(c, &show, &se) else { continue };
+        let mut any = false;
+        for cl in row["cells"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+            let mut told = false;
+            for it in cl["items"].as_array_mut().into_iter().flatten().filter(|it| kept(it)) {
+                let mut n = now.clone();
+                if let Some(l) = layouts.iter().find(|l| it["what"] == json!("output") && l["id"] == it["detail"]["layout_id"]) {
+                    n["layout"] = json!(crate::render::layout_part(l));
+                }
+                let b = crate::timeline::behind(&it["detail"]["made_from"], &n);
+                if !b.is_empty() {
+                    it["behind"] = json!(b);
+                    told = true;
+                }
+            }
+            if told {
+                any = true;
+                if cl["state"] == json!("good") {
+                    cl["state"] = json!("warn");
+                }
+                cl["text"] = json!(format!("{}, behind", s(cl, "text")));
+            }
+        }
+        if any {
+            let states: Vec<String> = row["cells"].as_object().into_iter().flat_map(|m| m.values()).map(|cl| s(cl, "state")).collect();
+            row["state"] = json!(states.iter().fold("none", |w, st| worst(w, st)));
+            for k in ["good", "warn", "bad"] {
+                row[k] = json!(states.iter().filter(|st| st.as_str() == k).count());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn rec_item(r: &Rec, a: f64, b: f64) -> Value {
     json!({"what": "recording", "asset_id": r.asset["id"], "name": r.asset["file_name"], "from": talks::hms(r.start.round() as i64), "to": talks::hms((r.start + r.dur).round() as i64),
            "covers": ((r.start + r.dur).min(b) - r.start.max(a)).max(0.0).round(), "placed": if r.asset["sync"]["confident"] == json!(true) { "by its sound" } else if finish::has_clock(&r.asset) { "by its clock" } else { "by its file's date" }})
@@ -105,7 +152,7 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
     let sessions = db::q(c, "SELECT * FROM sessions WHERE show_id=? ORDER BY date, start_time, space_id, id", &[json!(show_id)])?;
     let events = db::q(c, "SELECT e.id, e.asset_id, e.check_id, e.start, e.end, e.confidence, e.detail, e.snapshot FROM events e JOIN assets a ON a.id=e.asset_id WHERE a.show_id=? ORDER BY e.asset_id, e.start", &[json!(show_id)])?;
     let outputs = db::q(c, "SELECT * FROM outputs WHERE show_id=? ORDER BY id", &[json!(show_id)])?;
-    let art = db::q(c, "SELECT id, role, space_id, session_id, name FROM graphics WHERE show_id=? AND superseded_by IS NULL ORDER BY id", &[json!(show_id)])?;
+    let art = db::q(c, "SELECT id, role, space_id, session_id, name, for_title, for_speakers FROM graphics WHERE show_id=? AND superseded_by IS NULL ORDER BY id", &[json!(show_id)])?;
     let layouts = db::q(c, "SELECT id, name FROM layouts WHERE show_id=? AND enabled=1 ORDER BY id", &[json!(show_id)])?;
     let any = |content: &str| recs.iter().any(|r| r.content == content);
     let (any_cam, any_slides, any_art) = (any("camera"), any("slides"), art.iter().any(|g| matches!(s(g, "role").as_str(), "overlay" | "card")));
@@ -234,18 +281,39 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
         cells.insert("talk".into(), match &cut {
             Some((x, y, how_a, how_b)) => {
                 let edge = how_a == "at recording edge" || how_b == "at recording edge";
-                cell(if edge { "warn" } else { "good" }, format!("{}–{}{}", talks::hms(*x), talks::hms(*y), if edge { ": at a recording's edge" } else if how_a == "set by hand" || how_b == "set by hand" { ": set by hand" } else { "" }),
-                     vec![json!({"what": "talk", "start": x, "end": y, "start_edge": how_a, "end_edge": how_b, "note": se["cut_note"], "found": se["bounds"]})])
+                let dead = how_a == "after dead sound" || how_b == "at dead sound";
+                // a start that the sound does not hold its level from: a cough, a microphone check, the room
+                let quiet = talks::opens_quietly(se);
+                let words = match quiet {
+                    Some(Some(t)) => format!(": the start may be early, the talk's level is reached at about {}", talks::hms(t)),
+                    Some(None) => ": the start is well under the talk's level, which no whole minute reaches".to_string(),
+                    None if dead => format!(": against dead sound in the recording, the talk may {} in it", match (how_a == "after dead sound", how_b == "at dead sound") {
+                        (true, true) => "have begun and may run on",
+                        (true, false) => "have begun",
+                        _ => "run on",
+                    }),
+                    None if edge => ": at a recording's edge".to_string(),
+                    None if how_a == "set by hand" || how_b == "set by hand" => ": set by hand".to_string(),
+                    None => String::new(),
+                };
+                cell(if edge || dead || quiet.is_some() { "warn" } else { "good" }, format!("{}–{}{words}", talks::hms(*x), talks::hms(*y)),
+                     vec![json!({"what": "talk", "start": x, "end": y, "start_edge": how_a, "end_edge": how_b, "note": se["cut_note"], "found": se["bounds"], "steady_at": quiet.flatten(), "opens_quietly": quiet.is_some()})])
             }
             None if used.is_empty() => cell("none", "", vec![]),
             None if se["bounds"].is_object() => cell("bad", "not found in the sound", vec![json!({"what": "talk", "found": se["bounds"]})]),
             None => cell("none", "not looked for", vec![]),
         });
         // its artwork
-        let mine = |role: &str| art.iter().find(|g| s(g, "role") == role && g["session_id"].as_i64() == sid);
+        // its own: filed to it, and made for who it now is (after a swap what the slot had is the other speaker's)
+        let mine = |role: &str| art.iter().find(|g| s(g, "role") == role && g["session_id"].as_i64() == sid && crate::graphics::not_for(g, se).is_none());
         let (overlay, card) = (mine("overlay"), mine("card"));
-        let items: Vec<Value> = [overlay, card].iter().flatten().map(|g| json!({"what": "artwork", "graphic_id": g["id"], "name": g["name"], "role": g["role"]})).collect();
+        let mut items: Vec<Value> = [overlay, card].iter().flatten().map(|g| json!({"what": "artwork", "graphic_id": g["id"], "name": g["name"], "role": g["role"]})).collect();
+        let strays: Vec<&Value> = art.iter().filter(|g| g["session_id"].as_i64() == sid && crate::graphics::not_for(g, se).is_some()).collect();
+        for g in &strays {
+            items.push(json!({"what": "artwork", "graphic_id": g["id"], "name": g["name"], "role": g["role"], "not_for": crate::graphics::not_for(g, se)}));
+        }
         cells.insert("art".into(), match (overlay.is_some(), card.is_some()) {
+            (a, b) if !strays.is_empty() && !(a && b) => cell("warn", "made for another speaker", items),
             (true, true) => cell("good", "overlay and title card", items),
             (true, false) => cell("warn", "no title card", items),
             (false, true) => cell("warn", "no overlay", items),
@@ -304,13 +372,25 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
                 }
             });
         }
-        // a cancelled session is owed nothing: what there is for it is shown, what there is not is not a fault
-        let cancelled = i(se, "cancelled") == Some(1);
-        if cancelled {
+        // A session that is off (cancelled, or not recorded at the client's request) is owed nothing: what there is
+        // for it is shown, what there is not is not a fault.
+        let off = crate::changes::off(se);
+        if let Some(why) = off {
             for (_, c) in cells.iter_mut() {
-                if matches!(c["state"].as_str(), Some("bad") | Some("warn")) {
+                // what is not there is not "not yet": it is not needed, and says why
+                let nothing = c["state"] == json!("none") && c["items"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+                if nothing || matches!(c["state"].as_str(), Some("bad") | Some("warn")) {
                     c["state"] = json!("none");
-                    c["text"] = json!("cancelled");
+                    c["text"] = json!(format!("not needed: {why}"));
+                }
+            }
+            // a recording that runs through a session the client asked not to have recorded is something to be told
+            if i(se, "cancelled") == Some(2) {
+                for k in ["programme", "camera", "slides"] {
+                    if let Some(c) = cells.get_mut(k).filter(|c| c["items"].as_array().map(|a| !a.is_empty()).unwrap_or(false)) {
+                        c["state"] = json!("warn");
+                        c["text"] = json!("a recording runs through it: the client asked for this session not to be recorded");
+                    }
                 }
             }
         }
@@ -319,7 +399,7 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
         rows.push(json!({
             "id": se["id"], "title": se["title"], "speakers": se["speakers"], "date": se["date"], "start_time": se["start_time"], "end_time": se["end_time"], "space_id": se["space_id"],
             "from": hm(a), "to": hm(b), "seconds": b - a, "talk_found": found, "state": state, "good": counts("good"), "warn": counts("warn"), "bad": counts("bad"), "cells": cells,
-            "cancelled": cancelled, "changed": crate::changes::words(c, se),
+            "cancelled": off.is_some(), "off": off, "changed": crate::changes::words(c, se),
         }));
     }
     Ok(json!({"columns": columns, "sessions": rows}))

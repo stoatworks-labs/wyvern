@@ -38,7 +38,7 @@ pub const TABLES: &[Table] = &[
         name: "spaces",
         cols: &[
             "show_id", "name", "code", "kind", "notes", "sort_order", "aspect", "delivery_location_id",
-            "delivery_path",
+            "delivery_path", "camera_mask",
         ],
         by_show: true,
         order: "sort_order, name",
@@ -48,7 +48,7 @@ pub const TABLES: &[Table] = &[
         cols: &[
             "show_id", "space_id", "external_id", "title", "date", "start_time", "end_time",
             "speakers", "summary", "requirements", "track", "record", "notes", "deck_expected",
-            "cut_start", "cut_end", "cut_note",
+            "cut_start", "cut_end", "cut_note", "slide_blacks", "slide_blacks_why",
         ],
         by_show: true,
         order: "date, start_time, space_id",
@@ -357,6 +357,38 @@ ALTER TABLE graphics ADD COLUMN superseded_by INTEGER;
 ALTER TABLE graphics ADD COLUMN superseded_at TEXT;
 "#;
 
+/// Version 12: a session can say what the black flashes in its slides are: left to what
+/// was found (''), the deck's own ('leave') or faults all the same ('patch'), with why.
+/// And a recording whose file was replaced at its source under the same name is marked
+/// (status 'replaced') with the one that took its place.
+const SCHEMA_12: &str = r#"
+ALTER TABLE sessions ADD COLUMN slide_blacks TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN slide_blacks_why TEXT DEFAULT '';
+ALTER TABLE assets ADD COLUMN replaced_by INTEGER;
+"#;
+
+/// Version 13: a part of a space's camera picture that the fault checks leave out (the
+/// room's own screen in a locked-off shot): left, top, width, height, in percent.
+/// When a job last said anything (`jobs.said_at`): a job that is stuck looks like one
+/// that is running, and is told from it by its output having stopped.
+/// And who a piece of artwork filed to a session was made for (the session's title and
+/// speakers as they were when it was filed): a slot's artwork is the other speaker's
+/// after a swap. Pieces already filed are taken to be for the session as it is now,
+/// or as the schedule had it if they were read before it changed on the day.
+const SCHEMA_13: &str = r#"
+ALTER TABLE spaces ADD COLUMN camera_mask TEXT DEFAULT '';
+ALTER TABLE jobs ADD COLUMN said_at TEXT;
+ALTER TABLE graphics ADD COLUMN for_title TEXT;
+ALTER TABLE graphics ADD COLUMN for_speakers TEXT;
+UPDATE graphics SET for_title=(SELECT title FROM sessions s WHERE s.id=graphics.session_id),
+                    for_speakers=(SELECT speakers FROM sessions s WHERE s.id=graphics.session_id)
+ WHERE session_id IS NOT NULL;
+UPDATE graphics SET for_title=(SELECT json_extract(s.was, '$.title') FROM sessions s WHERE s.id=graphics.session_id),
+                    for_speakers=(SELECT json_extract(s.was, '$.speakers') FROM sessions s WHERE s.id=graphics.session_id)
+ WHERE session_id IS NOT NULL
+   AND EXISTS (SELECT 1 FROM sessions s WHERE s.id=graphics.session_id AND s.was IS NOT NULL AND s.changed_at IS NOT NULL AND graphics.at < s.changed_at);
+"#;
+
 const SCHEMA_9: &str = r#"
 ALTER TABLE assets ADD COLUMN fixed TEXT;
 ALTER TABLE assets ADD COLUMN ruled TEXT;
@@ -407,6 +439,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 11 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_11} PRAGMA user_version=11; COMMIT;"))?;
+    }
+    if v < 12 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_12} PRAGMA user_version=12; COMMIT;"))?;
+    }
+    if v < 13 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_13} PRAGMA user_version=13; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

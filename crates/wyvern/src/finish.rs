@@ -37,7 +37,8 @@ pub fn defaults() -> Value {
         // whether patch clips are made for black flashes in the slide box
         // patch clips: for black flashes in the slide box, for the box black to the end of a recording
         // (held up to end_hold_s seconds), and across a break between recordings of up to gap_hold_s
-        "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true, "end_hold_s": 120, "gap_hold_s": 40},
+        // seen: the kinds of finding (check ids) of which a person has looked at one on this job
+        "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true, "end_hold_s": 120, "gap_hold_s": 40, "seen": []},
         // one copy of every recording, by session: where, and the days that are final
         "backup": {"folder": "08_BACKUP", "final_days": []},
         // copies out: the drives (each a name, the folder on the drive to copy into, and what goes
@@ -45,7 +46,7 @@ pub fn defaults() -> Value {
         // and proved; how long another program must have had nothing open where a copy is going,
         // once it has been seen at work there; and the size up to which a note, a list or a timeline
         // that has changed is sent again (anything else on a drive that differs is left alone)
-        "deliver": {"drives": [], "auto": false, "quiet_s": 120, "small_mb": 8},
+        "deliver": {"drives": [], "auto": false, "quiet_s": 120, "small_mb": 8, "updates": "09_UPDATES"},
         // reports of what was recorded and received: where they are written, and a
         // Chromium browser to print them to PDF with (empty: the first one found)
         "reports": {"folder": "09_REPORTS", "browser": ""},

@@ -275,6 +275,23 @@ fn rclone_copy(src: &Path, dest: &str, verify: &str) -> Result<Outcome> {
     Ok(Outcome { status: "verified", method: "size", hash: None })
 }
 
+/// A file that took the place of an earlier one under its name is filed where that one
+/// is. The earlier one is kept beside it under a name that says so (`name OLD.ext`), and
+/// its record follows it. What was said, if anything was moved.
+pub fn make_way(c: &rusqlite::Connection, asset: &Value, dest: &Path) -> Result<Option<String>> {
+    if !dest.is_file() || std::fs::metadata(dest)?.len() == i(asset, "size").unwrap_or(-1) as u64 {
+        return Ok(None);
+    }
+    let at = dest.to_string_lossy().to_string();
+    let Some(old) = db::one(c, "SELECT a.id, a.dest_rel, k.id copy_id, k.rel FROM assets a JOIN asset_copies k ON k.asset_id=a.id WHERE a.replaced_by=? AND k.path=?", &[asset["id"].clone(), json!(at)])? else { return Ok(None) };
+    let Some(to) = crate::keep::aside(dest)? else { return Ok(None) };
+    let name = to.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let renamed = |rel: &str| Path::new(rel).with_file_name(&name).to_string_lossy().replace('\\', "/");
+    db::exec(c, "UPDATE asset_copies SET path=?, rel=? WHERE id=?", &[json!(to.to_string_lossy()), json!(renamed(&s(&old, "rel"))), old["copy_id"].clone()])?;
+    db::exec(c, "UPDATE assets SET dest_rel=? WHERE id=?", &[json!(renamed(&s(&old, "dest_rel"))), old["id"].clone()])?;
+    Ok(Some(format!("the file it replaced is kept beside it as {name}")))
+}
+
 /// The show's cascade steps, each joined to its storage location.
 pub fn cascade_steps(c: &rusqlite::Connection, show: &Value) -> Result<Vec<(Value, Option<Value>)>> {
     let Some(cid) = i(show, "cascade_id") else { return Ok(vec![]) };
@@ -375,6 +392,8 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
                 let dest = root.join(s(&show, "folder_name")).join(&rel);
                 let res = if !root.is_dir() {
                     Err(anyhow!("{} is not mounted", root.display()))
+                } else if let Err(e) = make_way(&ctx.db(), &asset, &dest) {
+                    Err(anyhow!("the file this one replaced could not be set aside at {}: {e}", dest.display()))
                 } else {
                     fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick)
                 };

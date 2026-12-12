@@ -131,7 +131,7 @@ pub fn follow(c: &Connection, asset_id: i64) -> Result<()> {
 pub fn link_companions(c: &Connection, offload_id: i64) -> Result<()> {
     let rows = db::q(
         c,
-        "SELECT id, kind, rel_path, file_name, sort_status, companion_of FROM assets WHERE offload_id=? AND status NOT IN ('duplicate','excluded')",
+        "SELECT id, kind, rel_path, file_name, sort_status, companion_of FROM assets WHERE offload_id=? AND status NOT IN ('duplicate','excluded','replaced')",
         &[json!(offload_id)],
     )?;
     let folder = |a: &Value| s(a, "rel_path").rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();

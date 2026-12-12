@@ -68,7 +68,7 @@ async fn show_colour(State(c): S, Path(show_id): Path<i64>) -> R {
         &conn,
         "SELECT a.id, a.file_name, a.duration, a.colour, a.colour_space, t.code AS type
          FROM assets a LEFT JOIN recording_types t ON t.id=a.type_id
-         WHERE a.show_id=? AND a.kind='video' AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.file_name",
+         WHERE a.show_id=? AND a.kind='video' AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.file_name",
         &[json!(show_id)],
     )?;
     let mut groups: Vec<Value> = Vec::new();

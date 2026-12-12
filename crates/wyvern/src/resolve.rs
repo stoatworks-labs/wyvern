@@ -211,6 +211,9 @@ pub fn ask(py: &Python, work: &Path, tag: &str, req: &Value, limit: Duration, pa
     std::fs::write(&file, serde_json::to_vec_pretty(req)?)?;
     let mut cmd = Command::new(&py.program);
     cmd.arg(&script).arg(&file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Text is UTF-8 whatever locale Wyvern was started in: a Python started by a program does not get the mode one
+    // started from a shell may, and Resolve's library changes the locale under it.
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     for (k, v) in &py.env {
         cmd.env(k, v);
     }
@@ -280,6 +283,32 @@ pub fn check(ctx: &Ctx, show: &Value, session: &Value) -> Result<Value> {
     Ok(got)
 }
 
+/// Put the In and Out marks back on every timeline of this show that Wyvern built and
+/// that has lost them (a restart of Resolve was seen to clear them from 78 of 80).
+/// What they were is kept here with what was sent; a timeline whose marks are there,
+/// moved or not, is left alone. Only the project open in Resolve is touched.
+pub fn marks(ctx: &Ctx, show: &Value) -> Result<Value> {
+    let (list, py) = {
+        let c = ctx.db();
+        let outs = db::q(&c, "SELECT o.session_id, o.detail FROM outputs o JOIN sessions s ON s.id=o.session_id WHERE o.show_id=? AND o.kind='resolve' AND o.status='done' ORDER BY s.date, s.start_time, o.id", &[show["id"].clone()])?;
+        let list: Vec<Value> = outs.iter().filter_map(|o| {
+            let d = &o["detail"];
+            let asked = d["timeline"]["marks"]["asked"].as_array()?;
+            Some(json!({"session": o["session_id"], "project": d["project"], "name": d["timeline"]["name"], "in": asked.first()?, "out": asked.get(1)?}))
+        }).collect();
+        (list, python(&finish::section(show, "resolve")).ok_or_else(|| anyhow!("no Python was found to run the link with"))?)
+    };
+    if list.is_empty() {
+        bail!("no timeline of this show has been sent to Resolve with In and Out marks: send the sessions first");
+    }
+    let n = list.len() as u64;
+    let got = ask(&py, &ctx.data_dir.join("resolve"), "marks", &json!({"do": "marks", "timelines": list}), Duration::from_secs(60 + 4 * n), Duration::from_secs(3), &|| false)?;
+    if got["ok"] != json!(true) {
+        bail!("{}", s(&got, "error"));
+    }
+    Ok(got)
+}
+
 /// The request that builds a session's timeline: where the project is, and the
 /// timeline. Where the session's editor's folder has been made the timeline is that
 /// folder's, so Resolve points at the same files the editor was given.
@@ -294,6 +323,11 @@ pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
         let file = PathBuf::from(s(o, "path")).join(s(&o["detail"], "timeline"));
         serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()
     });
+    // what the timeline is made from: what its folder was, or the recordings as they stand
+    let made_from = match (&from_folder, &made) {
+        (Some(_), Some(o)) => o["detail"]["made_from"].clone(),
+        _ => crate::handoff::made_from(c, show, session).unwrap_or(Value::Null),
+    };
     let (tl, source) = match from_folder {
         Some(t) => (t, "the editor's folder"),
         None => (timeline::for_session(c, show, session)?.to_json(), "the recordings where they are"),
@@ -314,7 +348,7 @@ pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
     Ok(json!({
         "do": "build", "library": s(&opt, "library"), "library_name": s(&opt, "library_name"), "server": s(&opt, "server"), "project": project, "folder": fill("folder"),
         "cloud_media": fill("cloud_media"), "cloud_collab": opt["cloud_collab"], "cloud_sync": s(&opt, "cloud_sync"), "template": s(&opt, "template").trim(), "export": export,
-        "replace": opt["replace"], "take_over": opt["take_over"], "bin": ["Wyvern", day.trim(), tok.get("space").cloned().unwrap_or_default(), tl["name"]], "source": source, "timeline": tl,
+        "replace": opt["replace"], "take_over": opt["take_over"], "bin": ["Wyvern", day.trim(), tok.get("space").cloned().unwrap_or_default(), tl["name"]], "source": source, "made_from": made_from, "timeline": tl,
     }))
 }
 
@@ -356,6 +390,11 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if there["ok"] != json!(true) {
             bail!("{}", s(&there, "error"));
         }
+        // A Resolve that has lost its project library goes on answering and does less than it is asked: nothing is sent
+        // to one. Every send asks this first, so a run of sessions stops here and not one timeline later.
+        if there["library_ok"] == json!(false) {
+            bail!("Resolve is running and has no project library it can reach: the network, the project server or the sign-in to Blackmagic Cloud has gone. Nothing was asked of it. Look at Resolve, then send again.");
+        }
         jobs::progress(ctx, job.id, 0.1, &format!("{}: in Resolve", s(&req["timeline"], "name")));
         let got = ask(&py, &work, &format!("job{}", job.id), &req, Duration::from_secs_f64(limit_min * 60.0), Duration::from_secs(600), &|| ctx.cancelled(job.id))?;
         if got["ok"] != json!(true) {
@@ -369,7 +408,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             notes.push(json!("This computer was on its battery. Sleep or low power stops a long run, and a cloud project that loses its connection hangs Resolve: plug it in before sending many."));
         }
         Ok(json!({"library": got["library"], "library_kind": req["library"], "project": got["project"], "project_was": got["project_was"], "timeline": got["timeline"], "notes": notes,
-                  "saved": got["saved"], "exported": got["exported"], "version": got["version"], "source": req["source"], "shown": shown}))
+                  "saved": got["saved"], "exported": got["exported"], "version": got["version"], "source": req["source"], "shown": shown, "made_from": req["made_from"]}))
     })();
     match res {
         Ok(detail) => {
@@ -464,6 +503,24 @@ mod tests {
 
     fn go(py: &Python, dir: &Path, req: &Value) -> Value {
         ask(py, &dir.join("work"), "t", req, Duration::from_secs(60), Duration::from_secs(300), &|| false).unwrap()
+    }
+
+    /// Names with accents get through in a Python started with no UTF-8 about it at all, as one started by another
+    /// program can be: the request is read as UTF-8 because it says so, not because the locale happens to.
+    #[test]
+    fn an_accented_name_gets_through_whatever_the_locale() {
+        let Some((mut py, dir, file)) = stand_in("accents", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "page": "edit"})) else { return };
+        for (k, v) in [("LC_ALL", "C"), ("LANG", "C"), ("PYTHONUTF8", "0"), ("PYTHONCOERCECLOCALE", "0")] {
+            py.env.push((k.into(), v.into()));
+        }
+        let mut req = request_for(&dir, json!({"project": "Jörg Müller's show"}));
+        req["timeline"]["name"] = json!("1120 A Müller – Shaders");
+        req["bin"][3] = json!("1120 A Müller – Shaders");
+        let got = go(&py, &dir, &req);
+        assert_eq!(got["ok"], json!(true), "{got}");
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let t = &state["projects"]["Disk:Local Database:"][""]["Jörg Müller's show"]["timelines"][0];
+        assert_eq!((t["name"].as_str(), t["bin"][3].as_str()), (Some("1120 A Müller – Shaders"), Some("1120 A Müller – Shaders")), "{state}");
     }
 
     #[test]
@@ -576,6 +633,80 @@ mod tests {
         let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let p = &state["projects"]["Disk:Local Database:"][""]["Example Show 2026"];
         assert_eq!((p["timelines"].as_array().unwrap().len(), p["timelines"][0]["items"].as_array().unwrap().len()), (1, 7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The venue's network goes while a cloud project is open. Resolve gives no error: it saves nothing and writes
+    /// half a project file. The link asks for the library before and after each step, so the send stops at the
+    /// first step that ran without one and says so; and the next send asks nothing of a Resolve in that state.
+    #[test]
+    fn a_library_that_goes_stops_the_send() {
+        let Some((py, dir, file)) = stand_in("gone", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "lose_library_after_appends": 2})) else { return };
+        let export = dir.join("out/project.drp");
+        let req = request_for(&dir, json!({"export": export.to_string_lossy()}));
+        let got = go(&py, &dir, &req);
+        assert_eq!(got["ok"], json!(false), "{got}");
+        let said = got["error"].as_str().unwrap();
+        assert!(said.starts_with("Resolve has lost its project library (asked after the timeline was built and before the project was saved"), "{said}");
+        // nothing after it: the project was not saved and no project file was written
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["saved"], json!(0));
+        assert!(!export.exists());
+        // asked how it is, it says the library is not there: what a send asks first
+        let st = go(&py, &dir, &json!({"do": "status"}));
+        assert_eq!((st["ok"].clone(), st["library_ok"].clone()), (json!(true), json!(false)), "{st}");
+        // gone before anything was asked: nothing is opened or made
+        let Some((py, dir2, file)) = stand_in("gone2", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "library_lost": true})) else { return };
+        let got = go(&py, &dir2, &request_for(&dir2, json!({})));
+        assert!(got["error"].as_str().unwrap().starts_with("Resolve has lost its project library (asked before anything was done"), "{got}");
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(state["projects"], json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// The In and Out marks go round what was asked for. A restart of Resolve clears them: they are put back on the
+    /// timelines that have none, one call each, and marks somebody has moved are left where they are.
+    #[test]
+    fn marks_that_went_are_put_back_and_moved_ones_left() {
+        let Some((py, dir, file)) = stand_in("marks", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null})) else { return };
+        let mut req = request_for(&dir, json!({}));
+        let got = go(&py, &dir, &req);
+        let frames = req["timeline"]["frames"].as_i64().unwrap();
+        assert_eq!(got["timeline"]["marks"], json!({"asked": [0, frames - 1], "set": true}), "{got}");
+        let name = req["timeline"]["name"].as_str().unwrap().to_string();
+        // a second timeline, whose marks the editor then moves
+        req["timeline"]["name"] = json!(format!("{name} B"));
+        go(&py, &dir, &req);
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let mut state = read();
+        {
+            let tls = state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"].as_array_mut().unwrap();
+            assert_eq!((tls[0]["marks"].clone(), tls[1]["marks"].clone()), (json!([0, frames - 1]), json!([0, frames - 1])));
+            tls[0]["marks"] = Value::Null; // Resolve was restarted
+            tls[1]["marks"] = json!([250, 9000]); // moved by hand
+        }
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        // read back, the first says its marks have gone
+        let mut look = request_for(&dir, json!({}));
+        look["do"] = json!("check");
+        assert_eq!(go(&py, &dir, &look)["timeline"]["marks"], json!({"asked": [0, frames - 1], "have": null, "state": "gone"}));
+        let list = json!([
+            {"session": 1, "project": "Example Show 2026", "name": name, "in": 0, "out": frames - 1},
+            {"session": 2, "project": "Example Show 2026", "name": format!("{name} B"), "in": 0, "out": frames - 1},
+            {"session": 3, "project": "Example Show 2026", "name": "never sent", "in": 0, "out": 10},
+            {"session": 4, "project": "Another show", "name": "elsewhere", "in": 0, "out": 10}]);
+        let got = go(&py, &dir, &json!({"do": "marks", "settle": 0, "timelines": list}));
+        assert_eq!(got["timelines"].as_array().unwrap().iter().map(|t| t["state"].as_str().unwrap()).collect::<Vec<_>>(), vec!["put back", "moved by hand: left alone", "not there", "in another project"], "{got}");
+        assert_eq!((got["put_back"].clone(), got["saved"].clone()), (json!(1), json!(true)));
+        let state = read();
+        let tls = state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"].as_array().unwrap();
+        assert_eq!((tls[0]["marks"].clone(), tls[1]["marks"].clone()), (json!([0, frames - 1]), json!([250, 9000])));
+        // asked again: nothing to do, nothing saved
+        let saved = state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["saved"].clone();
+        let got = go(&py, &dir, &json!({"do": "marks", "settle": 0, "timelines": list}));
+        assert_eq!((got["put_back"].clone(), got["saved"].clone(), got["timelines"][0]["state"].clone()), (json!(0), Value::Null, json!("there")));
+        assert_eq!(read()["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["saved"], saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

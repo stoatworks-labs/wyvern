@@ -37,14 +37,14 @@ pub fn enqueue(c: &Connection, kind: &str, show_id: i64, asset_id: Option<i64>, 
 pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
     let _ = db::exec(
         &ctx.db(),
-        "UPDATE jobs SET progress=?, message=? WHERE id=?",
-        &[json!(frac.clamp(0.0, 1.0)), json!(msg), json!(job)],
+        "UPDATE jobs SET progress=?, message=?, said_at=? WHERE id=?",
+        &[json!(frac.clamp(0.0, 1.0)), json!(msg), json!(db::now()), json!(job)],
     );
 }
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 11] = [
+    let pools: [(&'static [&'static str], usize); 12] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -56,6 +56,8 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         (&["handoff", "backup", "backup_add", "backup_verify"], 1),
         // Copies out to drives: drives side by side, and one writer to a drive (a second waits its turn).
         (&["push"], 4),
+        // An update for a drive that has left: one at a time, it reads what the copies read.
+        (&["update"], 1),
         // A report reads a few frames of each recording: it waits for nothing.
         (&["report"], 1),
         // Resolve does one thing at a time.
@@ -117,6 +119,7 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "backup_add" => onecopy::add(&ctx, &job),
             "backup_verify" => onecopy::check(&ctx, &job),
             "push" => push::run(&ctx, &job),
+            "update" => crate::held::run(&ctx, &job),
             "report" => crate::report::run(&ctx, &job),
             "resolve" => resolve::run(&ctx, &job),
             "intake" => decks::scan_intake(&ctx, &job),
@@ -266,6 +269,24 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
         if err.is_some() {
             db::exec(&c, "UPDATE assets SET verdict='ERROR' WHERE id=?", &[json!(id)])?;
         }
+        // The file at this place is not the one read before (another size, another time): it was replaced under
+        // its name, as a copy taken while a recorder ran is by the whole recording. Everything measured of the
+        // earlier one describes a file that is no longer there, so that one is marked and left out of the work;
+        // it is kept, and so is its copy. What was set for it by hand goes to the one that took its place.
+        if dup.is_none() {
+            for old in db::q(&c, "SELECT * FROM assets WHERE show_id=? AND source_path=? AND id<>? AND status NOT IN ('duplicate','excluded','replaced')", &[json!(job.show_id), json!(srcs), json!(id)])? {
+                db::exec(&c, "UPDATE assets SET status='replaced', replaced_by=? WHERE id=?", &[json!(id), old["id"].clone()])?;
+                let fixed = sort::fixed_of(&old);
+                if !fixed.is_empty() {
+                    db::exec(&c, "UPDATE assets SET fixed=? WHERE id=?", &[Value::Object(fixed.clone()), json!(id)])?;
+                    for k in ["space_id", "type_id", "session_id"] {
+                        if let Some(v) = fixed.get(k) {
+                            db::exec(&c, &format!("UPDATE assets SET {k}=?, sort_status='manual' WHERE id=?"), &[v.clone(), json!(id)])?;
+                        }
+                    }
+                }
+            }
+        }
         sort::derive(&c, id)?;
         if dup.is_none() {
             new_ids.push((id, name));
@@ -284,4 +305,82 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
     }
     let _ = scheme::TOKENS;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recording that is read while its recorder is still running, and then again whole under the same name:
+    /// the whole one takes the place of the first, which is kept and marked, with everything measured of it left
+    /// out of the work. What was set by hand for the first goes to the second, and in the show's folder the first
+    /// is kept beside the second under a name that says so.
+    #[test]
+    fn a_file_replaced_under_its_name_takes_the_place_of_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("wyvern-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (card, store) = (dir.join("card"), dir.join("store/show/01_INGEST"));
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        conn.execute("INSERT INTO shows (id, name, folder_name) VALUES (1, 'S', 'show')", []).unwrap();
+        conn.execute("INSERT INTO spaces (id, show_id, name) VALUES (3, 1, 'Gallery Hall')", []).unwrap();
+        conn.execute("INSERT INTO offloads (id, show_id, source_path, created_at) VALUES (1, 1, ?, '')", [card.to_string_lossy()]).unwrap();
+        let ctx = Ctx { db: std::sync::Mutex::new(conn), data_dir: dir.clone(), cancels: std::sync::Mutex::new(Default::default()) };
+        let clip = card.join("GalleryHall_ (14).mp4");
+        let make = |seconds: &str| {
+            let ok = crate::tool_cmd("ffmpeg").unwrap().args(["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &format!("testsrc=d={seconds}:s=160x90:r=25"), "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-y"]).arg(&clip).status().unwrap();
+            assert!(ok.success());
+        };
+        let job = Job { id: 0, kind: "scan".into(), show_id: 1, asset_id: None, offload_id: Some(1), ref_id: None };
+        let read = || {
+            let (off, show) = {
+                let c = ctx.db();
+                (db::must(&c, "SELECT * FROM offloads WHERE id=1", &[], "offload").unwrap(), db::must(&c, "SELECT * FROM shows WHERE id=1", &[], "show").unwrap())
+            };
+            scan_inner(&ctx, &job, &off, &show).unwrap();
+            db::q(&ctx.db(), "SELECT id, status, replaced_by, duration, space_id, sort_status, size FROM assets ORDER BY id", &[]).unwrap()
+        };
+        // the copy taken while the recorder ran: two seconds of it
+        make("2");
+        let rows = read();
+        assert_eq!(rows.len(), 1);
+        let first = i(&rows[0], "id").unwrap();
+        // it is put in a space by hand, inspected, and copied into the show's folder
+        let filed = store.join("GalleryHall_ (14).mp4");
+        std::fs::copy(&clip, &filed).unwrap();
+        {
+            let c = ctx.db();
+            c.execute("UPDATE assets SET space_id=3, sort_status='manual', dest_rel='01_INGEST/GalleryHall_ (14).mp4', status='verified' WHERE id=?", [first]).unwrap();
+            c.execute("INSERT INTO events (asset_id, check_id, start, end, confidence, detail) VALUES (?, 'black', 1, 2, 'high', '{}')", [first]).unwrap();
+            c.execute("INSERT INTO asset_copies (asset_id, step, path, rel, status) VALUES (?, 0, ?, '01_INGEST/GalleryHall_ (14).mp4', 'verified')", rusqlite::params![first, filed.to_string_lossy()]).unwrap();
+        }
+        // read again with nothing changed: nothing new
+        assert_eq!(read().len(), 1);
+        // the whole recording arrives under the same name
+        make("5");
+        let rows = read();
+        assert_eq!(rows.len(), 2);
+        let second = i(&rows[1], "id").unwrap();
+        assert_eq!((s(&rows[0], "status"), i(&rows[0], "replaced_by")), ("replaced".to_string(), Some(second)));
+        assert_eq!((s(&rows[1], "status"), i(&rows[1], "replaced_by"), i(&rows[1], "space_id"), s(&rows[1], "sort_status")), ("scanned".to_string(), None, Some(3), "manual".to_string()));
+        assert!(db::f(&rows[1], "duration").unwrap() > db::f(&rows[0], "duration").unwrap() + 2.0);
+        // what was found in the first is no longer among the show's findings, and the first is not on the board
+        let c = ctx.db();
+        let live = db::q(&c, "SELECT e.id FROM events e JOIN assets a ON a.id=e.asset_id WHERE a.status NOT IN ('duplicate','excluded','replaced')", &[]).unwrap();
+        assert!(live.is_empty());
+        assert_eq!(crate::board::recordings(&c, 1).unwrap().len(), 0, "neither has a time and a type here; the first must not come back");
+        // filed where the first is: the first is kept beside it as OLD and its record follows it
+        let second_row = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(second)], "recording").unwrap();
+        let said = crate::storage::make_way(&c, &second_row, &filed).unwrap();
+        assert_eq!(said.as_deref(), Some("the file it replaced is kept beside it as GalleryHall_ (14) OLD.mp4"));
+        assert!(!filed.exists() && store.join("GalleryHall_ (14) OLD.mp4").is_file());
+        let kept = db::must(&c, "SELECT a.dest_rel, k.path, k.rel FROM assets a JOIN asset_copies k ON k.asset_id=a.id WHERE a.id=?", &[json!(first)], "recording").unwrap();
+        assert_eq!((s(&kept, "dest_rel"), s(&kept, "rel")), ("01_INGEST/GalleryHall_ (14) OLD.mp4".to_string(), "01_INGEST/GalleryHall_ (14) OLD.mp4".to_string()));
+        assert!(s(&kept, "path").ends_with("GalleryHall_ (14) OLD.mp4"));
+        // nothing is in the way now, and nothing more is moved
+        assert_eq!(crate::storage::make_way(&c, &second_row, &filed).unwrap(), None);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

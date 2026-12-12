@@ -18,6 +18,8 @@ Requests ("do"):
            Then read the timeline back and say where it is not what was asked for.
   check    read a timeline that is already there back against the request. Opens
            nothing, builds nothing, saves nothing.
+  marks    put the In and Out marks back on the timelines listed that have none.
+           Marks that are there are left, whatever they are. Saves if it set any.
 
 What a real Resolve does that its documentation does not say, and this allows for
 (found on a two-day job in Resolve Studio 21.1, on a Blackmagic Cloud project):
@@ -25,6 +27,12 @@ What a real Resolve does that its documentation does not say, and this allows fo
   - track switches only take on the Edit page, and only read true on the open timeline;
   - a marker's frame is counted from the start of the timeline;
   - folding clips into one clears the timeline's in and out marks;
+  - a restart of Resolve was seen to clear the in and out marks of 78 timelines of 80:
+    what they were is kept by Wyvern, and "marks" puts them back;
+  - when the link to a cloud or server library goes, Resolve goes on answering and does
+    less than it is asked with no error (a card "missing", a property read back as
+    nothing, a project file half written): so the library is asked for before and
+    after each step, and the first step found to have run without one stops the rest;
   - a script that is killed leaves its timeline half built, so a timeline carries a
     marker saying whether Wyvern finished it.
 """
@@ -68,14 +76,48 @@ def lib_words(d):
     return "%s '%s'%s" % (kind, d.get("DbName", "?"), " at %s" % d["IpAddress"] if d.get("IpAddress") else "")
 
 
+def library(pm, when):
+    """Resolve still has its project library. When the link to a cloud or server library
+    goes, Resolve goes on answering and does less than it is asked, with no error: so it
+    is asked before and after each step, and the first step found to have run without a
+    library stops everything after it."""
+    d = quiet(pm.GetCurrentDatabase)
+    if not (isinstance(d, dict) and d.get("DbName")):
+        raise Fail("Resolve has lost its project library (asked %s, it gave %r). It goes on answering without one and does "
+                   "less than it is asked, so nothing more was asked of it. Look at Resolve: whether it is signed in, and "
+                   "whether the network or the project server is there. Then send this session again." % (when, d))
+    return d
+
+
+def mark_range(tl):
+    """Where the In and Out marks go: around the whole of what was asked for, in frames
+    from the start of the timeline."""
+    return [0, max(0, int(tl["frames"]) - 1)]
+
+
+def have_marks(t):
+    """The timeline's In and Out marks as [in, out], or None if it has neither."""
+    fn = getattr(t, "GetMarkInOut", None)
+    m = ((quiet(fn, default={}) if fn else {}) or {}).get("video") or {}
+    return [m.get("in"), m.get("out")] if ("in" in m or "out" in m) else None
+
+
+def set_marks(t, want):
+    fn = getattr(t, "SetMarkInOut", None)
+    ok = bool(fn and quiet(fn, int(want[0]), int(want[1]), "all"))
+    return ok and have_marks(t) == [int(want[0]), int(want[1])]
+
+
 def status(resolve):
     pm = resolve.GetProjectManager()
     cur = pm.GetCurrentProject()
+    lib = quiet(pm.GetCurrentDatabase)
     return {
         "ok": True,
         "product": resolve.GetProductName(),
         "version": resolve.GetVersionString(),
-        "library": pm.GetCurrentDatabase(),
+        "library": lib,
+        "library_ok": bool(isinstance(lib, dict) and lib.get("DbName")),
         "libraries": pm.GetDatabaseList(),
         "folder": pm.GetCurrentFolder(),
         "project": cur.GetName() if cur else None,
@@ -572,6 +614,13 @@ def build_timeline(resolve, pm, project, req, notes):
     for n, m in enumerate(tl.get("markers") or []):
         if t.AddMarker(max(1, int(m["frame"])), m.get("colour") or "Blue", m["name"][:120], m.get("note") or "", max(1, int(m.get("frames") or 1)), "wyvern:m:%d" % n):
             marked += 1
+    # In and Out marks around what was asked for. After the clips: folding clips into one clears them.
+    marks = {"asked": mark_range(tl)}
+    marks["set"] = set_marks(t, marks["asked"])
+    if not marks["set"]:
+        notes.append("The In and Out marks could not be set around the programme.")
+    if marked < len(tl.get("markers") or []):
+        notes.append("%d of %d markers were placed." % (marked, len(tl.get("markers") or [])))
     back = read_back(t, tl, rows, a_base, tfps, skip=set(id(r) for r in lost))
     if failed:
         notes.append("Not placed: %s" % ", ".join(failed))
@@ -579,7 +628,8 @@ def build_timeline(resolve, pm, project, req, notes):
         worst = max(o["frames"] for o in overhangs)
         notes.append("%d still%s run%s on past the end by up to %.1f s: Resolve lays a still at one length and scripting cannot trim it. "
                      "The timeline is that much longer than what was asked for: trim the still by hand, or mark the out point where the "
-                     "programme ends before rendering." % (len(overhangs), "" if len(overhangs) == 1 else "s", "s" if len(overhangs) == 1 else "", worst / tfps))
+                     "programme ends before rendering.%s" % (len(overhangs), "" if len(overhangs) == 1 else "s", "s" if len(overhangs) == 1 else "", worst / tfps,
+                                                              " The In and Out marks are set around what was asked for: a render of the marked range ends where the programme does." if marks["set"] else ""))
     if switches["not_as_asked"]:
         notes.append("These tracks would not switch as asked: %s. Check them on the Edit page." % ", ".join(switches["not_as_asked"]))
     if back["wrong"]:
@@ -594,7 +644,7 @@ def build_timeline(resolve, pm, project, req, notes):
         status = "built, with pieces missing"
     elif back["wrong"] or switches["not_as_asked"]:
         status = "built, but not all as asked"
-    return {"name": tl["name"], "status": status, "clips": len(clips) - len(bad), "not_placed": failed, "missing": [os.path.basename(p) for p in missing], "markers": marked,
+    return {"name": tl["name"], "status": status, "clips": len(clips) - len(bad), "not_placed": failed, "missing": [os.path.basename(p) for p in missing], "markers": marked, "marks": marks,
             "tracks": {"video": int(t.GetTrackCount("video")), "audio": int(t.GetTrackCount("audio"))}, "switches": switches, "read_back": back, "overhangs": overhangs,
             "end_counts": bool(quirk.get("end_counts")), "sound_fps": sound_fps(items, tl)}
 
@@ -611,16 +661,29 @@ def sound_fps(items, tl):
 def build(resolve, req):
     notes = []
     pm = resolve.GetProjectManager()
+    library(pm, "before anything was done")
     lib = open_library(pm, req, notes)
     project, how = open_project(resolve, pm, req, notes)
+    library(pm, "after the project was opened")
     match_rate(project, req["timeline"], how == "created", notes)
     made = build_timeline(resolve, pm, project, req, notes)
+    library(pm, "after the timeline was built and before the project was saved")
     saved = bool(pm.SaveProject())
+    library(pm, "after the project was saved")
+    if not saved:
+        # a step that did less than it was asked: nothing after it is done
+        raise Fail("The timeline '%s' is in Resolve (%s) and Resolve did not save the project. Nothing after that was done. Look at "
+                   "Resolve, save the project there, and send this session again: a timeline Wyvern finished is left as it is." % (made["name"], made["status"]))
     out = {"ok": True, "version": resolve.GetVersionString(), "library": lib, "project": project.GetName(), "project_was": how, "timeline": made, "saved": saved, "notes": notes}
     export = (req.get("export") or "").strip()
     if export:
         os.makedirs(os.path.dirname(export) or ".", exist_ok=True)
-        out["exported"] = export if pm.ExportProject(project.GetName(), export, False) else None
+        wrote = bool(pm.ExportProject(project.GetName(), export, False))
+        try:
+            library(pm, "after the project file was written")
+        except Fail as e:
+            raise Fail("%s The project file at %s was written while the library was gone: it may be half a file, do not use it." % (e, export))
+        out["exported"] = export if wrote and os.path.isfile(export) and os.path.getsize(export) > 0 else None
         if not out["exported"]:
             notes.append("The project file could not be written to %s." % export)
     return out
@@ -644,24 +707,80 @@ def check(resolve, req):
     quiet(resolve.OpenPage, "edit")
     rows, a_base, _ = plan(tl)
     back = read_back(t, tl, rows, a_base, float(tl["fps"]))
-    off = []
     want = [("video", int(v["index"]), v["name"], bool(v.get("enabled", True))) for v in tl["video"]] + [("audio", int(a["index"]) + a_base, a["name"], bool(a.get("enabled", True))) for a in tl["audio"]]
-    for kind, k, tname, on in want:
-        have = quiet(t.GetIsTrackEnabled, kind, k)
-        if have is not None and bool(have) != on:
-            off.append(tname)
+
+    def not_as_asked():
+        out = []
+        for kind, k, tname, on in want:
+            have = quiet(t.GetIsTrackEnabled, kind, k)
+            if have is not None and bool(have) != on:
+                out.append(tname)
+        return out
+
+    off = not_as_asked()
+    for _ in range(3):
+        if not off:
+            break
+        # a timeline that has only just been made the open one can still read as the one before: wait, and read again
+        time.sleep(float(req.get("settle", 0.7)))
+        off = not_as_asked()
     marks = quiet(t.GetMarkers, default={}) or {}
+    asked, have = mark_range(tl), have_marks(t)
     return {"ok": True, "project": name, "timeline": {"name": tl["name"], "status": "as asked" if not back["wrong"] and not off else "not as asked", "built_by": made_by(t),
-                                                      "read_back": back, "switches": {"not_as_asked": off}, "markers": len(marks)}}
+                                                      "read_back": back, "switches": {"not_as_asked": off}, "markers": len(marks),
+                                                      "marks": {"asked": asked, "have": have, "state": "as set" if have == asked else "gone" if have is None else "moved"}}}
+
+
+def marks(resolve, req):
+    """Put the In and Out marks back on timelines that have lost them. Marks that are
+    there, whatever they are, were set or moved by somebody and are left. Only timelines
+    of the project that is open, and only ones Wyvern finished: nothing is opened."""
+    pm = resolve.GetProjectManager()
+    library(pm, "before the marks were looked at")
+    cur = pm.GetCurrentProject()
+    name = cur.GetName() if cur else None
+    out, put = [], 0
+    for want in req.get("timelines") or []:
+        row = {"name": want["name"], "session": want.get("session")}
+        out.append(row)
+        if not cur or want.get("project") != name:
+            row["state"] = "in another project"
+            row["project"] = want.get("project")
+            continue
+        t = find_timeline(cur, want["name"])
+        if not t:
+            row["state"] = "not there"
+            continue
+        if made_by(t) != "built":
+            row["state"] = "not finished by Wyvern: left alone"
+            continue
+        asked = [int(want["in"]), int(want["out"])]
+        have = have_marks(t)
+        if have is not None:
+            row["state"] = "there" if have == asked else "moved by hand: left alone"
+            row["have"] = have
+            continue
+        cur.SetCurrentTimeline(t)
+        time.sleep(float(req.get("settle", 1)))
+        if set_marks(t, asked):
+            row["state"] = "put back"
+            put += 1
+        else:
+            row["state"] = "could not be set"
+    saved = None
+    if put:
+        saved = bool(pm.SaveProject())
+        library(pm, "after the marks were put back")
+    return {"ok": True, "project": name, "timelines": out, "put_back": put, "saved": saved}
 
 
 def main():
     try:
-        with open(sys.argv[1]) as fh:
+        with open(sys.argv[1], encoding="utf-8") as fh:
             req = json.load(fh)
         resolve = connect()
         do = req.get("do")
-        out = status(resolve) if do == "status" else check(resolve, req) if do == "check" else build(resolve, req)
+        out = status(resolve) if do == "status" else check(resolve, req) if do == "check" else marks(resolve, req) if do == "marks" else build(resolve, req)
     except Fail as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:  # noqa: BLE001

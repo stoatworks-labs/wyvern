@@ -123,6 +123,9 @@ PAGES.sound = async () => {
   ];
 };
 
+// what was made before a later change says which part is no longer as it was
+const behindWords = (it, what) => (it.behind && it.behind.length ? h('div', { class: 'note warn' }, `This ${what} was made before a change. No longer as they were when it was made: ${it.behind.join('; ')}. Make it again to bring it up to date; the one there now is kept.`) : null);
+
 // ------------------------------------------------------------------ where each talk starts and ends
 const sodTime = (t) => (t == null ? '' : [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60].map((x) => String(x).padStart(2, '0')).join(':'));
 const signed = (n) => (n > 0 ? '+' : n < 0 ? '−' : '±') + dur(Math.abs(n));
@@ -133,10 +136,16 @@ PAGES.talks = async () => {
   const byHand = (se) => formDialog('Start and end of ' + (se.title || 'the session'), [
     { key: 'cut_start', label: 'Starts at', placeholder: 'HH:MM:SS', help: 'Time of day. Leave empty to use what the sound says' + (se.bounds && se.bounds.start != null ? ': ' + sodTime(se.bounds.start) + '.' : '.') },
     { key: 'cut_end', label: 'Ends at', placeholder: 'HH:MM:SS', help: se.bounds && se.bounds.end != null ? 'The sound says ' + sodTime(se.bounds.end) + '.' : '' },
-    { key: 'cut_note', label: 'Why', placeholder: 'the programme sound stops early; taken from the camera' }],
+    { key: 'cut_note', label: 'Why', placeholder: 'the programme sound stops early; taken from the camera' },
+    { key: 'slide_blacks', label: 'Black flashes in the slides', type: 'select', options: [['', 'As found: patched, unless the picture is another one after the black'], ['leave', 'Leave them all: they are the deck\'s own'], ['patch', 'Patch them all: they are faults']],
+      help: 'A dropout in the capture comes back to the same slide. A deck that turns its page through black, or a laptop changing what it shows, does not, and is left as it is. Set this when a look at the frames says otherwise.' },
+    { key: 'slide_blacks_why', label: 'Why (black flashes)', placeholder: 'looked at on frames: a dark deck showing a black page as it turns' }],
   se, (v) => api('PUT', '/api/t/sessions/' + se.id, v));
-  const withRec = ses.filter((x) => x.bounds), found = ses.filter((x) => x.cut), look = found.filter((x) => [x.cut.start_edge, x.cut.end_edge].includes('at recording edge'));
+  const withRec = ses.filter((x) => x.bounds), found = ses.filter((x) => x.cut), look = found.filter((x) => [x.cut.start_edge, x.cut.end_edge].some((e) => ['at recording edge', 'after dead sound', 'at dead sound'].includes(e)));
   const hand = ses.filter((x) => x.cut_start || x.cut_end), none = withRec.filter((x) => !x.cut);
+  // a start the sound does not hold its level from: looked at for the start the session has now
+  const early = (se) => { const o = (se.bounds || {}).opening; return o && se.cut && o.of === se.cut.start && o.first_db <= o.usual_db - 8 && (o.steady_at == null || o.late >= 15) ? o : null; };
+  const quiet = found.filter(early);
   const row = (se) => {
     const b = se.bounds || {}, c = se.cut, vs = c ? [c.start - tsod(se.start_time), c.end - tsod(se.end_time)] : null;
     return h('tr', { class: 'click', onclick: () => byHand(se) },
@@ -145,14 +154,14 @@ PAGES.talks = async () => {
       h('td', { class: 'mono' }, c ? sodTime(c.start) : '—', vs ? h('div', { class: 'sub' }, signed(vs[0])) : null),
       h('td', { class: 'mono' }, c ? sodTime(c.end) : '—', vs ? h('div', { class: 'sub' }, signed(vs[1])) : null),
       h('td', { class: 'mono' }, c ? dur(c.end - c.start) : ''),
-      h('td', {}, c ? [edgeBadge(c.start_edge), ' ', edgeBadge(c.end_edge)] : se.bounds ? badge('not found', 'bad') : h('span', { class: 'dimtext' }, 'no programme recording')),
-      h('td', { class: 'sub' }, [se.cut_note, b.note, (b.recording_breaks || []).length ? 'the recording breaks at ' + b.recording_breaks.map(sodTime).join(', ') : ''].filter(Boolean).join(' · ')));
+      h('td', {}, c ? [edgeBadge(c.start_edge), ' ', edgeBadge(c.end_edge), early(se) ? [' ', badge('start may be early', 'warn')] : null] : se.bounds ? badge('not found', 'bad') : h('span', { class: 'dimtext' }, 'no programme recording')),
+      h('td', { class: 'sub' }, [se.cut_note, b.note, early(se) ? `the first ten seconds are ${Math.round(early(se).usual_db - early(se).first_db)} dB under the talk's usual level` + (early(se).steady_at == null ? ', which no whole minute after it reaches' : `, which is reached at about ${sodTime(early(se).steady_at)}`) : '', (b.recording_breaks || []).length ? 'the recording breaks at ' + b.recording_breaks.map(sodTime).join(', ') : ''].filter(Boolean).join(' · ')));
   };
   const tsod = (t) => { const p = (t || '').split(':').map(Number); return (p[0] || 0) * 3600 + (p[1] || 0) * 60 + (p[2] || 0); };
   return [
     head('Talks', 'Where each talk really starts and ends, from the programme\'s sound: the main block of continuous sound around the session\'s slot, with pauses bridged and holding slides ruled out. It cannot tell a speaker from walk-in music, so an edge that falls at the very start or end of a recording is marked and wants a look. Click a session to set its start or end by hand.',
       h('button', { class: 'primary', onclick: find }, withRec.length ? 'Find them again' : 'Find them')),
-    h('div', { class: 'tiles' }, [[ses.length, 'sessions with a space and a time'], [found.length, 'with a start and an end', found.length ? 'good' : ''], [look.length, 'at a recording\'s edge: look', look.length ? 'warn' : ''], [hand.length, 'set by hand'], [none.length, 'recorded, but no talk found', none.length ? 'bad' : '']]
+    h('div', { class: 'tiles' }, [[ses.length, 'sessions with a space and a time'], [found.length, 'with a start and an end', found.length ? 'good' : ''], [look.length, 'at a recording\'s edge or against dead sound: look', look.length ? 'warn' : ''], [quiet.length, 'start may be early: listen', quiet.length ? 'warn' : ''], [hand.length, 'set by hand'], [none.length, 'recorded, but no talk found', none.length ? 'bad' : '']]
       .map(([n, l, k]) => h('div', { class: 'tile ' + (k || '') }, h('b', {}, n), h('span', {}, l)))),
     ses.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Scheduled', 'Starts', 'Ends', 'Length', 'Edges', 'Notes'].map((t) => h('th', {}, t)))), h('tbody', {}, ses.map(row)))
       : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
@@ -354,12 +363,13 @@ async function sessionDetail(row, cols) {
       it.status === 'done' ? h('button', { class: 'small', onclick: () => playOutput(baseName(it.path), `/api/outputs/${it.output_id}/file`, it.path, true) }, 'Play') : null);
     if (it.what === 'talk') return h('div', { class: 'sub' }, it.start != null ? `Starts ${sodTime(it.start)} (${it.start_edge || 'found'}), ends ${sodTime(it.end)} (${it.end_edge || 'found'}).` : '', it.note ? ' ' + it.note : '', it.found && it.found.note ? ' ' + it.found.note : '',
       it.found && it.found.quiet_below_db != null ? ` Silence is below ${it.found.quiet_below_db} dB.` : '');
-    if (it.what === 'artwork') return h('div', { class: 'row' }, h('img', { src: `/api/graphics/${it.graphic_id}/image`, class: 'artthumb' }), h('span', {}, it.name), h('span', { class: 'sub' }, it.role));
+    if (it.what === 'artwork') return h('div', {}, h('div', { class: 'row' }, h('img', { src: `/api/graphics/${it.graphic_id}/image`, class: 'artthumb' }), h('span', {}, it.name), h('span', { class: 'sub' }, it.role)),
+      it.not_for ? h('div', { class: 'warn sub' }, it.not_for + '. Artwork is for a speaker and a title, not for a slot. If it is right after all, set its session again by hand on the Artwork page.') : null);
     if (it.what === 'output') return h('div', {}, h('div', { class: 'row' }, badge(it.status, it.status === 'failed' ? 'bad' : it.status === 'done' ? 'good' : 'info'), it.detail && it.detail.seconds ? h('span', { class: 'sub' }, `${dur(it.detail.seconds)} · ${bytes(it.detail.size)} · ${it.at || ''}`) : null,
       it.status === 'done' ? h('button', { class: 'small', onclick: () => playOutput(row.title, `/api/outputs/${it.output_id}/file`, it.path) }, 'Play') : null),
-    h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
-    if (it.what === 'handoff') return h('div', {}, h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).files || []).map((n) => h('div', { class: 'sub mono' }, n)), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
-    if (it.what === 'resolve') return resolveWords(it);
+    behindWords(it, 'file'), h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
+    if (it.what === 'handoff') return h('div', {}, behindWords(it, 'folder'), h('div', { class: 'help mono' }, it.path || it.error || ''), ((it.detail || {}).files || []).map((n) => h('div', { class: 'sub mono' }, n)), ((it.detail || {}).notes || []).map((n) => h('div', { class: 'warn sub' }, n)));
+    if (it.what === 'resolve') return h('div', {}, behindWords(it, 'timeline in Resolve'), resolveWords(it));
     return null;
   };
   modal(row.title, h('div', { class: 'detail' },
@@ -397,7 +407,7 @@ PAGES.deliverables = async () => {
       h('thead', {}, h('tr', {}, th('state', ''), th('when', 'When'), th('space', 'Space'), th('session', 'Session'), cols.map((c) => th(c.key, c.label, c.help)))),
       h('tbody', {}, rows.map((x) => h('tr', { class: 'click', onclick: () => sessionDetail(x, cols) },
         h('td', {}, dot(x.state)), h('td', { class: 'mono' }, x.date.slice(5), ' ', (x.start_time || '').slice(0, 5)), h('td', {}, spaceName(x.space_id)),
-        h('td', { title: x.changed || '' }, h('b', {}, x.title), x.cancelled ? [' ', badge('cancelled', 'warn')] : x.changed ? [' ', badge('changed', 'info')] : null, h('div', { class: 'sub' }, x.speakers)),
+        h('td', { title: x.changed || '' }, h('b', {}, x.title), x.cancelled ? [' ', badge(x.off || 'cancelled', 'warn')] : x.changed ? [' ', badge('changed', 'info')] : null, h('div', { class: 'sub' }, x.speakers)),
         cols.map((c) => { const cell = x.cells[c.key] || { state: 'none', text: '' }; return h('td', { class: 'ragcell', title: cell.text }, dot(cell.state), h('span', { class: 'sub' }, cell.text)); }))))))
       : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
   ];
@@ -424,7 +434,10 @@ function readBackWords(t) {
   return h('div', { class: bad || off ? 'warn sub' : 'sub' },
     `Read back from Resolve: ${b.as_asked} of ${b.asked} clips are where they were asked to be` + (bad ? `, ${bad} not:` : '.') + ((sw.off || []).length ? ` Switched off: ${sw.off.join(', ')}.` : ''),
     bad ? h('ul', {}, (b.wrong || []).map((w) => h('li', {}, w)), b.more_wrong ? h('li', {}, `and ${b.more_wrong} more`) : null) : null,
-    off ? h('div', {}, `Not switched as asked: ${sw.not_as_asked.join(', ')}.`) : null);
+    off ? h('div', {}, `Not switched as asked: ${sw.not_as_asked.join(', ')}.`) : null,
+    !t.marks ? null : h('div', {}, t.marks.state === 'gone' ? 'The In and Out marks have gone (a restart of Resolve clears them): “Put In/Out marks back” sets them again.'
+      : t.marks.state === 'moved' ? 'The In and Out marks are not where Wyvern set them: somebody has moved them, and they are left.'
+      : t.marks.set === false ? 'The In and Out marks could not be set round the programme.' : 'The In and Out marks are round the programme.'));
 }
 PAGES.handoff = async () => {
   const id = S.show.id, r = await get(`/api/shows/${id}/handoff`), ses = r.sessions, st = r.settings;
@@ -435,7 +448,14 @@ PAGES.handoff = async () => {
     { key: 'folder', label: 'Where', help: 'Inside the show folder; each session gets a folder of its own under it. {daynum}, {date}, {space} and {space_code} are filled in.' },
     { key: 'media', label: 'The session\'s files', type: 'select', options: [['clone', 'Put them in its folder (clones: no more room is used on the same disk)'], ['none', 'Leave them where they are; the timelines point at them']] },
     { key: 'patches', label: 'Slide patches', type: 'check', help: 'Make a short clip for each burst of black flashes in the slide box: the programme\'s own frames, with the box held on its last good frame.' }],
-  st.handoff, (v) => save('handoff', { ...v, patches: !!v.patches }));
+  st.handoff, (v) => save('handoff', { ...st.handoff, ...v, patches: !!v.patches }));
+  // a kind of finding nobody has looked at yet is a place to look, and the editor's notes say so
+  const looked = (k) => guard(async () => {
+    const seen = (st.handoff.seen || []).filter((x) => x !== k.id);
+    if (!k.seen) seen.push(k.id);
+    await save('handoff', { ...st.handoff, seen });
+    toast(k.seen ? 'Marked as not looked at' : 'Marked as looked at'); render();
+  });
   const resolveSettings = () => formDialog('DaVinci Resolve', [
     { key: 'library', label: 'Project library', type: 'select', options: [['current', 'Whichever Resolve has open'], ['disk', 'A local library, by name'], ['server', 'A project server'], ['cloud', 'Blackmagic Cloud']],
       help: 'A library Resolve has not been connected to cannot be opened from here: connect once in Resolve\'s Project Manager. For Blackmagic Cloud, sign in and open the cloud library in Resolve first.' },
@@ -501,6 +521,33 @@ PAGES.handoff = async () => {
       ` ${w}: ` + (o.status === 'failed' && !d.files ? (o.error || '') : `${d.copied} copied and read back from the drive (${bytes(d.bytes)}${d.rate ? `, ${Math.round(d.rate / 1e6)} MB/s` : ''}), ${d.there} already there`) + ` · ${(o.at || '').replace('T', ' ')}`,
       lists.filter(([l]) => (l || []).length).map(([l, t, k]) => h('details', { class: k }, h('summary', {}, `${t}: ${l.length}`), h('ul', {}, l.slice(0, 60).map((x) => h('li', { class: 'mono' }, x)), l.length > 60 ? h('li', {}, `and ${l.length - 60} more`) : null))));
   };
+  // a drive that has left: what it held when the last copy to it ended, and updates made for it since
+  const makeUpdate = (name) => guard(async () => { await api('POST', `/api/shows/${id}/deliver/update`, { drive: name }); toast('Update queued'); again(); });
+  const markSent = (o) => () => formDialog(`Update ${o.detail.n} for ${o.detail.drive}: where it went`, [
+    { key: 'route', label: 'Sent by', placeholder: 'WeTransfer, a courier, by hand' },
+    { key: 'to', label: 'To', placeholder: 'who it went to' },
+    { key: 'link', label: 'Link', placeholder: 'the link the transfer gave, if there is one' },
+    { key: 'note', label: 'Note' }], {}, async (v) => { await api('POST', `/api/outputs/${o.id}/sent`, v); toast('Noted'); again(); });
+  const updateWords = (o) => {
+    const d = o.detail || {}, w = WHAT[d.what] || d.what;
+    if (o.job_status === 'queued') return h('div', { class: 'sub' }, badge('queued', 'info'), ` update of ${w}`);
+    if (o.job_status === 'running' || o.status === 'running') return h('div', { class: 'sub' }, badge('making', 'info'), ` update of ${w}: ${o.job_message || ''}`);
+    if (o.status !== 'done') return h('div', { class: 'sub' }, badge(o.status === 'cancelled' ? 'stopped' : o.status, o.status === 'failed' ? 'bad' : 'warn'), ` update of ${w}: ${o.error || ''}`);
+    if (!d.count) return h('div', { class: 'sub' }, badge('nothing to send', 'good'), ` ${w}: nothing has been made or changed since the copy that ended ${((d.basis || {}).at || '').replace('T', ' ')}` + ((d.basis || {}).updates ? ' and the updates since' : '') + ` · looked ${(o.at || '').replace('T', ' ')}`);
+    return h('div', { class: 'sub' }, badge(`update ${d.n}`, (d.sent || []).length ? 'good' : 'warn'), ` ${w}: ${d.count} file(s), ${bytes(d.bytes)} (${d.new} new, ${d.count - d.new} in place of the one on the drive) · ${(o.at || '').replace('T', ' ')} `,
+      h('button', { class: 'small', onclick: markSent(o) }, 'Sent…'),
+      h('div', { class: 'help mono' }, o.path || ''),
+      (d.being_made || []).length ? h('div', { class: 'warn' }, `Not in it, still being made: ${d.being_made.join('; ')}`) : null,
+      (d.sent || []).length ? d.sent.map((x) => h('div', {}, `Sent${x.route ? ' by ' + x.route : ''}${x.to ? ' to ' + x.to : ''} · ${(x.at || '').replace('T', ' ')}${x.note ? ' · ' + x.note : ''}`, x.link ? h('div', { class: 'mono' }, x.link) : null))
+        : h('div', { class: 'dimtext' }, 'Not marked as sent yet. The READ ME beside the zip says how it goes onto the drive.'));
+  };
+  const heldWords = (d) => {
+    const last = {};
+    for (const o of d.sent) if ((o.detail || {}).held && o.detail.held.at) last[o.detail.what] = o.detail.held;
+    const bad = d.sent.filter((o) => (o.detail || {}).held && o.detail.held.error).map((o) => o.detail.held.error);
+    return [Object.entries(last).map(([w, x]) => h('div', { class: 'sub' }, `When the last copy of ${WHAT[w] || w} ended the drive held ${x.count} file(s), ${bytes(x.bytes)}: recorded ${(x.at || '').replace('T', ' ')}.`)),
+      bad.length ? h('div', { class: 'warn sub' }, bad[bad.length - 1]) : null];
+  };
   const tonight = guard(async () => {
     const g = await api('POST', `/api/shows/${id}/deliver/tonight`, {});
     toast(`Queued: the one copy of every recording, then ${g.folders} editor's folder${g.folders === 1 ? '' : 's'}.` + (g.auto ? ' Each goes to the drives as it is ready.' : ' Copies to drives are started by hand.') + (g.waiting ? ` ${g.waiting} late file${g.waiting === 1 ? ' waits' : 's wait'} for a final day.` : ''));
@@ -530,6 +577,16 @@ PAGES.handoff = async () => {
   };
   const amber = (o) => { const t = (o.detail || {}).timeline || {}; return (t.not_placed || []).length || ((t.read_back || {}).wrong || []).length || ((t.switches || {}).not_as_asked || []).length; };
   const stat = (o, good) => !o ? h('span', { class: 'dimtext' }, '—') : badge(o.status === 'done' ? good(o) : o.status === 'unknown' ? 'not known' : o.status, o.status === 'done' ? amber(o) ? 'warn' : 'good' : o.status === 'failed' ? 'bad' : o.status === 'unknown' ? 'warn' : 'info');
+  // a restart of Resolve can clear the In and Out marks of every timeline: what they were is kept here
+  const putMarks = guard(async () => {
+    toast('Asking Resolve…');
+    const got = await api('POST', `/api/shows/${id}/resolve/marks`, {}), by = {};
+    for (const t of got.timelines || []) (by[t.state] = by[t.state] || []).push(t.name);
+    const words = { 'put back': 'Had none: put back', there: 'There, as Wyvern set them', 'moved by hand: left alone': 'There, and not where Wyvern set them: left alone', 'not there': 'No such timeline in the project', 'in another project': 'In a project that is not the one open', 'not finished by Wyvern: left alone': 'Not a timeline Wyvern finished: left alone', 'could not be set': 'Could not be set' };
+    modal('In and Out marks', h('div', {}, h('div', { class: 'sub' }, `Project “${got.project || 'none open'}”. ${got.put_back} put back` + (got.put_back ? (got.saved ? ', and the project saved.' : ', and Resolve did NOT save the project: save it there.') : '.')),
+      Object.entries(by).map(([k, l]) => h('details', { open: k === 'could not be set' || k === 'put back' }, h('summary', {}, `${words[k] || k}: ${l.length}`), h('ul', {}, l.map((x) => h('li', { class: 'mono' }, x)))))),
+      h('button', { class: 'primary', onclick: closeModal }, 'Close'));
+  });
   const readBack = (se) => guard(async () => {
     toast('Asking Resolve…');
     const got = await api('POST', `/api/sessions/${se.id}/resolve/check`, {}), t = got.timeline || {};
@@ -549,7 +606,7 @@ PAGES.handoff = async () => {
       h('button', { class: 'small', onclick: queue('resolve', { session_ids: [se.id] }, 'queued') }, se.resolve ? 'Again' : 'Send')] : null));
   const rec = ses.filter((x) => x.programme), made = ses.filter((x) => x.handoff && x.handoff.status === 'done'), sent = ses.filter((x) => x.resolve && x.resolve.status === 'done');
   const failed = ses.filter((x) => (x.handoff && x.handoff.status === 'failed') || (x.resolve && ['failed', 'unknown'].includes(x.resolve.status)));
-  const chip = (se) => se.cancelled ? [' ', badge('cancelled', 'warn')] : se.was ? [' ', badge('changed', 'info')] : null;
+  const chip = (se) => se.cancelled ? [' ', badge(offWords(se), 'warn')] : se.was ? [' ', badge('changed', 'info')] : null;
   const rs = st.resolve, S_ = H.status, b = r.backup, bd = (b || {}).detail || {};
   const where = `${LIBRARY[rs.library] || rs.library}${rs.library_name ? ' “' + rs.library_name + '”' : ''}${rs.server ? ' at ' + rs.server : ''}, project “${rs.project || S.show.name}”${rs.folder ? ' in ' + rs.folder : ''}`;
   return [
@@ -562,10 +619,17 @@ PAGES.handoff = async () => {
     h('div', { class: 'card' }, h('div', { class: 'row' },
       h('span', { class: 'grow sub' }, `${r.work_root || ''}/${st.handoff.folder}/<session> · ${st.handoff.media === 'none' ? 'files left where they are' : 'files put in the folder as clones'} · ${st.handoff.patches ? 'slide patches made' : 'no slide patches'}`),
       h('button', { onclick: folderSettings }, 'Settings…'), h('button', { class: 'primary', onclick: queue('handoff', {}, 'folders queued') }, 'Make every folder not made yet'))),
+    (r.kinds || []).length ? [h('h2', {}, 'What the detectors found'),
+      h('div', { class: 'card' }, h('p', { class: 'sub' }, 'A detector is only as good as what else is in the shot: a deck that builds its page in, the room\'s own screen in a camera shot and a speaker\'s arm have each been reported as faults. Until a person has looked at one of a kind on this job, the editor\'s notes mark that kind as a place to look, not a fault. Look at one (Inspection shows each with its frames), then say so here; folders already made say it once they are made again.'),
+        h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Kind'), h('th', {}, 'Found'), h('th', {}, ''), h('th', {}, ''))),
+          h('tbody', {}, r.kinds.map((k) => h('tr', {}, h('td', {}, h('b', {}, k.name), h('div', { class: 'sub' }, k.help)), h('td', { class: 'nowrap' }, `${k.n} in ${k.files} recording${k.files === 1 ? '' : 's'}`),
+            h('td', {}, k.seen ? badge('looked at', 'good') : badge('nobody has looked', 'warn')),
+            h('td', { class: 'nowrap' }, h('button', { class: 'small', onclick: looked(k) }, k.seen ? 'Not looked at after all' : 'I have looked at one')))))))] : null,
     h('h2', {}, 'DaVinci Resolve'),
     h('div', { class: 'card' }, h('div', { class: 'row' },
       h('span', { class: 'grow sub' }, `Timelines go to ${where}. ${rs.replace ? 'A timeline already there is replaced.' : 'A timeline already there is left as it is.'} ${rs.take_over ? 'A project open in Resolve is saved and closed if this one is another.' : 'A project already open in Resolve is never closed.'} One request at a time; each timeline is read back after it is built. Resolve must be running on this computer, with external scripting set to Local.`),
-      h('button', { onclick: resolveSettings }, 'Settings…'), h('button', { onclick: check }, 'Check the link'), h('button', { class: 'primary', onclick: queue('resolve', {}, 'timelines queued') }, 'Send every session not sent yet')),
+      h('button', { onclick: resolveSettings }, 'Settings…'), h('button', { onclick: check }, 'Check the link'),
+      h('button', { title: 'A restart of Resolve can clear the In and Out marks of every timeline. Wyvern keeps what it set, and puts them back on the timelines of the open project that have none. Marks that are there, moved or not, are left.', onclick: putMarks }, 'Put In/Out marks back'), h('button', { class: 'primary', onclick: queue('resolve', {}, 'timelines queued') }, 'Send every session not sent yet')),
     !S_ ? null : S_.asking ? h('p', { class: 'sub' }, 'Asking Resolve…') : S_.ok
       ? h('div', { class: 'sub', style: 'margin-top:10px' }, h('b', {}, `${S_.product} ${S_.version}`), ` answers. It has the ${libWords(S_.library)} open` + (S_.project ? `, with the project “${S_.project}”.` : ', with no project open.'),
         h('div', {}, 'Libraries it knows: ' + (S_.libraries || []).map(libWords).join('; ') + '.'),
@@ -607,9 +671,11 @@ PAGES.handoff = async () => {
       : (H.deliver.drives || []).length ? h('table', { style: 'margin-top:10px' }, h('tbody', {}, H.deliver.drives.map((d) => h('tr', {},
         h('td', {}, h('b', {}, d.name), ' ', badge(d.there ? 'there' : 'not there', d.there ? 'good' : 'warn'), h('span', { class: 'sub' }, ' takes ' + (d.what || ['backup', 'handoff']).map((w) => WHAT[w] || w).join(' and ')), h('div', { class: 'help mono' }, d.path),
           d.link && d.link.words ? h('div', { class: 'warn sub' }, d.link.words) : d.link ? h('div', { class: 'sub' }, `${d.link.device}, on a ${d.link.bps >= 1e9 ? d.link.bps / 1e9 + ' Gb/s' : d.link.bps / 1e6 + ' Mb/s'} link`) : null,
-          d.sent.length ? d.sent.map(sentWords) : h('div', { class: 'sub dimtext' }, d.there ? 'Nothing sent yet.' : 'The folder is not there: the drive is not plugged in, or the folder has not been made on it.')),
+          d.sent.length ? d.sent.map(sentWords) : h('div', { class: 'sub dimtext' }, d.there ? 'Nothing sent yet.' : 'The folder is not there: the drive is not plugged in, or the folder has not been made on it.'),
+          heldWords(d), (d.updates || []).map(updateWords)),
         h('td', { class: 'nowrap' }, h('button', { class: 'small', title: 'Day by day: complete, not started, or how much is still to go. Writes nothing.', disabled: !d.there, onclick: checkDrive(d.name) }, 'Where it stands'), ' ',
-          h('button', { class: 'small primary', disabled: !d.there, onclick: sendTo(d.name) }, 'Send what it lacks')))))) : null),
+          h('button', { class: 'small primary', disabled: !d.there, onclick: sendTo(d.name) }, 'Send what it lacks'), ' ',
+          h('button', { class: 'small', disabled: !d.sent.some((o) => (o.detail || {}).held && o.detail.held.at), title: 'For a drive that has left: a zip of everything made or changed since the last copy to it ended, laid out from the top of the drive so that it merges into the folders there, with a READ ME that says how. Writes nothing to the drive.', onclick: makeUpdate(d.name) }, 'Make an update…')))))) : null),
     h('p', { class: 'dimtext' }, 'A file is on a drive if it is at the same place there with the same size; a name counts as the same however the drive spells its accents and capitals, and the drive\'s own spelling of a folder is the one written into. A large file on the drive at another size is left alone and listed, never written over; a file that is there empty is replaced. Wyvern waits while another program has files open where it is going to write, passes over a folder that is still being made, and comes back for it. A folder is never remade while a copy is inside it.'),
   ];
 };

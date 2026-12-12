@@ -80,6 +80,51 @@ pub struct Timeline {
     pub markers: Vec<Marker>,
 }
 
+/// A short value that stands for a longer one: it changes when that does.
+pub fn short(v: &str) -> String {
+    use sha2::Digest;
+    hex::encode(&sha2::Sha256::digest(v.as_bytes())[..6])
+}
+
+/// What a timeline is made from, part by part, each as a short value that changes when
+/// the part does: the talk's times, every track (which files, the size and time of
+/// each, and where each is used), and the findings marked on it. Kept with whatever is
+/// made from the timeline, so that a later change shows it as behind.
+pub fn made_from(tl: &Timeline) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("times".into(), json!(short(&format!("{:.3} {:.3} {} {}x{}", tl.start, tl.seconds, tl.fps, tl.w, tl.h))));
+    for t in &tl.tracks {
+        let mut v = format!("{} {} {}", t.video, t.sound, t.enabled);
+        for k in &t.clips {
+            let md = &tl.media[k.media];
+            let on_disk = std::fs::metadata(&md.path).ok().map(|x| format!("{} {}", x.len(), filetime::FileTime::from_last_modification_time(&x).unix_seconds())).unwrap_or_else(|| "gone".into());
+            v.push_str(&format!("|{} {on_disk} {:.3} {:.3} {:.3}", md.name, k.offset, k.len, k.at));
+        }
+        m.insert(format!("track:{}", t.name), json!(short(&v)));
+    }
+    m.insert("findings".into(), json!(short(&tl.markers.iter().map(|k| format!("{:.2} {:.2} {}", k.at, k.len, k.name)).collect::<Vec<_>>().join("|"))));
+    Value::Object(m)
+}
+
+/// The parts that are no longer as they were when something was made from them, in
+/// words. Nothing when it is not known what it was made from (made before that was kept).
+pub fn behind(was: &Value, now: &Value) -> Vec<String> {
+    let (Some(a), Some(b)) = (was.as_object(), now.as_object()) else { return Vec::new() };
+    let mut keys: Vec<&String> = a.keys().chain(b.keys().filter(|k| !a.contains_key(*k) && k.starts_with("track:"))).collect();
+    keys.sort();
+    keys.into_iter().filter(|k| a.get(*k) != b.get(*k)).map(|k| match k.as_str() {
+        "times" => "the talk's start or end".to_string(),
+        "findings" => "what inspection found".to_string(),
+        "flashes" => "what is done about black flashes in the slides".to_string(),
+        "layout" => "the layout".to_string(),
+        other => match (a.contains_key(k), b.contains_key(k)) {
+            (true, false) => format!("the {} track (there is none now)", other.trim_start_matches("track:").to_lowercase()),
+            (false, true) => format!("the {} track (there was none)", other.trim_start_matches("track:").to_lowercase()),
+            _ => format!("the {} track", other.trim_start_matches("track:").to_lowercase()),
+        },
+    }).collect()
+}
+
 fn xml(v: &str) -> String {
     v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -501,6 +546,39 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// What was made from a timeline is behind when its times, a file of it, where a file is used or a finding
+    /// has changed, and says which.
+    #[test]
+    fn what_changed_since_is_told() {
+        let dir = std::env::temp_dir().join(format!("wyvern-madefrom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tl = sample();
+        tl.media[3].path = dir.join("voice.wav");
+        std::fs::write(&tl.media[3].path, b"one").unwrap();
+        let was = made_from(&tl);
+        assert_eq!(behind(&was, &made_from(&tl)), Vec::<String>::new());
+        // the voice track is made again, the same length
+        std::fs::write(&tl.media[3].path, b"two").unwrap();
+        filetime::set_file_mtime(&tl.media[3].path, filetime::FileTime::from_unix_time(1_800_000_000, 0)).unwrap();
+        assert_eq!(behind(&was, &made_from(&tl)), vec!["the voice track"]);
+        // the start is set by hand, a finding goes, the camera is placed again, a slide recording turns up
+        tl.start += 12.0;
+        tl.markers.pop();
+        tl.tracks[1].clips[0].offset += 0.04;
+        tl.tracks.push(Track { name: "Slides".into(), video: true, sound: false, enabled: false, clips: vec![Clip { media: 2, offset: 0.0, len: 10.0, at: 0.0 }] });
+        assert_eq!(behind(&was, &made_from(&tl)), vec!["what inspection found", "the talk's start or end", "the camera track", "the slides track (there was none)", "the voice track"]);
+        // parts that only some things are made from are compared where they were kept
+        let mut with = was.clone();
+        with["layout"] = json!("aaaa");
+        let mut now = was.clone();
+        now["layout"] = json!("bbbb");
+        assert_eq!(behind(&with, &now), vec!["the layout"]);
+        assert_eq!(behind(&was, &now), Vec::<String>::new());
+        // made before this was kept: not known, so nothing is said
+        assert_eq!(behind(&Value::Null, &now), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     pub fn sample() -> Timeline {
         let media = |name: &str, dur: f64, video: bool, channels: i64, still: bool, folder: &'static str| Media {

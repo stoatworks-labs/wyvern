@@ -30,15 +30,27 @@ fn same(key: &str, a: &Value, b: &Value) -> bool {
     text(a) == text(b)
 }
 
+/// Why nothing is owed for a session, in a few words: it was cancelled, or it took place
+/// and the client asked for it not to be recorded. None for a session that is on.
+/// (`cancelled` holds which: 0 on, 1 cancelled, 2 not recorded at the client's request.)
+pub fn off(se: &Value) -> Option<&'static str> {
+    match i(se, "cancelled") {
+        Some(1) => Some("cancelled"),
+        Some(2) => Some("not recorded: client's request"),
+        _ => None,
+    }
+}
+
 /// Record a change on the day to session `id`. `body` holds whichever of title,
-/// speakers, date, start_time, end_time and space_id are now different, `cancelled`,
-/// and `note` (what happened, in a few words); or `undo` to put the session back as
+/// speakers, date, start_time, end_time and space_id are now different, `state` ("on",
+/// "cancelled", or "not_recorded" for one that took place and that the client asked
+/// not to have recorded; `cancelled` true or false is still read), and `note` (what happened, in a few words); or `undo` to put the session back as
 /// the schedule had it. Gives back the session, how many recordings now belong to
 /// another session, and the change in words.
 pub fn apply(c: &Connection, id: i64, body: &Value) -> Result<Value> {
     let se = db::must(c, "SELECT * FROM sessions WHERE id=?", &[json!(id)], "session")?;
     let show_id = i(&se, "show_id").unwrap_or(0);
-    let look = "SELECT id, session_id FROM assets WHERE show_id=? AND status!='duplicate' ORDER BY companion_of IS NOT NULL, id";
+    let look = "SELECT id, session_id FROM assets WHERE show_id=? AND status NOT IN ('duplicate','replaced') ORDER BY companion_of IS NOT NULL, id";
     let before = db::q(c, look, &[json!(show_id)])?;
     if body["undo"] == json!(true) {
         let was = se["was"].as_object().cloned().ok_or_else(|| anyhow!("this session has not been changed on the day"))?;
@@ -50,11 +62,17 @@ pub fn apply(c: &Connection, id: i64, body: &Value) -> Result<Value> {
         for k in KEPT {
             now.insert(k.to_string(), body.get(*k).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| se[*k].clone()));
         }
-        let was_cancelled = i(&se, "cancelled") == Some(1);
-        let cancelled = body.get("cancelled").and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))).unwrap_or(was_cancelled);
+        let was_state = i(&se, "cancelled").unwrap_or(0);
+        let state = match body.get("state").and_then(|v| v.as_str()) {
+            Some("on") => 0,
+            Some("cancelled") => 1,
+            Some("not_recorded") => 2,
+            Some(other) => bail!("\"{other}\" is not a state a session can be in"),
+            None => body.get("cancelled").and_then(|v| v.as_bool().map(|b| b as i64).or_else(|| v.as_i64())).map(|n| n.clamp(0, 2)).unwrap_or(was_state),
+        };
         let note = if body.get("note").is_some() { s(body, "note").trim().to_string() } else { s(&se, "change_note") };
         let differs = |a: &Map<String, Value>, b: &Value| KEPT.iter().any(|k| !same(k, &a[*k], &b[*k]));
-        if !differs(&now, &se) && cancelled == was_cancelled && note == s(&se, "change_note") {
+        if !differs(&now, &se) && state == was_state && note == s(&se, "change_note") {
             bail!("nothing about the session was changed");
         }
         if now["title"].as_str().unwrap_or("").trim().is_empty() {
@@ -73,9 +91,9 @@ pub fn apply(c: &Connection, id: i64, body: &Value) -> Result<Value> {
             Value::Object(w)
         };
         // back to how it was, and on: no longer a change
-        let back = !cancelled && !differs(&now, &was);
+        let back = state == 0 && !differs(&now, &was);
         db::exec(c, "UPDATE sessions SET title=?, speakers=?, date=?, start_time=?, end_time=?, space_id=?, cancelled=?, was=?, changed_at=?, change_note=? WHERE id=?",
-                 &[now["title"].clone(), now["speakers"].clone(), now["date"].clone(), now["start_time"].clone(), now["end_time"].clone(), now["space_id"].clone(), json!(cancelled as i64),
+                 &[now["title"].clone(), now["speakers"].clone(), now["date"].clone(), now["start_time"].clone(), now["end_time"].clone(), now["space_id"].clone(), json!(state),
                    if back { Value::Null } else { was }, if back { Value::Null } else { json!(db::now()) }, json!(if back { String::new() } else { note }), json!(id)])?;
     }
     // recordings find their sessions by the schedule as it is now, and are named after them
@@ -92,9 +110,9 @@ pub fn apply(c: &Connection, id: i64, body: &Value) -> Result<Value> {
 
 /// What changed about a session on the day, in a sentence or two; None if nothing did.
 pub fn words(c: &Connection, se: &Value) -> Option<String> {
-    let cancelled = i(se, "cancelled") == Some(1);
+    let state = i(se, "cancelled").unwrap_or(0);
     let was = &se["was"];
-    if !cancelled && !was.is_object() {
+    if state == 0 && !was.is_object() {
         return None;
     }
     let mut parts = Vec::new();
@@ -119,7 +137,11 @@ pub fn words(c: &Connection, se: &Value) -> Option<String> {
         }
     }
     let when: String = s(se, "changed_at").replace('T', " ").chars().take(16).collect();
-    let mut out = if cancelled { format!("This session was cancelled ({when}).") } else { format!("This session changed on the day ({when}).") };
+    let mut out = match state {
+        1 => format!("This session was cancelled ({when})."),
+        2 => format!("This session took place and was not recorded, at the client's request ({when})."),
+        _ => format!("This session changed on the day ({when})."),
+    };
     if !parts.is_empty() {
         let all = parts.join("; ");
         out.push_str(&format!(" Before: {all}{}", if all.ends_with('.') { "" } else { "." }));
@@ -240,6 +262,14 @@ mod tests {
         // undone
         let got = apply(&c, first, &json!({"undo": true})).unwrap();
         assert_eq!((i(&got["session"], "cancelled"), got["session"]["was"].is_null(), i(&of(clip), "session_id")), (Some(0), true, Some(first)));
+        // it took place and the client asked for it not to be recorded: a state of its own, which claims no recording either
+        let got = apply(&c, first, &json!({"state": "not_recorded", "note": "asked by the client on the morning"})).unwrap();
+        assert_eq!((i(&got["session"], "cancelled"), super::off(&got["session"]), i(&of(clip), "session_id")), (Some(2), Some("not recorded: client's request"), None));
+        assert!(got["words"].as_str().unwrap().starts_with("This session took place and was not recorded, at the client's request (") && got["words"].as_str().unwrap().ends_with("). asked by the client on the morning."), "{got}");
+        assert_eq!(apply(&c, first, &json!({"state": "postponed"})).unwrap_err().to_string(), "\"postponed\" is not a state a session can be in");
+        // on again: no longer a change
+        let got = apply(&c, first, &json!({"state": "on"})).unwrap();
+        assert_eq!((i(&got["session"], "cancelled"), super::off(&got["session"]), got["session"]["was"].is_null(), i(&of(clip), "session_id")), (Some(0), None, true, Some(first)));
         assert_eq!(apply(&c, first, &json!({"undo": true})).unwrap_err().to_string(), "this session has not been changed on the day");
         assert_eq!(apply(&c, second, &json!({"title": " "})).unwrap_err().to_string(), "a session needs a title");
         let _ = std::fs::remove_file(&path);

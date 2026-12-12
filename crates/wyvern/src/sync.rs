@@ -109,7 +109,7 @@ pub fn candidates(c: &rusqlite::Connection, show_id: i64) -> Result<Vec<Value>> 
     db::q(
         c,
         "SELECT a.id, a.file_name, a.sync, a.show_id FROM assets a JOIN recording_types t ON t.id=a.type_id
-         WHERE a.show_id=? AND t.content IN ('camera','slides') AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded')
+         WHERE a.show_id=? AND t.content IN ('camera','slides') AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded','replaced')
            AND a.acodec IS NOT NULL ORDER BY a.rec_start, a.id",
         &[json!(show_id)],
     )
@@ -126,7 +126,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         for p in db::q(
             &c,
             "SELECT a.* FROM assets a JOIN recording_types t ON t.id=a.type_id
-             WHERE a.show_id=?1 AND t.content='programme' AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded')
+             WHERE a.show_id=?1 AND t.content='programme' AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded','replaced')
                AND a.id!=?2 AND a.acodec IS NOT NULL AND (?3 IS NULL OR a.space_id IS NULL OR a.space_id=?3) ORDER BY a.rec_start",
             &[a["show_id"].clone(), json!(asset_id), a["space_id"].clone()],
         )? {

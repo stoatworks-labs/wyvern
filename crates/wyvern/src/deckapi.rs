@@ -80,7 +80,7 @@ async fn list(State(c): S, Path(id): Path<i64>) -> R {
     let awaited = db::q(
         &conn,
         "SELECT s.*, sp.name space FROM sessions s LEFT JOIN spaces sp ON sp.id=s.space_id
-         WHERE s.show_id=? AND s.deck_expected=1 AND NOT EXISTS (SELECT 1 FROM decks d WHERE d.session_id=s.id AND d.kind='deck')
+         WHERE s.show_id=? AND s.deck_expected=1 AND s.cancelled=0 AND NOT EXISTS (SELECT 1 FROM decks d WHERE d.session_id=s.id AND d.kind='deck')
          ORDER BY s.date, s.start_time, sp.name",
         &[json!(id)],
     )?;

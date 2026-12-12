@@ -96,7 +96,7 @@ impl Tally {
     }
 }
 
-fn is_text(name: &str) -> bool {
+pub(crate) fn is_text(name: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
     ["txt", "json", "xml", "fcpxml", "edl", "srt", "vtt", "csv", "md", "html", "otio", "drp", "xlsx", "pdf"].contains(&ext.as_str())
 }
@@ -141,7 +141,7 @@ pub fn being_read(dir: &Path) -> bool {
     READING.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|p| p.starts_with(dir))
 }
 
-fn being_made(dir: &Path) -> bool {
+pub(crate) fn being_made(dir: &Path) -> bool {
     let mark = dir.join(MAKING);
     match pid_in(&mark) {
         Some(pid) if alive(pid) => true,
@@ -280,7 +280,7 @@ pub fn wait_quiet(dir: &Path, quiet: Duration, say: &mut dyn FnMut(&str) -> bool
 // ---------------------------------------------------------------- one writer a volume
 
 /// The volume a path is on, and where that volume starts.
-fn volume(path: &Path) -> (u64, PathBuf) {
+pub(crate) fn volume(path: &Path) -> (u64, PathBuf) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -921,6 +921,12 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             // too little was written to tell how fast the drive is: the rate measured before still stands
             detail["rate"] = db::one(&ctx.db(), "SELECT detail FROM outputs WHERE id=?", &[json!(out_id)])?.map(|o| o["detail"]["rate"].clone()).unwrap_or(Value::Null);
         }
+        // The last act of a copy: exactly what the drive holds now, kept on this computer. The drive leaves
+        // when its owner says so, and what is made after that can only be sent on if this is known.
+        detail["held"] = match crate::held::record(&dst, opts.small).and_then(|r| crate::held::save(&ctx.data_dir, job.show_id, &drive, &what, &r).map(|p| json!({"at": r["at"], "count": r["count"], "bytes": r["bytes"], "file": p.to_string_lossy()}))) {
+            Ok(v) => v,
+            Err(e) => json!({"error": format!("what the drive holds could not be recorded: {e}")}),
+        };
         if !t.failed.is_empty() {
             set("failed", None, Some(&format!("{} file{} could not be copied: {}", t.failed.len(), if t.failed.len() == 1 { "" } else { "s" }, t.failed.iter().take(3).map(|(f, e)| format!("{f} ({e})")).collect::<Vec<_>>().join("; "))), Some(detail));
             bail!("{} file(s) could not be copied to {drive}", t.failed.len());

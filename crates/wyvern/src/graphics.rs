@@ -73,6 +73,51 @@ fn day_of(parts: &[String], dates: &[String]) -> Option<String> {
     None
 }
 
+/// Who a piece filed to a session is taken to have been made for: the session's title and
+/// speakers as they are now. If the session changed on the day and the file's own name
+/// carries a name of the speaker the schedule had before (and not of the one it has
+/// now), it was made for that one.
+pub fn made_for(c: &Connection, session_id: &Value, file_name: &str) -> (Value, Value) {
+    let Some(se) = session_id.as_i64().and_then(|id| db::one(c, "SELECT title, speakers, was FROM sessions WHERE id=?", &[json!(id)]).ok().flatten()) else {
+        return (Value::Null, Value::Null);
+    };
+    // whole words, not parts of words: "Li" is a name and is also in "slide"
+    let words = |v: &str| -> Vec<String> { v.split(|ch: char| !ch.is_alphanumeric()).map(norm).filter(|w| w.chars().count() >= 2).collect() };
+    let (name, now) = (words(file_name), words(&s(&se, "speakers")));
+    let was = &se["was"];
+    let before = was.is_object() && words(&s(was, "speakers")).iter().any(|w| name.contains(w) && !now.contains(w));
+    if before {
+        (was["title"].clone(), was["speakers"].clone())
+    } else {
+        (se["title"].clone(), se["speakers"].clone())
+    }
+}
+
+/// A piece filed to a session that is not for the session as it now is, in words; None
+/// if it is. It is for a speaker and a title, never for a slot: after a swap on the day
+/// what the slot had is the other speaker's. (A session given without its speakers is
+/// not judged.)
+pub fn not_for(g: &Value, session: &Value) -> Option<String> {
+    if session.get("speakers").is_none() || !(g["for_speakers"].is_string() || g["for_title"].is_string()) {
+        return None;
+    }
+    let (was_who, now_who) = (norm(&s(g, "for_speakers")), norm(&s(session, "speakers")));
+    let other = if was_who.is_empty() && now_who.is_empty() { norm(&s(g, "for_title")) != norm(&s(session, "title")) } else { was_who != now_who };
+    other.then(|| {
+        let who = |speakers: String, title: String| match (speakers.trim().is_empty(), title.trim().is_empty()) {
+            (false, false) => format!("{} (\"{}\")", speakers.trim(), title.trim()),
+            (false, true) => speakers.trim().to_string(),
+            (true, _) => format!("\"{}\"", title.trim()),
+        };
+        format!("{} was made for {}, and this session is now {}: it is not used", s(g, "name"), who(s(g, "for_speakers"), s(g, "for_title")), who(s(session, "speakers"), s(session, "title")))
+    })
+}
+
+/// The artwork filed to a session that is not for the session as it now is, each in words.
+pub fn strays(c: &Connection, show_id: i64, session: &Value) -> Result<Vec<String>> {
+    Ok(db::q(c, "SELECT * FROM graphics WHERE show_id=? AND session_id=? AND superseded_by IS NULL ORDER BY id", &[json!(show_id), session["id"].clone()])?.iter().filter_map(|g| not_for(g, session)).collect())
+}
+
 /// The number a file name leads with: its place in the running order.
 fn order_of(name: &str) -> Option<usize> {
     let digits: String = name.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -239,8 +284,15 @@ pub fn scan_into(c: &Connection, show: &Value, folder: &Path, role: Option<&str>
             if s(old, "note") != "set by hand" && old["superseded_by"].is_null() {
                 // what was told from the path last time may be told better now; what a person set stays
                 let (space_id, session_id, note) = place(c, show, &parts)?;
-                db::exec(c, "UPDATE graphics SET role=?, space_id=?, session_id=?, note=?, width=?, height=?, duration=?, at=? WHERE id=?",
-                         &[json!(role.unwrap_or_else(|| guess_role(&parts))), json!(space_id), json!(session_id), json!(note), json!(w), json!(h), json!(dur), json!(db::now()), old["id"].clone()])?;
+                // who it was made for stays as first told while it stays with its session: read again after a swap,
+                // the same file is not suddenly the new speaker's
+                let (for_title, for_speakers) = if json!(session_id) == old["session_id"] && (old["for_title"].is_string() || old["for_speakers"].is_string()) {
+                    (old["for_title"].clone(), old["for_speakers"].clone())
+                } else {
+                    made_for(c, &json!(session_id), &name)
+                };
+                db::exec(c, "UPDATE graphics SET role=?, space_id=?, session_id=?, note=?, width=?, height=?, duration=?, at=?, for_title=?, for_speakers=? WHERE id=?",
+                         &[json!(role.unwrap_or_else(|| guess_role(&parts))), json!(space_id), json!(session_id), json!(note), json!(w), json!(h), json!(dur), json!(db::now()), for_title, for_speakers, old["id"].clone()])?;
             } else {
                 db::exec(c, "UPDATE graphics SET width=?, height=?, duration=?, at=? WHERE id=?", &[json!(w), json!(h), json!(dur), json!(db::now()), old["id"].clone()])?;
             }
@@ -300,8 +352,9 @@ pub fn scan_into(c: &Connection, show: &Value, folder: &Path, role: Option<&str>
             }
         }
         let (w, h, dur) = measure(&path);
-        let id = db::insert(c, "INSERT INTO graphics (show_id, role, space_id, session_id, name, path, width, height, duration, note, at, hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                            &[json!(show_id), json!(role_n), space_n.clone(), session_n.clone(), json!(name), json!(at), json!(w), json!(h), json!(dur), json!(note_n), json!(db::now()), json!(hash)])?;
+        let (for_title, for_speakers) = made_for(c, &session_n, &name);
+        let id = db::insert(c, "INSERT INTO graphics (show_id, role, space_id, session_id, name, path, width, height, duration, note, at, hash, for_title, for_speakers) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            &[json!(show_id), json!(role_n), space_n.clone(), session_n.clone(), json!(name), json!(at), json!(w), json!(h), json!(dur), json!(note_n), json!(db::now()), json!(hash), for_title, for_speakers])?;
         if was.is_empty() {
             added += 1;
             continue;
@@ -374,14 +427,15 @@ pub fn again(c: &Connection, id: i64) -> Result<Value> {
 
 /// The artwork of one role for a session: the session's own, else its space's, else the
 /// show's. The newest read wins among equals, and a piece that another has taken the
-/// place of is not chosen.
+/// place of is not chosen; nor is one filed to the session that was made for whoever
+/// the session was before a change on the day.
 pub fn for_session(c: &Connection, show_id: i64, session: &Value, role: &str) -> Result<Option<Value>> {
     let rows = db::q(c, "SELECT * FROM graphics WHERE show_id=? AND role=? AND superseded_by IS NULL ORDER BY id DESC", &[json!(show_id), json!(role)])?;
     let there = |g: &&Value| Path::new(&s(g, "path")).is_file();
     Ok(rows
         .iter()
         .filter(there)
-        .find(|g| g["session_id"].is_i64() && g["session_id"] == session["id"])
+        .find(|g| g["session_id"].is_i64() && g["session_id"] == session["id"] && not_for(g, session).is_none())
         .or_else(|| rows.iter().filter(there).find(|g| g["session_id"].is_null() && g["space_id"].is_i64() && g["space_id"] == session["space_id"]))
         .or_else(|| rows.iter().filter(there).find(|g| g["session_id"].is_null() && g["space_id"].is_null()))
         .cloned())
@@ -403,15 +457,15 @@ mod tests {
         c.execute_batch(
             "CREATE TABLE shows (id INTEGER PRIMARY KEY, name TEXT, start_date TEXT, end_date TEXT, dates TEXT);
              CREATE TABLE spaces (id INTEGER PRIMARY KEY, show_id INTEGER, name TEXT, code TEXT);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, show_id INTEGER, space_id INTEGER, external_id TEXT, title TEXT, date TEXT, start_time TEXT, end_time TEXT, speakers TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, show_id INTEGER, space_id INTEGER, external_id TEXT, title TEXT, date TEXT, start_time TEXT, end_time TEXT, speakers TEXT, was TEXT);
              CREATE TABLE outputs (id INTEGER PRIMARY KEY, show_id INTEGER, asset_id INTEGER, session_id INTEGER, kind TEXT, label TEXT, path TEXT, status TEXT, error TEXT, detail TEXT, at TEXT);
              CREATE TABLE graphics (id INTEGER PRIMARY KEY, show_id INTEGER, role TEXT, space_id INTEGER, session_id INTEGER, name TEXT, path TEXT, width INTEGER, height INTEGER, duration REAL, note TEXT, at TEXT,
-                                    hash TEXT, superseded_by INTEGER, superseded_at TEXT);
+                                    hash TEXT, superseded_by INTEGER, superseded_at TEXT, for_title TEXT, for_speakers TEXT);
              INSERT INTO shows VALUES (1, 'Show', '2026-12-10', '2026-12-10', NULL);
              INSERT INTO spaces VALUES (1, 1, 'Room A', 'A');
-             INSERT INTO sessions VALUES (1, 1, 1, 'S1', 'Drawing in the background', '2026-12-10', '10:20', '11:00', 'Ana Okafor'),
-                                         (2, 1, 1, 'S2', 'Shaders for the rest of us', '2026-12-10', '11:20', '12:00', 'Jörg Müller'),
-                                         (3, 1, 1, 'S3', 'A third talk', '2026-12-10', '13:00', '13:40', 'Li Wei');
+             INSERT INTO sessions VALUES (1, 1, 1, 'S1', 'Drawing in the background', '2026-12-10', '10:20', '11:00', 'Ana Okafor', NULL),
+                                         (2, 1, 1, 'S2', 'Shaders for the rest of us', '2026-12-10', '11:20', '12:00', 'Jörg Müller', NULL),
+                                         (3, 1, 1, 'S3', 'A third talk', '2026-12-10', '13:00', '13:40', 'Li Wei', NULL);
              INSERT INTO outputs VALUES (1, 1, NULL, 1, 'handoff', '', '/x', 'done', NULL, NULL, ''), (2, 1, NULL, 2, 'handoff', '', '/y', 'done', NULL, NULL, ''), (3, 1, NULL, 2, 'render', '', '/z', 'done', NULL, NULL, '');",
         )
         .unwrap();
@@ -556,6 +610,61 @@ mod tests {
         assert_eq!(order_of("1920x1080 overlay"), None);
         assert_eq!(order_of("2026-12-10 overlay"), None);
         assert_eq!(order_of("Okafor"), None);
+    }
+
+    /// A speaker is swapped on the day. The overlay the slot had carries the first speaker's name: it is not
+    /// the new speaker's, however it was filed, and it does not become so by being read again. The new
+    /// speaker's own, when it comes, is.
+    #[test]
+    fn artwork_is_for_a_speaker_and_not_for_a_slot() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE shows (id INTEGER PRIMARY KEY, name TEXT, start_date TEXT, end_date TEXT, dates TEXT);
+             CREATE TABLE spaces (id INTEGER PRIMARY KEY, show_id INTEGER, name TEXT, code TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, show_id INTEGER, space_id INTEGER, external_id TEXT, title TEXT, date TEXT, start_time TEXT, end_time TEXT, speakers TEXT, was TEXT);
+             CREATE TABLE outputs (id INTEGER PRIMARY KEY, show_id INTEGER, asset_id INTEGER, session_id INTEGER, kind TEXT, label TEXT, path TEXT, status TEXT, error TEXT, detail TEXT, at TEXT);
+             CREATE TABLE graphics (id INTEGER PRIMARY KEY, show_id INTEGER, role TEXT, space_id INTEGER, session_id INTEGER, name TEXT, path TEXT, width INTEGER, height INTEGER, duration REAL, note TEXT, at TEXT,
+                                    hash TEXT, superseded_by INTEGER, superseded_at TEXT, for_title TEXT, for_speakers TEXT);
+             INSERT INTO shows VALUES (1, 'Show', '2026-12-10', '2026-12-10', NULL);
+             INSERT INTO spaces VALUES (1, 1, 'Room A', 'A');
+             INSERT INTO sessions VALUES (1, 1, 1, 'S1', 'Drawing in the background', '2026-12-10', '10:20', '11:00', 'Ana Okafor', NULL),
+                                         (2, 1, 1, 'S2', 'A third talk', '2026-12-10', '11:20', '12:00', 'Li Wei', NULL);",
+        )
+        .unwrap();
+        let show = db::must(&c, "SELECT * FROM shows WHERE id=1", &[], "show").unwrap();
+        let dir = std::env::temp_dir().join(format!("wyvern-artfor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |pack: &str, rel: &str, body: &str| {
+            let p = dir.join(pack).join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let session = |id: i64| db::must(&c, "SELECT * FROM sessions WHERE id=?", &[json!(id)], "session").unwrap();
+        let pick = |id: i64| for_session(&c, 1, &session(id), "overlay").unwrap().map(|g| s(&g, "name"));
+        put("first", "Overlays/Room A/Day 1/1 - overlay_Okafor.png", "okafor");
+        put("first", "Overlays/Room A/Day 1/2 - overlay_Wei.png", "wei");
+        scan_into(&c, &show, &dir.join("first"), None, None).unwrap();
+        assert_eq!((pick(1), pick(2)), (Some("1 - overlay_Okafor.png".into()), Some("2 - overlay_Wei.png".into())));
+        assert!(strays(&c, 1, &session(2)).unwrap().is_empty());
+        // the second speaker is swapped
+        c.execute("UPDATE sessions SET title='Rewrite, refactor or reagent', speakers='Kit Quill', was='{\"title\": \"A third talk\", \"speakers\": \"Li Wei\"}' WHERE id=2", []).unwrap();
+        assert_eq!((pick(1), pick(2)), (Some("1 - overlay_Okafor.png".into()), None));
+        assert_eq!(strays(&c, 1, &session(2)).unwrap(), ["2 - overlay_Wei.png was made for Li Wei (\"A third talk\"), and this session is now Kit Quill (\"Rewrite, refactor or reagent\"): it is not used"]);
+        // the pack read again, as it is: the same file is still Li Wei's
+        scan_into(&c, &show, &dir.join("first"), None, None).unwrap();
+        assert_eq!(pick(2), None);
+        // Li Wei's overlay made again under its own name, second in the running order as before: by its place it is
+        // filed to the slot, and by its name it is still not the new speaker's
+        put("again", "Overlays/Room A/Day 1/2 - overlay_Wei.png", "wei, a new logo");
+        scan_into(&c, &show, &dir.join("again"), None, None).unwrap();
+        assert_eq!(pick(2), None);
+        // the new speaker's own arrives, and is used
+        put("swap", "Overlays/Room A/Day 1/2 - overlay_Quill.png", "quill");
+        scan_into(&c, &show, &dir.join("swap"), None, None).unwrap();
+        assert_eq!(pick(2), Some("2 - overlay_Quill.png".into()));
+        // a session given without its speakers (a caller that only knows which session) is not judged
+        assert_eq!(for_session(&c, 1, &json!({"id": 1, "space_id": 1}), "overlay").unwrap().map(|g| s(&g, "name")), Some("1 - overlay_Okafor.png".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

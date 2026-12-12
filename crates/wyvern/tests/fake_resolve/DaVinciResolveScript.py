@@ -20,10 +20,14 @@ State file:
    "hang_after_appends": n,            # AppendToTimeline never comes back after n calls
    "no_marker_on_empty": false,        # true: a marker is refused on a timeline with nothing on it
    "page_stuck": false,                # true: Resolve will not change page
+   "lose_library_after_appends": n,    # the link to the project library goes after n calls of AppendToTimeline:
+                                       # Resolve goes on answering, saves nothing and writes half a project file
+   "library_lost": false,              # true: it has gone already
    "projects": {"<library key>": {"<folder path>": {"<name>": project}}},
    "open": [library key, folder path, name] or null, "calls": [...]}
 """
 import json
+import locale
 import os
 import time
 
@@ -31,12 +35,12 @@ PATH = os.environ.get("WYVERN_FAKE_RESOLVE", "")
 
 
 def load():
-    with open(PATH) as fh:
+    with open(PATH, encoding="utf-8") as fh:
         return json.load(fh)
 
 
 def save(st):
-    with open(PATH, "w") as fh:
+    with open(PATH, "w", encoding="utf-8") as fh:
         json.dump(st, fh, indent=1)
 
 
@@ -44,6 +48,13 @@ def call(name, *args):
     st = load()
     st.setdefault("calls", []).append([name] + [a for a in args if isinstance(a, (str, int, float, bool))])
     save(st)
+
+
+def lost(st):
+    """The link to the project library has gone. Seen on a cloud project when the venue's network went: no call
+    gave an error."""
+    n = st.get("lose_library_after_appends")
+    return bool(st.get("library_lost")) or (n is not None and st.get("appends", 0) > n)
 
 
 def key(lib):
@@ -416,6 +427,8 @@ class ProjectManager:
 
     def GetCurrentDatabase(self):
         st = load()
+        if lost(st):
+            return None
         return dict(st["libraries"][st["current"]])
 
     def GetDatabaseList(self):
@@ -486,7 +499,7 @@ class ProjectManager:
         name = name or os.path.splitext(os.path.basename(path))[0]
         if not os.path.isfile(path) or name in self._here(st):
             return False
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             self._here(st)[name] = new_project(name, json.load(fh).get("fps", "24"))
         save(st)
         call("ImportProject", path, name)
@@ -496,14 +509,19 @@ class ProjectManager:
         st = load()
         if name not in self._here(st):
             return False
-        with open(path, "w") as fh:
+        if lost(st):
+            # half a file, and no error
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write('{"fps": ')
+            return True
+        with open(path, "w", encoding="utf-8") as fh:
             json.dump({"fps": self._here(st)[name]["settings"]["timelineFrameRate"], "timelines": [t["name"] for t in self._here(st)[name]["timelines"]]}, fh)
         call("ExportProject", name, path)
         return True
 
     def SaveProject(self):
         st = load()
-        if not st.get("open"):
+        if not st.get("open") or lost(st):
             return False
         Project(st["open"])._data(st)["saved"] += 1
         save(st)
@@ -569,4 +587,10 @@ class Resolve:
 def scriptapp(name):
     if not PATH or not os.path.isfile(PATH) or load().get("not_running"):
         return None
+    # Connecting to a real Resolve was seen to leave the process in the plain C locale: a file opened after it with
+    # no encoding named is then read and written as ASCII.
+    try:
+        locale.setlocale(locale.LC_ALL, "C")
+    except locale.Error:
+        pass
     return Resolve()

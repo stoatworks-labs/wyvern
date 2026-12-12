@@ -102,7 +102,7 @@ pub fn wanted(c: &Connection, show: &Value) -> Result<Vec<Want>> {
     let mut out = Vec::new();
     // what travels with a recording: the files its camera wrote beside it
     let with = |a: &Value, day: &str, folder: &str, said: &Option<String>, out: &mut Vec<Want>| -> Result<()> {
-        for comp in db::q(c, "SELECT * FROM assets WHERE companion_of=? AND status NOT IN ('duplicate','excluded') ORDER BY id", &[a["id"].clone()])? {
+        for comp in db::q(c, "SELECT * FROM assets WHERE companion_of=? AND status NOT IN ('duplicate','excluded','replaced') ORDER BY id", &[a["id"].clone()])? {
             if let Some(src) = storage::readable(c, &comp)? {
                 out.push(Want { key: i(&comp, "id").unwrap_or(0).to_string(), size: size_of(&comp, &src), src, day: day.to_string(), path: format!("{day}/{folder}/{}", s(&comp, "file_name")), said: said.clone() });
             }
@@ -134,7 +134,7 @@ pub fn wanted(c: &Connection, show: &Value) -> Result<Vec<Want>> {
         with(&r.asset, &day, &folder, &said, &mut out)?;
     }
     // a recording nothing could be read from is still somebody's recording: it is filed, apart, and listed
-    for a in db::q(c, "SELECT * FROM assets WHERE show_id=? AND space_id IS NOT NULL AND kind IN ('video','audio') AND companion_of IS NULL AND status NOT IN ('duplicate','excluded') ORDER BY id", &[json!(show_id)])? {
+    for a in db::q(c, "SELECT * FROM assets WHERE show_id=? AND space_id IS NOT NULL AND kind IN ('video','audio') AND companion_of IS NULL AND status NOT IN ('duplicate','excluded','replaced') ORDER BY id", &[json!(show_id)])? {
         if seen.contains(&i(&a, "id").unwrap_or(0)) || f(&a, "duration").map(|d| d > 0.0).unwrap_or(false) {
             continue;
         }
@@ -284,7 +284,7 @@ pub fn lay(root: &Path, wants: &[Want], acts: &[Act], held: &mut Map<String, Val
             }
         }
     }
-    std::fs::write(root.join("backup.json"), serde_json::to_vec_pretty(&Value::Object(held.clone()))?)?;
+    crate::keep::whole(&root.join("backup.json"), &serde_json::to_vec_pretty(&Value::Object(held.clone()))?)?;
     // a folder made under a session's old name is left where it is, with word of where its recordings went
     for (folder, (lines, said)) in &went {
         if root.join(folder).is_dir() {

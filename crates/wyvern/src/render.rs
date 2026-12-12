@@ -309,7 +309,7 @@ fn sources(c: &rusqlite::Connection, show_id: i64, space_id: i64, date: &str, co
     for a in db::q(
         c,
         "SELECT a.* FROM assets a JOIN recording_types t ON t.id=a.type_id
-         WHERE a.show_id=? AND a.space_id=? AND t.content=? AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.id",
+         WHERE a.show_id=? AND a.space_id=? AND t.content=? AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.id",
         &[json!(show_id), json!(space_id), json!(content)],
     )? {
         let (Some(path), Some(start)) = (storage::readable(c, &a)?, finish::start_of(&a)) else { continue };
@@ -322,13 +322,19 @@ fn sources(c: &rusqlite::Connection, show_id: i64, space_id: i64, date: &str, co
     Ok(out)
 }
 
-/// The black flashes found in one box of a programme recording: (first second, last).
-fn flashes(c: &rusqlite::Connection, asset: &Value, window: &str) -> Result<Vec<(f64, f64)>> {
+/// The black flashes found in one box of a programme recording that are to be mended:
+/// (first second, last). Those that sit between two different pictures are the talk's own
+/// and are not, unless the session is set by hand (`mode`) to "patch"; set to "leave",
+/// none is.
+fn flashes(c: &rusqlite::Connection, asset: &Value, window: &str, mode: &str) -> Result<Vec<(f64, f64)>> {
     let fps = f(asset, "fps").unwrap_or(25.0).max(1.0);
     let mut out = Vec::new();
+    if mode == "leave" {
+        return Ok(out);
+    }
     for e in db::q(c, "SELECT detail FROM events WHERE asset_id=? AND check_id='window_black'", &[asset["id"].clone()])? {
         let d = &e["detail"];
-        if s(d, "window") != window || d["long"] == json!(true) {
+        if s(d, "window") != window || d["long"] == json!(true) || (d["turn"] == json!(true) && mode != "patch") {
             continue;
         }
         for fl in d["flashes"].as_array().into_iter().flatten() {
@@ -457,7 +463,7 @@ pub fn plan(ctx: &Ctx, show: &Value, session: &Value, layout: &Value, window: Op
                                 pre = format!("crop={}:{}:{}:{},", win.w, win.h, win.x, win.y);
                                 if layer["mend"] == json!(true) {
                                     let half = 0.5 / f(&sc.asset, "fps").unwrap_or(25.0).max(1.0);
-                                    skip = flashes(&c, &sc.asset, &win.name)?.into_iter().filter(|(a, b)| *b > *offset && *a < offset + len).map(|(a, b)| (a - offset - half, b - offset - half)).collect();
+                                    skip = flashes(&c, &sc.asset, &win.name, &s(session, "slide_blacks"))?.into_iter().filter(|(a, b)| *b > *offset && *a < offset + len).map(|(a, b)| (a - offset - half, b - offset - half)).collect();
                                 }
                             }
                             if convert::wanted(&layer["colour"]) {
@@ -546,6 +552,11 @@ pub fn plan(ctx: &Ctx, show: &Value, session: &Value, layout: &Value, window: Op
     })
 }
 
+/// The part of what a finished file is made from that is the layout's own.
+pub fn layout_part(layout: &Value) -> String {
+    crate::timeline::short(&format!("{} {} {} {} {}", options(layout), layout["layers"], layout["width"], layout["height"], layout["fps"]))
+}
+
 /// Where a session's finished file goes.
 fn out_path(c: &rusqlite::Connection, show: &Value, session: &Value, layout: &Value) -> Result<PathBuf> {
     let root = storage::work_root(c, show)?.ok_or_else(|| anyhow!("no storage location of this show is mounted on this machine to write to"))?;
@@ -603,6 +614,11 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             (show, session, layout, out)
         };
         set("running", None, None, None);
+        // what it is made from, as things stand before it is made: kept with it, so that a later change shows
+        let made = crate::handoff::made_from(&ctx.db(), &show, &session).ok().map(|mut m| {
+            m["layout"] = json!(layout_part(&layout));
+            m
+        });
         let p = plan(ctx, &show, &session, &layout, None)?;
         let opt = options(&layout);
         let total = p.spec.seconds + p.spec.card.as_ref().map(|c| c.1).unwrap_or(0.0);
@@ -650,7 +666,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         let mut notes = p.notes.clone();
         notes.extend(crate::keep::replace(&tmp, &out)?.said(&out.file_name().unwrap_or_default().to_string_lossy()));
         let detail = json!({"layout_id": layout["id"], "seconds": (total * 100.0).round() / 100.0, "from": talks::hms(p.t0.round() as i64), "parts": p.parts, "notes": notes,
-                            "size": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0)});
+                            "size": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0), "made_from": made});
         Ok((out, detail))
     })();
     match res {

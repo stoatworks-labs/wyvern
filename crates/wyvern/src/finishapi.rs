@@ -45,10 +45,13 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/deliver", get(deliver_state))
         .route("/api/shows/{id}/deliver/send", post(deliver_send))
         .route("/api/shows/{id}/deliver/check", post(deliver_check))
+        .route("/api/shows/{id}/deliver/update", post(deliver_update))
+        .route("/api/outputs/{id}/sent", post(output_sent))
         .route("/api/shows/{id}/deliver/tonight", post(deliver_tonight))
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
         .route("/api/sessions/{id}/resolve/check", post(resolve_check))
+        .route("/api/shows/{id}/resolve/marks", post(resolve_marks))
         .route("/api/outputs/{id}/text", get(output_text))
         .route("/api/shows/{id}/reports", get(reports_list).post(reports_make))
         .route("/api/shows/{id}/reports/outline", post(reports_outline))
@@ -166,7 +169,10 @@ async fn asset_file(State(c): S, Path(id): Path<i64>, headers: HeaderMap) -> Res
 
 /// What there is for each session: the table behind the Deliverables page.
 async fn deliverables(State(c): S, Path(id): Path<i64>) -> R {
-    Ok(Json(crate::board::build(&c.db(), id)?))
+    let conn = c.db();
+    let mut board = crate::board::build(&conn, id)?;
+    crate::board::mark_behind(&conn, id, &mut board)?;
+    Ok(Json(board))
 }
 
 /// The show's layouts, each with its options filled in, and what has been built.
@@ -308,7 +314,7 @@ async fn sync_list(State(c): S, Path(id): Path<i64>) -> R {
     let rows = db::q(
         &conn,
         "SELECT a.id, a.file_name, a.sync, a.rec_start, a.duration, a.space_id, a.session_id, t.code AS type FROM assets a JOIN recording_types t ON t.id=a.type_id
-         WHERE a.show_id=? AND t.content IN ('camera','slides') AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.id",
+         WHERE a.show_id=? AND t.content IN ('camera','slides') AND a.kind IN ('video','audio') AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.id",
         &[json!(id)],
     )?;
     Ok(Json(json!({"recordings": rows, "confident": sync::CONFIDENT})))
@@ -319,7 +325,7 @@ fn sound_recordings(conn: &rusqlite::Connection, show_id: i64) -> anyhow::Result
     db::q(
         conn,
         "SELECT a.id, a.file_name, a.rec_start, a.duration, a.space_id, a.session_id, a.inspect_summary, t.code AS type FROM assets a JOIN recording_types t ON t.id=a.type_id
-         WHERE a.show_id=? AND t.content IN ('programme','audio') AND a.kind IN ('video','audio') AND IFNULL(a.acodec,'')<>'' AND a.status NOT IN ('duplicate','excluded') ORDER BY a.rec_start, a.id",
+         WHERE a.show_id=? AND t.content IN ('programme','audio') AND a.kind IN ('video','audio') AND IFNULL(a.acodec,'')<>'' AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.id",
         &[json!(show_id)],
     )
 }
@@ -367,7 +373,7 @@ async fn talks_list(State(c): S, Path(id): Path<i64>) -> R {
     let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
     let mut rows = db::q(
         &conn,
-        "SELECT id, space_id, external_id, title, speakers, date, start_time, end_time, bounds, cut_start, cut_end, cut_note FROM sessions
+        "SELECT id, space_id, external_id, title, speakers, date, start_time, end_time, bounds, cut_start, cut_end, cut_note, slide_blacks, slide_blacks_why FROM sessions
          WHERE show_id=? AND space_id IS NOT NULL AND IFNULL(date,'')<>'' ORDER BY date, start_time, space_id, id",
         &[json!(id)],
     )?;
@@ -427,7 +433,12 @@ async fn graphics_set(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>)
     if !graphics::ROLES.iter().any(|r| Some(r.0) == role.as_str()) {
         return Err(anyhow!("{role} is not a role").into());
     }
-    db::exec(&conn, "UPDATE graphics SET role=?, space_id=?, session_id=?, note='set by hand' WHERE id=?", &[role, pick("space_id"), pick("session_id"), json!(id)])?;
+    // filed by a person: it is for the session as the session now is
+    let (for_title, for_speakers) = match pick("session_id").as_i64().and_then(|sid| db::one(&conn, "SELECT title, speakers FROM sessions WHERE id=?", &[json!(sid)]).ok().flatten()) {
+        Some(se) => (se["title"].clone(), se["speakers"].clone()),
+        None => (Value::Null, Value::Null),
+    };
+    db::exec(&conn, "UPDATE graphics SET role=?, space_id=?, session_id=?, note='set by hand', for_title=?, for_speakers=? WHERE id=?", &[role, pick("space_id"), pick("session_id"), for_title, for_speakers, json!(id)])?;
     Ok(Json(db::must(&conn, "SELECT * FROM graphics WHERE id=?", &[json!(id)], "artwork")?))
 }
 
@@ -506,8 +517,20 @@ async fn handoff_list(State(c): S, Path(id): Path<i64>) -> R {
     }
     let opt = finish::section(&show, "resolve");
     let py = resolve::python(&opt);
+    // what the detectors found on this job, by kind, and whether a person has looked at one of each
+    let seen = finish::section(&show, "handoff")["seen"].clone();
+    let kinds: Vec<Value> = db::q(&conn, "SELECT e.check_id, COUNT(*) AS n, COUNT(DISTINCT e.asset_id) AS files FROM events e JOIN assets a ON a.id=e.asset_id WHERE a.show_id=? AND e.confidence<>'low' AND a.status NOT IN ('duplicate','excluded','replaced') GROUP BY e.check_id ORDER BY n DESC", &[json!(id)])?
+        .into_iter()
+        .map(|k| {
+            let check = s(&k, "check_id");
+            let known = crate::inspect::CHECKS.iter().find(|c| c.id == check);
+            json!({"id": check, "name": known.map(|c| c.name).unwrap_or(check.as_str()), "help": known.map(|c| c.help).unwrap_or(""), "n": k["n"], "files": k["files"],
+                   "seen": seen.as_array().into_iter().flatten().any(|v| v.as_str() == Some(check.as_str()))})
+        })
+        .collect();
     Ok(Json(json!({
         "sessions": sessions,
+        "kinds": kinds,
         "backup": outs.iter().rev().find(|o| s(o, "kind") == "backup").cloned().unwrap_or(Value::Null),
         "settings": {"handoff": finish::section(&show, "handoff"), "backup": finish::section(&show, "backup"), "resolve": opt, "deliver": finish::section(&show, "deliver")},
         "defaults": {"handoff": finish::defaults()["handoff"], "backup": finish::defaults()["backup"], "resolve": finish::defaults()["resolve"], "deliver": finish::defaults()["deliver"]},
@@ -535,8 +558,8 @@ fn sessions_for(conn: &rusqlite::Connection, show_id: i64, body: &Value, kind: &
             }
             None => {
                 let done = made.iter().any(|m| m["session_id"].as_i64() == Some(sid) && matches!(s(m, "status").as_str(), "done" | "queued" | "running"));
-                // "every session" leaves out one that was cancelled: it can still be asked for by name
-                if crate::board::of_session(&recs, &se, "programme").is_empty() || (done && !again) || i(&se, "cancelled") == Some(1) {
+                // "every session" leaves out one that was cancelled or not to be recorded: it can still be asked for by name
+                if crate::board::of_session(&recs, &se, "programme").is_empty() || (done && !again) || crate::changes::off(&se).is_some() {
                     continue;
                 }
             }
@@ -636,11 +659,18 @@ async fn backup_final(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>)
 /// and what was last sent to it. Reads nothing from the drives but whether their
 /// folder is there.
 async fn deliver_state(State(c): S, Path(id): Path<i64>) -> R {
-    let (show, outs) = {
+    let (show, outs, ups) = {
         let conn = c.db();
         let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
         let outs = db::q(&conn, "SELECT o.*, j.status AS job_status, j.progress AS job_progress, j.message AS job_message FROM outputs o LEFT JOIN jobs j ON j.kind='push' AND j.ref_id=o.id AND j.status IN ('queued','running') WHERE o.show_id=? AND o.kind='push' ORDER BY o.id", &[json!(id)])?;
-        (show, outs)
+        // updates made for drives that have left: what each carried is a count here, the list stays in the row
+        let mut ups = db::q(&conn, "SELECT o.*, j.status AS job_status, j.progress AS job_progress, j.message AS job_message FROM outputs o LEFT JOIN jobs j ON j.kind='update' AND j.ref_id=o.id AND j.status IN ('queued','running') WHERE o.show_id=? AND o.kind='update' ORDER BY o.id", &[json!(id)])?;
+        for u in ups.iter_mut() {
+            if let Some(d) = u["detail"].as_object_mut() {
+                d.remove("files");
+            }
+        }
+        (show, outs, ups)
     };
     Ok(Json(tokio::task::spawn_blocking(move || {
         let drives: Vec<Value> = push::drives(&show)
@@ -649,7 +679,8 @@ async fn deliver_state(State(c): S, Path(id): Path<i64>) -> R {
                 let (name, path) = (s(d, "name"), s(d, "path").trim().to_string());
                 let there = !path.is_empty() && PathBuf::from(&path).is_dir();
                 json!({"name": name, "path": path, "what": d["what"], "there": there, "link": if there { push::link_of(std::path::Path::new(&path)) } else { None },
-                       "sent": outs.iter().filter(|o| s(&o["detail"], "drive") == name).cloned().collect::<Vec<_>>()})
+                       "sent": outs.iter().filter(|o| s(&o["detail"], "drive") == name).cloned().collect::<Vec<_>>(),
+                       "updates": ups.iter().filter(|o| s(&o["detail"], "drive") == name).cloned().collect::<Vec<_>>()})
             })
             .collect();
         json!({"drives": drives, "settings": finish::section(&show, "deliver"), "power": push::power()})
@@ -679,6 +710,35 @@ async fn deliver_send(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>)
         }
     }
     Ok(Json(json!({"queued": queued.len()})))
+}
+
+/// Queue an update for a drive that has left: a zip of everything made or changed since
+/// the last copy to it ended, for each thing the drive takes that has such a record.
+async fn deliver_update(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let name = s(&body, "drive");
+    let drive = push::drives(&show).into_iter().find(|d| s(d, "name") == name).ok_or_else(|| anyhow!("there is no drive named {name} in this show's copies out"))?;
+    let mut queued = Vec::new();
+    let mut why = Vec::new();
+    for w in whats(&drive, &body) {
+        if !push::source(&conn, &show, &w).map(|p| p.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        match crate::held::queue(&conn, &c.data_dir, &show, &name, &w) {
+            Ok(o) => queued.push(o),
+            Err(e) => why.push(e.to_string()),
+        }
+    }
+    if queued.is_empty() {
+        return Err(anyhow!("{}", why.first().cloned().unwrap_or_else(|| "nothing has been made that this drive takes".into())).into());
+    }
+    Ok(Json(json!({"queued": queued.len()})))
+}
+
+/// Note where an update went and by what route: kept with what it carried.
+async fn output_sent(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    Ok(Json(json!({"sent": crate::held::sent(&c.db(), id, &body)?})))
 }
 
 /// Where the copies on one drive stand, day by day: complete, not started, or how much
@@ -750,6 +810,12 @@ async fn resolve_check(State(c): S, Path(id): Path<i64>) -> R {
     Ok(Json(tokio::task::spawn_blocking(move || resolve::check(&ctx, &show, &session)).await??))
 }
 
+async fn resolve_marks(State(c): S, Path(id): Path<i64>) -> R {
+    let show = db::must(&c.db(), "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let ctx = c.clone();
+    Ok(Json(tokio::task::spawn_blocking(move || resolve::marks(&ctx, &show)).await??))
+}
+
 async fn resolve_status(State(c): S, Path(id): Path<i64>) -> R {
     let show = db::must(&c.db(), "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
     let ctx = c.clone();
@@ -785,7 +851,7 @@ async fn reports_list(State(c): S, Path(id): Path<i64>) -> R {
     )?;
     // the show's own days, and any other on which something was recorded
     let mut days = db::show_dates(&show);
-    for r in db::q(&conn, "SELECT DISTINCT substr(rec_start,1,10) d FROM assets WHERE show_id=? AND rec_start IS NOT NULL AND kind IN ('video','audio') AND status!='duplicate'", &[json!(id)])? {
+    for r in db::q(&conn, "SELECT DISTINCT substr(rec_start,1,10) d FROM assets WHERE show_id=? AND rec_start IS NOT NULL AND kind IN ('video','audio') AND status NOT IN ('duplicate','replaced')", &[json!(id)])? {
         let d = s(&r, "d");
         if d.len() == 10 && !days.contains(&d) {
             days.push(d);

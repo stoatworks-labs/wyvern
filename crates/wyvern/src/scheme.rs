@@ -206,7 +206,7 @@ pub fn refresh(c: &Connection, asset_id: i64) -> Result<String> {
     let mut n = 1;
     while db::one(
         c,
-        "SELECT id FROM assets WHERE show_id=? AND dest_rel=? AND id!=? AND status NOT IN ('duplicate','excluded')",
+        "SELECT id FROM assets WHERE show_id=? AND dest_rel=? AND id!=? AND status NOT IN ('duplicate','excluded','replaced')",
         &[asset["show_id"].clone(), json!(rel), json!(asset_id)],
     )?
     .is_some()

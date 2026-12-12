@@ -232,6 +232,7 @@ const SPACE_FIELDS = [
   { key: 'code', label: 'Short code', help: 'Optional. Also matched in paths, e.g. RMA.' },
   { key: 'kind', label: 'Kind', type: 'select', options: [['theatre', 'Theatre'], ['stage', 'Stage'], ['room', 'Room'], ['zone', 'Zone'], ['other', 'Other']] },
   { key: 'aspect', label: 'Screen shape', placeholder: '16:9', help: 'Decks for this space are checked against it: 16:9, 4:3, 21:9, or a size like 3840x1080.' },
+  { key: 'camera_mask', label: 'Left out of camera checks', placeholder: '78, 5, 20, 25', help: 'A part of this space\'s camera picture the fault checks should not look at: the room\'s own screen in a locked-off shot changes slide, and reads as flicker or as part of the picture dropping out. Left, top, width and height, in percent of the picture. Empty: the whole picture is checked. Inspect the camera recordings again after changing it.' },
   { key: 'notes', label: 'Notes', type: 'textarea' },
 ];
 const sessionFields = () => [
@@ -253,6 +254,8 @@ const editSession = (s) => formDialog(s.id ? 'Edit session' : 'New session', ses
   s.id ? [h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/sessions/' + s.id); closeModal(); render(); }) }, 'Delete'),
     h('button', { title: 'A speaker swapped, a session moved or cancelled once the event is running: kept as a change, with how the schedule had it.', onclick: () => { closeModal(); changeSession(s); } }, 'Change on the day…')] : null);
 // How the schedule had a session before it changed on the day, in a few words.
+// why nothing is owed for a session that is off
+const offWords = (s) => (s.cancelled === 2 ? 'not recorded: client\'s request' : 'cancelled');
 const wasWords = (s) => {
   const w = s.was, t = (x) => (x || '').slice(0, 5), p = [];
   if (!w) return '';
@@ -269,10 +272,11 @@ const changeSession = (s) => formDialog('Change on the day', [
   { key: 'date', label: 'Date', type: 'date' },
   { key: 'start_time', label: 'Start', type: 'time' },
   { key: 'end_time', label: 'End', type: 'time' },
-  { key: 'cancelled', label: 'Cancelled', type: 'check', help: 'The session stays in the schedule, marked. Nothing is expected for it: it is not listed as missing a recording or a deck, it claims no recording, and it is left out when folders and timelines are made for every session.' },
+  { key: 'state', label: 'The session', type: 'select', options: [['on', 'takes place, as set out here'], ['cancelled', 'was cancelled: it did not take place'], ['not_recorded', 'took place, and was not recorded at the client\'s request']],
+    help: 'A session that was cancelled, or that the client asked not to have recorded, stays in the schedule, marked as which. Nothing is expected for it: it is not listed as missing a recording or a deck, it claims no recording, and it is left out when folders and timelines are made for every session. If a recording does run through a session that was not to be recorded, the Deliverables page says so.' },
   { key: 'note', label: 'What happened', type: 'textarea', help: 'In a few words: “speaker ill, swapped with the 14:00 in Room A”. It goes into the READ ME left in any folder already made under the old name, the editor\'s notes and the reports.' }],
-{ ...s, note: s.change_note || '' },
-async (v) => { const r = await api('POST', `/api/sessions/${s.id}/change`, { ...v, cancelled: !!v.cancelled }); toast(r.recordings_moved ? `Recorded. ${r.recordings_moved} recording${r.recordings_moved > 1 ? 's' : ''} now under another session` : 'Recorded'); },
+{ ...s, note: s.change_note || '', state: s.cancelled === 2 ? 'not_recorded' : s.cancelled ? 'cancelled' : 'on' },
+async (v) => { const r = await api('POST', `/api/sessions/${s.id}/change`, v); toast(r.recordings_moved ? `Recorded. ${r.recordings_moved} recording${r.recordings_moved > 1 ? 's' : ''} now under another session` : 'Recorded'); },
 s.was || s.cancelled ? h('button', { onclick: guard(async () => { await api('POST', `/api/sessions/${s.id}/change`, { undo: true }); closeModal(); toast('Back to how the schedule had it'); render(); }) }, 'Back to how it was') : null);
 const sched = { space: '', day: '' };
 PAGES.schedule = async () => {
@@ -298,7 +302,7 @@ PAGES.schedule = async () => {
         h('tbody', {}, byDay[d].map((s) => h('tr', { class: 'click', onclick: () => editSession(s) },
           h('td', { class: 'mono' }, (s.start_time || '') + (s.end_time ? '–' + s.end_time : '')), h('td', {}, spaceName(s.space_id) || badge('not placed', 'warn')),
           h('td', {}, s.title, s.track ? h('div', { class: 'sub' }, s.track) : null, s.was || s.cancelled ? h('div', { class: 'sub' }, wasWords(s)) : null), h('td', {}, s.speakers), h('td', {}, s.requirements),
-          h('td', {}, s.cancelled ? badge('cancelled', 'warn') : s.was ? badge('changed', 'info') : null, ' ', s.record ? null : badge('not recorded'))))))]),
+          h('td', {}, s.cancelled ? badge(offWords(s), 'warn') : s.was ? badge('changed', 'info') : null, ' ', s.record ? null : badge('not recorded'))))))]),
   ];
 };
 
@@ -435,7 +439,7 @@ PAGES.offload = async () => {
     h('h2', {}, 'Offloads'),
     offloads.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Source', 'Files', 'Sorting', 'Copies', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, offloads.map((o) => {
-        const mine = assets.filter((a) => a.offload_id === o.id), live = mine.filter((a) => a.status !== 'duplicate' && a.status !== 'excluded');
+        const mine = assets.filter((a) => a.offload_id === o.id), live = mine.filter((a) => a.status !== 'duplicate' && a.status !== 'excluded' && a.status !== 'replaced');
         const n = (f) => live.filter(f).length;
         const safe = n((a) => a.safe), waiting = n((a) => a.status === 'scanned'), failed = n((a) => a.status === 'failed'), uns = n((a) => a.sort_status === 'unsorted');
         const dups = mine.filter((a) => a.status === 'duplicate').length;
@@ -452,7 +456,7 @@ PAGES.offload = async () => {
 
 // ------------------------------------------------------------------ recordings
 const FILTERS = [['all', 'All'], ['unsorted', 'Unsorted'], ['nosession', 'No session'], ['waiting', 'Waiting to copy'], ['notsafe', 'Not safe yet'], ['failed', 'Failed copies'], ['misfiled', 'To refile'], ['issues', 'Issues'], ['check', 'To check'], ['unchecked', 'Not inspected'], ['log', 'Log or HDR colour'], ['colour', 'Colour findings'], ['dupes', 'Duplicates & excluded']];
-const live = (a) => a.status !== 'duplicate' && a.status !== 'excluded';
+const live = (a) => a.status !== 'duplicate' && a.status !== 'excluded' && a.status !== 'replaced';
 // ---- colour: what a recording is in, in words
 let CAT = null;
 const colourCat = async () => CAT || (CAT = await get('/api/colour/catalogue'));
@@ -470,7 +474,7 @@ const FILTER_FN = {
   log: (a) => live(a) && a.kind === 'video' && !isDisplay(a), colour: (a) => live(a) && colourFindings(a).length > 0,
 };
 const verdictBadge = (a) => a.verdict ? badge({ ISSUES: 'issues', CHECK: 'check', CLEAN: 'clean', ERROR: 'unreadable' }[a.verdict], { ISSUES: 'bad', CHECK: 'warn', CLEAN: 'good', ERROR: 'bad' }[a.verdict]) : a.kind === 'other' ? '' : h('span', { class: 'dimtext' }, '—');
-const copyBadge = (a, want) => a.status === 'duplicate' ? badge('duplicate') : a.status === 'excluded' ? badge('excluded') : a.status === 'failed' ? badge('failed', 'bad') : a.status === 'copying' ? badge('copying…', 'info')
+const copyBadge = (a, want) => a.status === 'duplicate' ? badge('duplicate') : a.status === 'excluded' ? badge('excluded') : a.status === 'replaced' ? badge('replaced', 'info') : a.status === 'failed' ? badge('failed', 'bad') : a.status === 'copying' ? badge('copying…', 'info')
   : a.safe ? badge(`safe ${a.copies}/${want}`, 'good') : a.copies ? badge(`${a.copies}/${want} copies`, 'warn') : badge('on source only', 'warn');
 const sessionLabel = (s) => `${s.date || ''} ${s.start_time || ''} ${spaceName(s.space_id)}: ${s.title}`.trim();
 PAGES.recordings = async () => {
@@ -621,7 +625,7 @@ async function openAsset(aid) {
     colourSection(a, cat, one, act),
     h('div', { class: 'row spread' }, h('h2', {}, 'Copies'), h('button', { class: 'small', onclick: () => act('copy') }, d.copies.length ? 'Run cascade again' : 'Offload now')),
     d.copies.length ? h('div', { class: 'pathlist' }, d.copies.map((c) => h('div', {}, badge(c.status + (c.method && c.method !== 'none' ? ' · ' + c.method : ''), c.status === 'verified' ? 'good' : c.status === 'failed' ? 'bad' : 'warn'), ' ', h('b', {}, c.location || ''), h('div', { class: 'sub mono' }, c.path), c.error ? h('div', { class: 'note bad' }, c.error) : null)))
-      : h('div', { class: 'dimtext' }, a.status === 'duplicate' ? 'A duplicate of a recording already in the show; not copied.' : 'Still only on the source.'),
+      : h('div', { class: 'dimtext' }, a.status === 'duplicate' ? 'A duplicate of a recording already in the show; not copied.' : a.status === 'replaced' ? 'The file at its source was replaced under the same name. This is the earlier one: it is kept, and left out of the work.' : 'Still only on the source.'),
     h('div', { class: 'row spread' }, h('h2', {}, 'Inspection'), h('div', { class: 'row' }, verdictBadge(a), a.kind !== 'other' ? h('button', { class: 'small', onclick: () => act('inspect') }, a.verdict ? 'Inspect again' : 'Inspect') : null)),
     sm.error ? h('div', { class: 'note bad' }, sm.error) : null,
     (sm.notes || []).map((n) => h('div', { class: 'note info' }, n)),
@@ -850,7 +854,8 @@ PAGES.activity = async () => {
   S.jobs = j;
   const KIND = { scan: 'Read source', copy: 'Offload', refile: 'Refile', inspect: 'Inspect', colour: 'Measure colour', transcode: 'Transcode', intake: 'Deck intake', deck_inspect: 'Inspect deck', deck_optimise: 'Optimise deck', deck_web: 'Web video', deck_convert: 'PDF + notes', deck_deliver: 'Deliver deck' };
   const row = (x) => h('tr', {}, h('td', {}, KIND[x.kind] || x.kind), h('td', {}, x.label, x.message && x.status !== 'running' ? h('div', { class: 'sub' }, x.message) : null),
-    h('td', {}, x.status === 'running' ? [h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(x.progress * 100)}%` })), h('div', { class: 'sub' }, Math.round(x.progress * 100) + '% ' + (x.message || ''))]
+    h('td', {}, x.status === 'running' ? [h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(x.progress * 100)}%` })), h('div', { class: 'sub' }, Math.round(x.progress * 100) + '% ' + (x.message || '')),
+      x.quiet_s >= 1500 ? h('div', { class: 'warn sub' }, `Has said nothing for ${Math.round(x.quiet_s / 60)} minutes. A job that is stuck looks like one that is running: look at what it is working on, and stop it if it is stuck.`) : null]
       : badge(x.status, x.status === 'done' ? 'good' : x.status === 'failed' ? 'bad' : '')),
     h('td', {}, x.status === 'queued' || x.status === 'running' ? h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/jobs/${x.id}/cancel`); render(); }) }, 'Stop') : h('span', { class: 'sub' }, (x.finished_at || '').slice(11))));
   return [

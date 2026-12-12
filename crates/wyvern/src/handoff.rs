@@ -127,6 +127,46 @@ pub struct Patch {
     pub at: f64,
 }
 
+/// Black flashes in a slide box that were looked at and not patched, or patched by hand
+/// against what was found.
+#[derive(Default, Debug, PartialEq)]
+pub struct Left {
+    /// flashes left as they are, and the frames in them
+    pub flashes: usize,
+    pub frames: i64,
+    /// flashes patched because the session says so, though each sits between two different pictures
+    pub patched_turns: usize,
+}
+
+/// What the notes say of them. `mode`, `why`: what the session is set to by hand.
+pub fn left_words(left: &Left, mode: &str, why: &str) -> Option<String> {
+    let because = if why.trim().is_empty() { String::new() } else { format!(" ({})", why.trim().trim_end_matches('.')) };
+    if left.flashes > 0 {
+        let n = format!("{} black flash(es) in the slide box ({} frame(s) in all)", left.flashes, left.frames);
+        return Some(if mode == "leave" {
+            format!("{n} are left as they are: this session is set by hand to leave them, as the deck's own{because}.")
+        } else {
+            format!("{n} fall where the picture changes to another one: a deck that turns its page through black, or a laptop changing what it shows. A dropout in the capture comes back to the same slide, so these are taken for the talk's own and left as they are. Nobody has looked at them: if one is a fault, set the session to \"patch them all\" on the Talks page.")
+        });
+    }
+    (left.patched_turns > 0).then(|| format!("{} of the black flashes patched fall where the picture changes to another one, which a dropout in the capture does not do: they are patched because this session is set by hand to patch them all{because}.", left.patched_turns))
+}
+
+/// What a session's folder is made from: its timeline part by part, and what is done
+/// about the black flashes in its slides.
+fn stamp(tl: &Timeline, todo: &[Patch], mode: &str) -> Value {
+    let mut m = timeline::made_from(tl);
+    m["flashes"] = json!(timeline::short(&format!("{mode} {:?}", todo.iter().map(|p| (&p.name, p.first, p.frames, &p.black)).collect::<Vec<_>>())));
+    m
+}
+
+/// The same as things stand now, to compare with what something was made from.
+pub fn made_from(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
+    let tl = timeline::for_session(c, show, session)?;
+    let todo = if finish::section(show, "handoff")["patches"] == json!(false) { Vec::new() } else { patches(c, show, &tl, &s(session, "slide_blacks"))?.0 };
+    Ok(stamp(&tl, &todo, &s(session, "slide_blacks")))
+}
+
 /// Frames kept either side of a burst, so that a patch starts and ends on good picture.
 const PAD: i64 = 12;
 
@@ -159,10 +199,13 @@ fn breaks(clips: &[(f64, f64, f64, f64)], max_s: f64) -> Vec<(usize, f64)> {
 
 /// The patches a session's programme needs: one for each burst of flashes that
 /// inspection found in the slide box, one where the box goes black to the end of a
-/// recording, and one for each break between two recordings.
-fn patches(c: &Connection, show: &Value, tl: &Timeline) -> Result<Vec<Patch>> {
+/// recording, and one for each break between two recordings. A burst whose every flash
+/// sits between two different pictures is the talk's own and is left, unless the session
+/// is set by hand (`mode`) to "patch"; set to "leave", no flash is patched.
+fn patches(c: &Connection, show: &Value, tl: &Timeline, mode: &str) -> Result<(Vec<Patch>, Left)> {
     let mut out = Vec::new();
-    let Some(track) = tl.tracks.iter().find(|t| t.name == "Programme") else { return Ok(out) };
+    let mut left = Left::default();
+    let Some(track) = tl.tracks.iter().find(|t| t.name == "Programme") else { return Ok((out, left)) };
     let opt = finish::section(show, "handoff");
     let stem_of = |name: &str| Path::new(name).file_stem().unwrap_or_default().to_string_lossy().to_string();
     for clip in &track.clips {
@@ -192,6 +235,15 @@ fn patches(c: &Connection, show: &Value, tl: &Timeline) -> Result<Vec<Patch>> {
             let (ts, te) = (first as f64 / fps, last as f64 / fps);
             if ts < clip.offset || te > clip.offset + clip.len {
                 continue;
+            }
+            let turn = d["turn"] == json!(true);
+            if mode == "leave" || (turn && mode != "patch") {
+                left.flashes += flashes.len();
+                left.frames += flashes.iter().map(|x| x.1).sum::<i64>();
+                continue;
+            }
+            if turn {
+                left.patched_turns += flashes.len();
             }
             // named for the second its first black frame falls in
             let day = tl.start + clip.at + a as f64 / fps - clip.offset;
@@ -223,7 +275,7 @@ fn patches(c: &Connection, show: &Value, tl: &Timeline) -> Result<Vec<Patch>> {
                          name: format!("{} gap hold {}.mp4", stem_of(&m.name), talks::hms((tl.start + at).floor() as i64).replace(':', "")), at });
     }
     out.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(out)
+    Ok((out, left))
 }
 
 /// The ffmpeg arguments that make a patch. For flashes: the recording's own frames, with
@@ -287,7 +339,7 @@ fn make_patch(p: &Patch, out: &Path) -> Result<Option<String>> {
 }
 
 /// What the editor should know about a session, in words.
-pub fn notes(tl: &Timeline, session: &Value, space: &str, cut: Option<(i64, i64, String, String)>, handle: f64, extra: &[String]) -> String {
+pub fn notes(tl: &Timeline, session: &Value, space: &str, cut: Option<(i64, i64, String, String)>, handle: f64, extra: &[String], unseen: &[String]) -> String {
     let mut l: Vec<String> = Vec::new();
     let title = s(session, "title");
     l.push(title.clone());
@@ -303,9 +355,16 @@ pub fn notes(tl: &Timeline, session: &Value, space: &str, cut: Option<(i64, i64,
             let how = |h: &str| match h {
                 "set by hand" => "set by hand".to_string(),
                 "at recording edge" => "at the very edge of a recording: check that nothing is missing".to_string(),
+                "after dead sound" => "where the recording's sound comes alive, well into the slot: the talk may have begun in the dead part before it".to_string(),
+                "at dead sound" => "where the recording's sound goes dead, well before the slot ends: the talk may run on in the dead part after it".to_string(),
                 _ => "found in the sound".to_string(),
             };
             l.push(format!("The talk runs from {} ({}) to {} ({}).", talks::hms(*a), how(how_a), talks::hms(*b), how(how_b)));
+            match talks::opens_quietly(session) {
+                Some(Some(t)) => l.push(format!("  The start may be early: its first seconds are well under the talk's usual level, which is reached at about {}. Listen from the start before trusting the mark.", talks::hms(t))),
+                Some(None) => l.push("  The start is well under the talk's usual level, and no whole minute after it reaches that level: listen before trusting the mark.".into()),
+                None => {}
+            }
             if !s(session, "cut_note").is_empty() {
                 l.push(format!("  {}", s(session, "cut_note")));
             }
@@ -365,15 +424,39 @@ pub fn notes(tl: &Timeline, session: &Value, space: &str, cut: Option<(i64, i64,
             kinds.push(&m.name);
         }
     }
+    // where a thing falls says as much as what it is: before the first word or after the last it is not in the talk
+    let place = |m: &timeline::Marker| {
+        if cut.is_none() {
+            ""
+        } else if m.at + m.len < handle {
+            "  [before the talk starts]"
+        } else if m.at > tl.seconds - handle {
+            "  [after the talk ends]"
+        } else {
+            ""
+        }
+    };
     for k in kinds {
         let of: Vec<&&timeline::Marker> = found.iter().filter(|m| m.name == k).collect();
+        // a kind of finding nobody has looked at on this job is a place to look, and is marked
+        let new = if unseen.iter().any(|u| u == k) { " *" } else { "" };
         if of.len() > 6 {
-            l.push(format!("  {k}: {} times, first at {}", of.len(), of.iter().take(6).map(|m| talks::hms((tl.start + m.at).round() as i64)).collect::<Vec<_>>().join(", ")));
+            let outside = of.iter().filter(|m| !place(m).is_empty()).count();
+            l.push(format!("  {k}{new}: {} times, first at {}{}", of.len(), of.iter().take(6).map(|m| talks::hms((tl.start + m.at).round() as i64)).collect::<Vec<_>>().join(", "),
+                           if outside > 0 { format!(" ({outside} of them before the talk starts or after it ends)") } else { String::new() }));
         } else {
             for m in of {
-                l.push(format!("  {}  {k}: {}", talks::hms((tl.start + m.at).round() as i64), m.note));
+                l.push(format!("  {}  {k}{new}: {}{}", talks::hms((tl.start + m.at).round() as i64), m.note, place(m)));
             }
         }
+    }
+    if found.iter().any(|m| !place(m).is_empty()) {
+        l.push(format!("  What falls before the talk starts or after it ends is in the {handle:.0} s kept either side of it: the room being set or cleared, not the talk."));
+    }
+    if found.iter().any(|m| unseen.iter().any(|u| *u == m.name)) {
+        l.push(String::new());
+        l.push("  * Found by a detector. Nobody has yet looked at one of this kind on this job: a place to look, not a fault.".into());
+        l.push("    (A deck that builds its page in, the room's own screen in a camera shot and a speaker's arm have each been reported as one.)".into());
     }
     if !extra.is_empty() {
         l.push(String::new());
@@ -413,14 +496,15 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     };
     let res = (|| -> Result<(PathBuf, Value)> {
         // everything the database knows, then the database is let go
-        let (show, session, mut tl, dir, todo, built, space, event, before, changed, sound_said, looks) = {
+        let (show, session, mut tl, dir, (todo, left), made, built, space, event, before, changed, sound_said, looks) = {
             let c = ctx.db();
             let row = db::must(&c, "SELECT * FROM outputs WHERE id=?", &[json!(out_id)], "output")?;
             let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[row["session_id"].clone()], "session")?;
             let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
             let tl = timeline::for_session(&c, &show, &session)?;
             let dir = folder_of(&c, &show, &session, &tl.name)?;
-            let todo = if finish::section(&show, "handoff")["patches"] == json!(false) { Vec::new() } else { patches(&c, &show, &tl)? };
+            let todo = if finish::section(&show, "handoff")["patches"] == json!(false) { (Vec::new(), Left::default()) } else { patches(&c, &show, &tl, &s(&session, "slide_blacks"))? };
+            let made = stamp(&tl, &todo.0, &s(&session, "slide_blacks"));
             let built: Vec<PathBuf> = db::q(&c, "SELECT path FROM outputs WHERE kind='render' AND session_id=? AND status='done'", &[session["id"].clone()])?.iter().map(|o| PathBuf::from(s(o, "path"))).filter(|p| p.is_file()).collect();
             let space = db::one(&c, "SELECT name FROM spaces WHERE id=?", &[session["space_id"].clone()])?.map(|sp| s(&sp, "name")).unwrap_or_default();
             let (before, changed) = (s(&row["detail"], "before"), crate::changes::words(&c, &session));
@@ -440,7 +524,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                     looks.push((m.name.clone(), sp, monitor, lut));
                 }
             }
-            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"), before, changed, sound_said, looks)
+            (show.clone(), session, tl, dir, todo, made, built, space, s(&show, "name"), before, changed, sound_said, looks)
         };
         set("running", None, None, None);
         if tl.tracks.iter().all(|t| t.clips.is_empty()) {
@@ -470,7 +554,10 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                 Err(e) => extra.push(format!("This session's folder was made before as \"{}\", and a READ ME could not be written there ({e}).", old.file_name().unwrap_or_default().to_string_lossy())),
             }
         }
+        // artwork filed to this session before it changed on the day is the other speaker's
+        extra.extend(crate::graphics::strays(&ctx.db(), job.show_id, &session)?.into_iter().map(|w| format!("Artwork: {w}.")));
         jobs::progress(ctx, job.id, 0.05, &format!("{}: patch clips", tl.name));
+        extra.extend(left_words(&left, &s(&session, "slide_blacks"), &s(&session, "slide_blacks_why")));
         // patch clips, on a track of their own over the programme
         let mut patch_track = Track { name: "Slide patches".into(), video: true, sound: false, enabled: true, clips: Vec::new() };
         for (n, p) in todo.iter().enumerate() {
@@ -523,6 +610,12 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         }
         if !patch_track.clips.is_empty() {
             extra.push(format!("{flashes} patch clip(s) hide the black flashes in the slide box: each is the programme's own frames with the box held on its last good frame. They are on their own track over the programme, at the same frames."));
+            // black in the slides after the last word is the laptop being unplugged, not the feed losing lock
+            let keep = f(&finish::settings(&show)["talks"], "handle").unwrap_or(5.0);
+            let after = todo.iter().filter(|p| p.kind == Hold::Flash && talks::cut_of(&session).is_some() && p.at >= tl.seconds - keep).count();
+            if after > 0 {
+                extra.push(format!("{after} of them fall(s) after the talk's last words, in the {keep:.0} s kept after it: there the slides going black is most likely the laptop being unplugged, not a fault in the recording."));
+            }
             // straight over the programme, under everything else
             let at = tl.tracks.iter().position(|t| t.name == "Programme").map(|k| k + 1).unwrap_or(0);
             tl.tracks.insert(at, patch_track);
@@ -588,12 +681,15 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         }
         write(format!("{}.timeline.json", tl.name), serde_json::to_string_pretty(&tl.to_json())?)?;
         let handle = f(&finish::settings(&show)["talks"], "handle").unwrap_or(5.0);
-        write(format!("NOTES - {}.txt", tl.name), notes(&tl, &session, &space, talks::cut_of(&session), handle, &extra))?;
+        // kinds of finding of which nobody has yet looked at one, on this job
+        let seen = finish::section(&show, "handoff")["seen"].clone();
+        let unseen: Vec<String> = crate::inspect::CHECKS.iter().filter(|k| !seen.as_array().into_iter().flatten().any(|v| v.as_str() == Some(k.id))).map(|k| k.name.to_string()).collect();
+        write(format!("NOTES - {}.txt", tl.name), notes(&tl, &session, &space, talks::cut_of(&session), handle, &extra, &unseen))?;
         if !superseded.is_empty() {
             extra.push(format!("Made again, and not the same as before; the ones before are kept beside them: {}.", superseded.join("; ")));
         }
         let detail = json!({"files": files, "notes": extra, "timeline": format!("{}.timeline.json", tl.name), "tracks": tl.tracks.iter().map(|t| json!({"name": t.name, "clips": t.clips.len()})).collect::<Vec<_>>(),
-                            "patches": tl.tracks.iter().find(|t| t.name == "Slide patches").map(|t| t.clips.len()).unwrap_or(0), "markers": tl.markers.len()});
+                            "patches": tl.tracks.iter().find(|t| t.name == "Slide patches").map(|t| t.clips.len()).unwrap_or(0), "markers": tl.markers.len(), "made_from": made});
         Ok((dir, detail))
     })();
     match res {
@@ -932,11 +1028,49 @@ mod tests {
         }
     }
 
+    /// Black in the slide box with another slide after it than before it is the deck's own page turn and is left;
+    /// with the same slide either side it is a dropout and is patched. A session set by hand goes its own way.
+    #[test]
+    fn a_page_turn_is_left_and_a_dropout_patched() {
+        let dir = std::env::temp_dir().join(format!("wyvern-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = db::open(&dir.join("t.db")).unwrap();
+        c.execute("INSERT INTO shows (id, name, folder_name) VALUES (1, 'S', 's')", []).unwrap();
+        c.execute("INSERT INTO assets (id, show_id, source_path, rel_path, file_name, size, mtime, created_at) VALUES (7, 1, '', '', 'RoomBC_.mp4', 1, 1, '')", []).unwrap();
+        let show = json!({"id": 1, "finish": {"frame": [1920, 1080], "windows": [{"name": "slides", "content": "slides", "x": 480, "y": 370, "w": 1140, "h": 650}]}});
+        let mut tl = crate::timeline::tests::sample();
+        tl.media[0].asset_id = Some(7);
+        // the first clip of the programme uses the recording from 3200 s to 3600 s: three bursts inside it
+        let ev = |start: f64, d: Value| {
+            c.execute("INSERT INTO events (asset_id, check_id, start, end, confidence, detail) VALUES (7, 'window_black', ?, ?, 'high', ?)", rusqlite::params![start, start + 0.2, d.to_string()]).unwrap();
+        };
+        ev(3300.0, json!({"window": "slides", "flashes": [[82500, 2], [82510, 1]], "across": [0.0, 0.1]}));
+        ev(3400.0, json!({"window": "slides", "flashes": [[85000, 1]], "across": [7.2], "turn": true}));
+        ev(3500.0, json!({"window": "slides", "flashes": [[87500, 2], [87530, 1]], "across": [11.0, 5.5], "turn": true}));
+        // found before a flash was looked across: patched, as it always was
+        ev(3550.0, json!({"window": "slides", "flashes": [[88750, 1]]}));
+        let of = |mode: &str| {
+            let (p, left) = patches(&c, &show, &tl, mode).unwrap();
+            (p.iter().filter(|x| x.kind == Hold::Flash).map(|x| x.first + PAD).collect::<Vec<_>>(), left)
+        };
+        assert_eq!(of(""), (vec![82500, 88750], Left { flashes: 3, frames: 4, patched_turns: 0 }));
+        assert_eq!(of("patch"), (vec![82500, 85000, 87500, 88750], Left { flashes: 0, frames: 0, patched_turns: 3 }));
+        assert_eq!(of("leave"), (vec![], Left { flashes: 6, frames: 8, patched_turns: 0 }));
+        let said = left_words(&of("").1, "", "").unwrap();
+        assert!(said.starts_with("3 black flash(es) in the slide box (4 frame(s) in all) fall where the picture changes to another one") && said.contains("Nobody has looked at them"), "{said}");
+        let said = left_words(&of("leave").1, "leave", "looked at on frames: a dark deck showing a black page as it turns.").unwrap();
+        assert_eq!(said, "6 black flash(es) in the slide box (8 frame(s) in all) are left as they are: this session is set by hand to leave them, as the deck's own (looked at on frames: a dark deck showing a black page as it turns).");
+        assert!(left_words(&of("patch").1, "patch", "").unwrap().starts_with("3 of the black flashes patched fall where the picture changes"));
+        assert_eq!(left_words(&Left::default(), "", ""), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn notes_say_what_is_where() {
         let tl = crate::timeline::tests::sample();
         let se = json!({"title": "Protecting the Gateway", "speakers": "Gil Tarrant", "date": "2026-12-10", "start_time": "10:20", "end_time": "11:00", "cut_note": ""});
-        let n = notes(&tl, &se, "Room BC", Some((37220, 37810, "clean".into(), "at recording edge".into())), 5.0, &["There is no slide recording for this session.".into()]);
+        let n = notes(&tl, &se, "Room BC", Some((37220, 37810, "clean".into(), "at recording edge".into())), 5.0, &["There is no slide recording for this session.".into()], &[]);
         assert!(n.contains("The talk runs from 10:20:20 (found in the sound) to 10:30:10 (at the very edge of a recording: check that nothing is missing)."), "{n}");
         assert!(n.contains("The timeline starts at 10:20:15:00"));
         assert!(n.contains("V1 + A1  Programme"));
@@ -946,5 +1080,19 @@ mod tests {
         assert!(n.contains("A2       Voice"));
         assert!(n.contains("10:22:15  A box of the programme drops to black: 0.12 s, in the slides box"));
         assert!(n.contains("There is no slide recording for this session."));
+        // nothing falls outside the talk and every kind has been looked at: neither is spoken of
+        assert!(!n.contains("[after the talk ends]") && !n.contains("Found by a detector"), "{n}");
+        // the slides go black two seconds before the timeline ends, after the last word; and nobody has yet looked
+        // at a box dropping to black on this job
+        let mut tl = tl;
+        tl.markers.push(timeline::Marker { at: tl.seconds - 2.0, len: 0.2, name: "A box of the programme drops to black".into(), note: "0.20 s, in the slides box".into(), colour: "Red" });
+        let n = notes(&tl, &se, "Room BC", Some((37220, 37810, "clean".into(), "clean".into())), 5.0, &[], &["A box of the programme drops to black".to_string()]);
+        assert!(n.contains("10:22:15  A box of the programme drops to black *: 0.12 s, in the slides box\r\n"), "{n}");
+        assert!(n.contains("A box of the programme drops to black *: 0.20 s, in the slides box  [after the talk ends]"), "{n}");
+        assert!(n.contains("is in the 5 s kept either side of it: the room being set or cleared, not the talk."), "{n}");
+        assert!(n.contains("* Found by a detector. Nobody has yet looked at one of this kind on this job: a place to look, not a fault."), "{n}");
+        // the talk was not found: there is no before or after to speak of
+        let n = notes(&tl, &se, "Room BC", None, 5.0, &[], &[]);
+        assert!(!n.contains("[after the talk ends]"), "{n}");
     }
 }

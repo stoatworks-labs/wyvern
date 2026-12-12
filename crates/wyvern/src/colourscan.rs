@@ -879,7 +879,7 @@ fn judge(conn: &rusqlite::Connection, asset: &Value, c: &mut Value, content: &st
     let mine = key_of(&me);
     let peers = db::q(
         conn,
-        "SELECT colour, colour_space FROM assets WHERE show_id=? AND type_id IS ? AND kind='video' AND status!='duplicate' AND colour IS NOT NULL AND id!=?",
+        "SELECT colour, colour_space FROM assets WHERE show_id=? AND type_id IS ? AND kind='video' AND status NOT IN ('duplicate','replaced') AND colour IS NOT NULL AND id!=?",
         &[asset["show_id"].clone(), asset["type_id"].clone(), asset["id"].clone()],
     )?;
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();

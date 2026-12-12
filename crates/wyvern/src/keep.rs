@@ -140,6 +140,24 @@ pub fn replace(made: &Path, path: &Path) -> std::io::Result<Put> {
     Ok(Put::Replaced(old))
 }
 
+/// Write `bytes` at `path` whole or not at all: into a file beside it, then moved into
+/// place, so that nothing that reads `path`, and no crash or power cut, finds half of it
+/// or finds it emptied.
+pub fn whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let part = path.with_file_name(format!(".{name}.{}.part", std::process::id()));
+    let put = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&part, path)
+    };
+    put().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
+}
+
 /// Write `bytes` at `path`. The same thing already there is left; anything else there
 /// is set aside first.
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<Put> {
@@ -147,17 +165,17 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<Put> {
         Ok(have) if have == bytes => Ok(Put::Same),
         Ok(_) => {
             let old = aside(path)?.unwrap_or_else(|| path.to_path_buf());
-            std::fs::write(path, bytes)?;
+            whole(path, bytes)?;
             Ok(Put::Replaced(old))
         }
         Err(_) if std::fs::symlink_metadata(path).is_ok() => {
             // there, and not a file that can be read: it is still not written over
             let old = aside(path)?.unwrap_or_else(|| path.to_path_buf());
-            std::fs::write(path, bytes)?;
+            whole(path, bytes)?;
             Ok(Put::Replaced(old))
         }
         Err(_) => {
-            std::fs::write(path, bytes)?;
+            whole(path, bytes)?;
             Ok(Put::New)
         }
     }
@@ -166,6 +184,28 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<Put> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_written_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("wyvern-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("backup.json");
+        whole(&state, b"one").unwrap();
+        whole(&state, b"two, and longer").unwrap();
+        assert_eq!(std::fs::read(&state).unwrap(), b"two, and longer");
+        // nothing is left beside it
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // where it cannot be put, what was there is still there, whole
+        let gone = dir.join("no such folder/backup.json");
+        assert!(whole(&gone, b"x").is_err());
+        let over = dir.join("a folder");
+        std::fs::create_dir_all(over.join("inside")).unwrap();
+        assert!(whole(&over, b"x").is_err());
+        assert!(over.join("inside").is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn what_is_replaced_is_kept_under_a_name_that_says_so() {

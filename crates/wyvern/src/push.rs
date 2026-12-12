@@ -767,7 +767,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 /// What is said when what is to be sent does not fit on the drive: nothing is begun.
 pub fn too_big(to_go: u64, free: u64, drive: &str) -> Option<String> {
     // a little left over for the folders and the record of what the drive holds
-    (to_go + (64 << 20) > free).then(|| format!("{} to send and {} free on {drive}: it does not fit, and nothing was copied. Use a bigger drive, or send less to this one.", size_words(to_go), size_words(free)))
+    (to_go + (64 << 20) > free).then(|| format!("{} to send and {} free on {drive}: it does not fit, and nothing was written.", size_words(to_go), size_words(free)))
 }
 
 pub fn drives(show: &Value) -> Vec<Value> {
@@ -898,7 +898,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         // a drive that cannot take it all is said before anything is written, not found file by file
         let first = push(&src, &dst, &look, &mut |_, _| true)?;
         if let Some(words) = free_bytes(home).and_then(|f| too_big(first.bytes, f, &drive)) {
-            bail!("{words}");
+            bail!("{words} Use a bigger drive, or send less to this one.");
         }
         loop {
             // what there is to do, so that progress means something

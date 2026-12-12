@@ -370,9 +370,14 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         let zip_name = format!("{folder_name} update {n:02} for {}.zip", scheme::clean(&drive));
         let text = read_me(&s(&show, "name"), &drive, n, &zip_name, &held, earlier.len(), &items, &making);
         let read_me_name = format!("READ ME {folder_name} update {n:02}.txt");
+        let total: u64 = items.iter().map(|x| x.size).sum::<u64>().max(1);
+        // the zip is written here, on this computer's storage: one that will not fit is said before it fills the disk
+        let here = dir.ancestors().find(|p| p.is_dir()).unwrap_or(&dir).to_path_buf();
+        if let Some(words) = push::free_bytes(&here).and_then(|f| push::too_big(total, f, &here.to_string_lossy())) {
+            bail!("{words} The update for {drive} was not made: make room there, or copy to the drive itself when it is back.");
+        }
         std::fs::create_dir_all(&dir)?;
         let out = dir.join(&zip_name);
-        let total: u64 = items.iter().map(|x| x.size).sum::<u64>().max(1);
         let (mut done, mut last) = (0u64, std::time::Instant::now());
         write_zip(&items, &s(&held, "from_root"), (&read_me_name, &text), &out, &mut |b| {
             done += b;

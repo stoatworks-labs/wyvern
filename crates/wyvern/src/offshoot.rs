@@ -360,7 +360,7 @@ pub fn upload(ctx: &Ctx, job: &Job) -> Result<()> {
             send(pass, work.as_deref(), &dest, &aside, step_opt(&step, "bwlimit").and_then(|v| v.as_str()).unwrap_or(""), &mut say)?;
             sent_bytes += pass.iter().map(|x| x.size).sum::<u64>();
             detail["sent"] = json!(detail["sent"].as_u64().unwrap_or(0) + pass.len() as u64);
-            prove(ctx, &show, n, &loc, pass, &dest, &mut detail)?;
+            prove(ctx, job.id, &show, n, &loc, pass, &dest, step_opt(&step, "read_back").map(|v| v.as_bool() != Some(false)).unwrap_or(true), &mut detail)?;
         }
         Ok(detail)
     })();
@@ -511,16 +511,31 @@ fn run_rclone(args: &[String], say: &mut dyn FnMut(u64) -> bool) -> Result<()> {
 
 /// List what was sent, with the remote's own hash, and compare each with the same hash
 /// taken here; a recording is first checked to be still the copy that matched the card.
-fn prove(ctx: &Ctx, show: &Value, n: usize, loc: &Value, pass: &[Item], dest: &str, detail: &mut Value) -> Result<()> {
-    let listed: Vec<Value> = {
-        let list = std::env::temp_dir().join(format!("wyvern-prove-{}-{}.txt", std::process::id(), rand_tag()));
-        std::fs::write(&list, pass.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>().join("\n"))?;
-        let got = storage::rclone(&["lsjson", dest, "--files-from-raw", &list.to_string_lossy(), "--hash", "--files-only", "-R"]);
-        let _ = std::fs::remove_file(&list);
-        serde_json::from_str(&got?)?
+#[allow(clippy::too_many_arguments)]
+fn prove(ctx: &Ctx, job: i64, show: &Value, n: usize, loc: &Value, pass: &[Item], dest: &str, read_back: bool, detail: &mut Value) -> Result<()> {
+    let list = std::env::temp_dir().join(format!("wyvern-prove-{}-{}.txt", std::process::id(), rand_tag()));
+    std::fs::write(&list, pass.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>().join("\n"))?;
+    let listed: Result<Vec<Value>> = storage::rclone(&["lsjson", dest, "--files-from-raw", &list.to_string_lossy(), "--hash", "--files-only", "-R"]).and_then(|t| Ok(serde_json::from_str(&t)?));
+    let listed = match listed {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_file(&list);
+            return Err(e);
+        }
     };
     let there: HashMap<String, &Value> = listed.iter().map(|v| (s(v, "Path"), v)).collect();
     let kind = listed.iter().find_map(|v| v["Hashes"].as_object().and_then(|h| HASHES.iter().find(|t| h.get(**t).and_then(|x| x.as_str()).map(|x| !x.is_empty()).unwrap_or(false)))).map(|t| t.to_string());
+    // A remote that keeps no hash (an SMB share, an SFTP server without a shell, an
+    // encrypted remote): every file is read back from it and hashed here, as a copy to
+    // a drive is. It costs a second transfer; a step can turn it off and be checked by size.
+    let read: Option<HashMap<String, String>> = if kind.is_none() && read_back && !there.is_empty() {
+        jobs::progress(ctx, job, 1.0, &format!("reading {} file(s) back from {} to check them", there.len(), s(loc, "name")));
+        let got = storage::rclone(&["hashsum", "sha1", "--download", dest, "--files-from-raw", &list.to_string_lossy()]);
+        Some(got.map(|o| o.lines().filter_map(|l| l.split_once("  ").map(|(h, p)| (p.to_string(), h.trim().to_string()))).collect()).unwrap_or_default())
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&list);
     for x in pass {
         let item = there.get(&x.rel);
         let size_ok = item.and_then(|v| v["Size"].as_u64()) == Some(x.size);
@@ -546,7 +561,25 @@ fn prove(ctx: &Ctx, show: &Value, n: usize, loc: &Value, pass: &[Item], dest: &s
                     }
                 }
             }
-            (Some(_), true, None) => ("copied", "size".to_string(), String::new()),
+            (Some(_), true, None) => match read.as_ref().map(|r| r.get(&x.rel).cloned().unwrap_or_default()) {
+                None => ("copied", "size".to_string(), String::new()),
+                Some(back) => {
+                    let changed = x.asset.as_ref().map(|a| std::fs::metadata(&x.local).map(|m| m.len() != i(a, "size").unwrap_or(-1) as u64).unwrap_or(true)).unwrap_or(false);
+                    let here = storage::rclone(&["hashsum", "sha1", &x.local.to_string_lossy()]).map(|o| o.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+                    if changed {
+                        words = "the copy here is no longer the size the card was".into();
+                        ("failed", String::new(), String::new())
+                    } else if back.is_empty() {
+                        words = "it could not be read back".into();
+                        ("failed", String::new(), String::new())
+                    } else if !here.is_empty() && here.eq_ignore_ascii_case(&back) {
+                        ("verified", "checksum:sha1-read-back".to_string(), format!("sha1:{back}"))
+                    } else {
+                        words = "read back, it is not the file sent".into();
+                        ("failed", String::new(), String::new())
+                    }
+                }
+            },
         };
         let at = format!("{dest}/{}", x.rel);
         let c = ctx.db();
@@ -567,6 +600,7 @@ fn prove(ctx: &Ctx, show: &Value, n: usize, loc: &Value, pass: &[Item], dest: &s
                 )?;
                 let (algo, h) = hash.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                 let event = match status {
+                    "verified" if method.ends_with("read-back") => "sent up, read back, and its sha1 matched the copy that matched the card",
                     "verified" => "sent up; the remote's hash matched the copy that matched the card",
                     "copied" => "sent up; the remote keeps no hash, checked by size",
                     _ => "sent up and did not match",
@@ -903,6 +937,43 @@ mod tests {
         run(&y, "upload", None, Some(2)).unwrap();
         assert_eq!(s(&copy(&y, 2, 0), "status"), "cleared", "looked at again at the next send");
         assert!(!y.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").exists());
+    }
+
+    /// The cloud step made a remote that keeps no hash: an encrypted remote over the
+    /// scratch folder, as an SMB share is to rclone.
+    fn hashless(x: &Set, read_back: bool) {
+        let pass = String::from_utf8(std::process::Command::new("rclone").args(["obscure", "wyvern-test"]).output().unwrap().stdout).unwrap();
+        let c = x.ctx.db();
+        c.execute("UPDATE storage_locations SET path=? WHERE id=3", [format!(":crypt,remote='{}',password={}:", x.cloud.display(), pass.trim())]).unwrap();
+        c.execute("UPDATE cascades SET steps=json_set(steps, '$[2].read_back', json(?)) WHERE id=1", [if read_back { "true" } else { "false" }]).unwrap();
+    }
+
+    #[test]
+    fn a_remote_that_keeps_no_hash_is_read_back() {
+        let x = set("readback", "all", true, "checksum");
+        hashless(&x, true);
+        run(&x, "copy", Some(2), None).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        let cp = copy(&x, 2, 2);
+        assert_eq!(s(&cp, "status"), "verified", "{cp}");
+        assert_eq!(s(&cp, "method"), "checksum:sha1-read-back", "{cp}");
+        let sha = String::from_utf8(std::process::Command::new("rclone").args(["hashsum", "sha1"]).arg(x.dir.join("card/DESK_0001.wav")).output().unwrap().stdout).unwrap();
+        assert_eq!(s(&cp, "hash"), format!("sha1:{}", sha.split_whitespace().next().unwrap()));
+        assert!(chain(&x, 2).iter().any(|e| e == "sent up, read back, and its sha1 matched the copy that matched the card"), "{:?}", chain(&x, 2));
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "cleared", "read back counts as checked by checksum");
+    }
+
+    #[test]
+    fn a_remote_not_read_back_is_checked_by_size_and_does_not_count() {
+        let x = set("sizeonly", "all", true, "checksum");
+        hashless(&x, false);
+        run(&x, "copy", Some(2), None).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        let cp = copy(&x, 2, 2);
+        assert_eq!((s(&cp, "status").as_str(), s(&cp, "method").as_str()), ("copied", "size"), "{cp}");
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "verified", "a copy checked by size does not clear the cache");
     }
 
     #[test]

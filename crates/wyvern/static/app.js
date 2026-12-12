@@ -404,8 +404,10 @@ async function storagePage(show) {
         mode.value = st.mode || 'all';
         const bw = h('input', { value: st.bwlimit || '', placeholder: 'no limit', style: 'width:9em', title: 'rclone --bwlimit, e.g. 20M or "08:00,10M 19:00,off"', onchange: () => (st.bwlimit = bw.value) });
         opts = [h('div', { class: 'row', style: 'gap:6px' }, 'Send', mode, 'at most', bw),
-          tick('made', 'Also send what Wyvern makes (sound, proxies, reports, finished files): not the editor\'s folders or the one copy, which are clones', st.made !== false)];
+          tick('made', 'Also send what Wyvern makes (sound, proxies, reports, finished files): not the editor\'s folders or the one copy, which are clones', st.made !== false),
+          tick('read_back', 'Where the service keeps no hash (an SMB share, an encrypted remote), read every file back and check it: a second transfer, and without it copies there are checked by size and do not count towards clearing the cache')];
         if (st.made === undefined) st.made = true;
+        if (st.read_back === undefined) st.read_back = true;
       } else if (n > 0 && !cached) {
         opts = tick('background', 'In the background, after the card is free');
       } else if (n > 0) {

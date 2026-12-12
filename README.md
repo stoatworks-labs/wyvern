@@ -139,7 +139,10 @@ the background:
   remote is sent what it lacks.
 - Every file sent is listed on the remote with the remote's own hash (SHA-1, MD5,
   QuickXorHash, Dropbox's: whatever it keeps). The same hash is taken here and the two
-  are compared. A remote that keeps no hash is checked by size and said to be.
+  are compared. A remote that keeps no hash (an SMB share, an encrypted remote) has
+  every file read back after it is sent and hashed here (SHA-1), as a copy to a drive
+  is. That is a second transfer. A step can turn it off, and its copies are then
+  checked by size, said to be, and not counted towards clearing a cache.
 - **Nothing on a remote is written over.** What a newer file replaces is moved to
   `.wyvern-replaced/<show>/<time>/` beside the show's folder there.
 - **Proxies** come from the preset *Proxy for editing (ProRes Proxy, half size)*. It

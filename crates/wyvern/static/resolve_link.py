@@ -206,6 +206,11 @@ def open_project(resolve, pm, req, notes):
         return p, "created"
     open_folder(pm, req.get("folder"))
     here = pm.GetProjectListInCurrentFolder() or []
+    if cur and cur.GetName() == name and name not in here:
+        # Resolve lists a project it has just made only once it has been saved: the open
+        # one has this show's name, so saving it is saving the show's own project
+        pm.SaveProject()
+        here = pm.GetProjectListInCurrentFolder() or []
     if cur and cur.GetName() == name and name in here:
         return cur, "open"
     may_close(pm, req, "opening '%s'" % name)

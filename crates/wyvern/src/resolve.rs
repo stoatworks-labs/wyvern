@@ -639,6 +639,21 @@ mod tests {
     /// The venue's network goes while a cloud project is open. Resolve gives no error: it saves nothing and writes
     /// half a project file. The link asks for the library before and after each step, so the send stops at the
     /// first step that ran without one and says so; and the next send asks nothing of a Resolve in that state.
+    /// A project made in Resolve and not yet saved is open but not in the library's list (so the real Resolve 21.1
+    /// was found on the Example Show dry run): it is the show's own, not somebody else's, and the session is built in it.
+    #[test]
+    fn a_project_just_made_and_not_saved_is_the_shows_own() {
+        let Some((py, dir, file)) = stand_in("unsaved", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null})) else { return };
+        // made by hand in Resolve: open, never saved
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        state["projects"] = json!({"Disk:Local Database:": {"": {"Example Show 2026": {"name": "Example Show 2026", "settings": {"timelineFrameRate": "25", "timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}, "bins": {"name": "Master", "clips": [], "bins": []}, "timelines": [], "current": null, "saved": 0, "unlisted": true}}}});
+        state["open"] = json!(["Disk:Local Database:", "", "Example Show 2026"]);
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let got = go(&py, &dir, &request_for(&dir, json!({})));
+        assert_eq!((got["ok"].as_bool(), got["project_was"].as_str(), got["timeline"]["status"].as_str()), (Some(true), Some("open"), Some("built")), "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_library_that_goes_stops_the_send() {
         let Some((py, dir, file)) = stand_in("gone", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null, "lose_library_after_appends": 2})) else { return };

@@ -471,7 +471,8 @@ class ProjectManager:
         return True
 
     def GetProjectListInCurrentFolder(self):
-        return sorted(self._here(load()).keys())
+        # as the real Resolve 21.1: a project just made is not listed until it is saved
+        return sorted(k for k, v in self._here(load()).items() if not v.get("unlisted"))
 
     def _open(self, st, name):
         st["open"] = [self._lib(st), self.folder, name]
@@ -489,7 +490,7 @@ class ProjectManager:
         st = load()
         if name in self._here(st):
             return None
-        self._here(st)[name] = new_project(name)
+        self._here(st)[name] = dict(new_project(name), unlisted=True)
         save(st)
         call("CreateProject", name)
         return self._open(load(), name)
@@ -524,6 +525,7 @@ class ProjectManager:
         if not st.get("open") or lost(st):
             return False
         Project(st["open"])._data(st)["saved"] += 1
+        Project(st["open"])._data(st).pop("unlisted", None)
         save(st)
         return True
 

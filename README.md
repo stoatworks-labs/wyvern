@@ -1141,6 +1141,76 @@ crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 ```
 
+## The dry run before 0.1.0
+
+Before the first release the whole of Wyvern was run once, end to end, over the
+recordings of the two-day conference it is modelled on: six rooms, 79 sessions, 937
+files (about 2 TB), copied from the job's own delivery to a scratch show. The originals
+were only read. Everything ran on one laptop beside the job's own finishing, at low
+priority.
+
+What ran, and how it went:
+
+- **Copy into storage**: all 937 files (692 other files, 163 video, 52 sound files, 15
+  duplicates). The first pass found a deadlock: a copy held the database while it
+  copied, and every page and job stopped. Fixed before anything else, with a test that
+  hangs on the old code.
+- **Artwork**: 170 pieces found, 162 added. All 79 speaker cards and 79 overlays matched
+  their sessions; the holding slides and the lectern art were told apart. Two sessions
+  on day 2 shared a speaker in the schedule while the artwork had a card for each of
+  two different speakers: Wyvern took the newer card as replacing the older, as
+  designed, and said so. The fault was in the schedule.
+- **Inspection**: 230 recordings, 9 to 10 minutes for an hour of camera MXF, about four
+  and a half hours in all. 219 came out *issues found*. Most of that is loudness: camera
+  and desk sound recorded at about -47 LUFS, which is ordinary for a scratch track and is
+  what the voice track is for. The allowed range (-35 to -10) suits a programme mix, not
+  a camera, so the flag should be per kind of recording. Not yet changed: it is a
+  judgement for whoever runs the show.
+- **Placed by sound**: 80 camera files. 75 were placed with confidence, and each camera
+  was out by the same amount on every file: 105, 80, 21, 13 and 10 seconds, and one room
+  an hour fast (3,655 s, a clock left on summer time). Four were unsure. One of those
+  agreed with its camera's offset and was right. Three disagreed, and those placements
+  were wrong; Wyvern had marked them unsure. One file overlapped no programme recording.
+  Not yet done: using a camera's steady offset to check an unsure placement, which would
+  have placed all three correctly.
+- **Sound repair and voice**: 148 recordings, 146 at the first go. The two that failed
+  found a fault. Two recordings had come in under one name (filed as `x.mp4` and
+  `x_2.mp4`), and repaired sound and voice tracks were named from the name it came in
+  with, so both wanted one file. A 5 MB stray took the repaired-sound name of the
+  8-hour recording beside it. Fixed: everything made from a recording is named for the
+  name it has in storage. The two were made again, and the wrong file was kept as `OLD`.
+  Voice tracks: 143 made, 5 with nothing to make.
+- **DaVinci Resolve** (Studio 21.1, a local project library, a project of its own): all
+  79 sessions built in under ten minutes, 318 clips read back exactly as asked, with
+  switches, marks and 1,595 markers. Nothing crashed. Two faults were found and fixed:
+  - A project Resolve has just made is not in its project list until it has been saved,
+    so Wyvern took the show's own new project for somebody else's and refused to touch
+    it.
+  - A session nothing was recorded of (the last talk of a day, after the room's recorder
+    had stopped) was built as an empty timeline and called built. The editor's folders
+    already said "there is no recording for this session"; the link now says the same.
+- **Editor's folders**: 78 of 79, made as clones in seconds; the 79th is the session
+  nothing was recorded of.
+- **One copy**: 644 files, all clones, proved day by day; one day marked final. The sound
+  desks' own multitrack files had no clock set: one desk's were dated 31 December 2024,
+  another's two days before the show. With no session to go to, they were filed under
+  those dates. They needed placing by hand, or by sound.
+- **Copies out**: a 20 GB stand-in drive was sent the editor's folders, 935 GB. It filled,
+  and 932 files then failed one by one. Fixed: a copy out now measures the room on the
+  drive first, and stops before writing if it will not fit. The drive check says so
+  too. An update for that drive would have been an 851 GB zip on a disk with 352 GB
+  free; it is now measured the same way. Not covered: a whole copy out of this size to a
+  real drive, and an update after one.
+- **Reports**: recordings, and recordings with content. 124-page PDF, made in seconds.
+- **Finished session**: one session through a layout, the speaker's own card and the
+  overlay over camera and slides. 38.7 minutes rendered in 5 minutes 22 seconds, 1080p25,
+  237 MB.
+- **Split all-day** was tried on two rooms' all-day recordings while it was being built
+  (see *Split all-day* under *How finishing works*).
+
+Every fault found was fixed with a test that fails on the code before it. The full suite
+stands at 127 passing.
+
 ## Known gaps
 
 - Reports: the PDF needs Chrome, Chromium, Edge or Brave on the computer; without one
@@ -1164,11 +1234,9 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
   a READ ME: only the editor's folder and the one-copy layout are. A timeline already
   in Resolve under the old name is left there; sending the session again builds one
   under the new name.
-- Resolve link: not yet run against a real DaVinci Resolve (see *How finishing was
-  checked*). Until it has been, expect a first run to turn something up; what the
-  stand-in does is what one real Resolve 21.1 was seen to do, no more. Project
-  servers and Blackmagic Cloud go through the same calls but have had no real test at
-  all; a library must already be connected in Resolve's Project Manager, and for
+- Resolve link: run against a real DaVinci Resolve Studio 21.1 on a local project
+  library only (see *The dry run before 0.1.0*). Project servers and Blackmagic Cloud
+  go through the same calls but have had no real test at all; a library must already be connected in Resolve's Project Manager, and for
   Blackmagic Cloud Resolve must be signed in with the cloud library open. Resolve has to
   be running on the same computer as Wyvern. One request at a time is kept between
   Wyverns, not against other scripts run in Resolve by hand. A still's overhang is

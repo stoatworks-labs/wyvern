@@ -310,7 +310,7 @@ mod tests {
     }
 
     /// Two recordings that came in under one name are filed as `x.mp4` and `x_2.mp4`: what is made from each is
-    /// named for the one it was made from, so neither is written over by the other (found on the Example Show dry run,
+    /// named for the one it was made from, so neither is written over by the other (found on the dry run,
     /// where a 5 MB stray took the repaired-sound name of the 8-hour recording beside it).
     #[test]
     fn two_recordings_of_one_name_make_two_files() {

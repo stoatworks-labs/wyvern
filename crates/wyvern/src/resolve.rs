@@ -648,7 +648,7 @@ mod tests {
     /// The venue's network goes while a cloud project is open. Resolve gives no error: it saves nothing and writes
     /// half a project file. The link asks for the library before and after each step, so the send stops at the
     /// first step that ran without one and says so; and the next send asks nothing of a Resolve in that state.
-    /// A session nothing was recorded of (on the Example Show dry run, the last talk of a day after the room's
+    /// A session nothing was recorded of (on the dry run, the last talk of a day after the room's
     /// recorder had stopped) is not sent: Resolve built it as an empty timeline and called it built.
     #[test]
     fn a_timeline_with_nothing_on_it_is_not_sent() {
@@ -664,7 +664,7 @@ mod tests {
     }
 
     /// A project made in Resolve and not yet saved is open but not in the library's list (so the real Resolve 21.1
-    /// was found on the Example Show dry run): it is the show's own, not somebody else's, and the session is built in it.
+    /// was found on the dry run): it is the show's own, not somebody else's, and the session is built in it.
     #[test]
     fn a_project_just_made_and_not_saved_is_the_shows_own() {
         let Some((py, dir, file)) = stand_in("unsaved", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null})) else { return };

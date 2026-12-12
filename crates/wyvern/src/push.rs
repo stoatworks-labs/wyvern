@@ -977,7 +977,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// On the Example Show dry run 935 GB was sent to a drive with 20 GB free: it filled, and 932 files failed one by
+    /// On the dry run 935 GB was sent to a drive with 20 GB free: it filled, and 932 files failed one by
     /// one. What does not fit is now said before anything is written.
     #[test]
     fn what_does_not_fit_is_said_first() {

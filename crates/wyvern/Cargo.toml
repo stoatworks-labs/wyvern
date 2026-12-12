@@ -4,6 +4,7 @@ description = "Event content management: recording offload, sorting, inspection 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "wyvern"

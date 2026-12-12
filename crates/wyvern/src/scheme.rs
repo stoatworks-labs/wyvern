@@ -229,15 +229,23 @@ pub fn refresh_show(c: &Connection, show_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Where a transcode of `asset` made with `preset` goes, relative to the show folder.
-pub fn transcode_rel(c: &Connection, asset: &Value, show: &Value, preset: &Value) -> Result<String> {
+/// The names of a recording, for something made from it: its stem is the name it has
+/// in storage, not the one it came in with. A renamed recording keeps its new name, and
+/// two recordings that came in under the same name (filed as `x.mp4` and `x_2.mp4`)
+/// make two files, not one written over by the other.
+pub fn made_from(c: &Connection, asset: &Value, show: &Value) -> Result<HashMap<String, String>> {
     let mut tok = tokens(c, asset, show)?;
-    tok.insert("preset".into(), slug(&s(preset, "name")));
-    // A renamed recording keeps its new name in the transcode.
-    if let Some(d) = asset.get("dest_rel").and_then(|d| d.as_str()) {
+    if let Some(d) = asset.get("dest_rel").and_then(|d| d.as_str()).filter(|d| !d.is_empty()) {
         let file = d.rsplit('/').next().unwrap_or(d);
         tok.insert("stem".into(), split_ext(file).0);
     }
+    Ok(tok)
+}
+
+/// Where a transcode of `asset` made with `preset` goes, relative to the show folder.
+pub fn transcode_rel(c: &Connection, asset: &Value, show: &Value, preset: &Value) -> Result<String> {
+    let mut tok = made_from(c, asset, show)?;
+    tok.insert("preset".into(), slug(&s(preset, "name")));
     let dir = render(&s(preset, "folder_template"), &tok);
     let tpl = s(preset, "name_template");
     let tpl = if tpl.trim().is_empty() { "{stem}".to_string() } else { tpl };
@@ -299,5 +307,28 @@ mod tests {
         assert_eq!(render("01_REC/{space}/{start}_{speakers}/./../{title}/", &tok), "01_REC/Room A/1115_Walter-Pemberton-Jr/What is v2");
         assert_eq!(render("{start}_{speakers}", &tok), "1115_Walter-Pemberton-Jr");
         assert_eq!(tidy_name("1115_Walter-Pemberton-Jr._"), "1115_Walter-Pemberton-Jr");
+    }
+
+    /// Two recordings that came in under one name are filed as `x.mp4` and `x_2.mp4`: what is made from each is
+    /// named for the one it was made from, so neither is written over by the other (found on the Example Show dry run,
+    /// where a 5 MB stray took the repaired-sound name of the 8-hour recording beside it).
+    #[test]
+    fn two_recordings_of_one_name_make_two_files() {
+        let dir = std::env::temp_dir().join(format!("wyvern-madefrom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = crate::db::open(&dir.join("t.db")).unwrap();
+        c.execute("INSERT INTO shows (id, name, folder_name) VALUES (1, 'S', 'show')", []).unwrap();
+        for (id, rel) in [(1, "01_INGEST/Day1/Room-DEFG/PGM/RoomDEFG_ (6).mp4"), (2, "01_INGEST/Day1/Room-DEFG/PGM/RoomDEFG_ (6)_2.mp4"), (3, "")] {
+            c.execute("INSERT INTO assets (id, show_id, offload_id, source_path, rel_path, file_name, size, mtime, dest_rel, created_at) VALUES (?, 1, NULL, '', '', 'RoomDEFG_ (6).mp4', 0, 0, ?, '')", rusqlite::params![id, rel]).unwrap();
+        }
+        let show = crate::db::must(&c, "SELECT * FROM shows WHERE id=1", &[], "show").unwrap();
+        let stem = |id: i64| {
+            let a = crate::db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(id)], "asset").unwrap();
+            made_from(&c, &a, &show).unwrap()["stem"].clone()
+        };
+        // not yet filed: the name it came in with
+        assert_eq!((stem(1), stem(2), stem(3)), ("RoomDEFG_ (6)".to_string(), "RoomDEFG_ (6)_2".to_string(), "RoomDEFG_ (6)".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

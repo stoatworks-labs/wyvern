@@ -577,7 +577,7 @@ pub fn make(ctx: &Ctx, job: &Job) -> Result<()> {
         for g in plan["group"].as_array().cloned().unwrap_or_default() {
             let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[g["id"].clone()], "recording")?;
             let src = storage::readable(&c, &a)?.ok_or_else(|| anyhow!("no copy of {} can be read from this machine", s(&a, "file_name")))?;
-            let tok = scheme::tokens(&c, &a, &show)?;
+            let tok = scheme::made_from(&c, &a, &show)?;
             let folder = root.join(scheme::render(&s(&st_of(&show), "folder"), &tok));
             for p in plan["pieces"].as_array().cloned().unwrap_or_default() {
                 let se = db::one(&c, "SELECT * FROM sessions WHERE id=?", &[p["session_id"].clone()])?.unwrap_or(json!({}));

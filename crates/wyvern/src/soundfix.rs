@@ -400,7 +400,7 @@ pub fn decode_and_conceal(src: &Path, dst: &Path, opt: &Opt, tail: f64, tick: &m
 /// with `suffix`.
 fn sound_path(c: &rusqlite::Connection, asset: &Value, show: &Value, suffix: &str) -> Result<PathBuf> {
     let root = storage::work_root(c, show)?.ok_or_else(|| anyhow!("no storage location of this show is mounted on this machine to write to"))?;
-    let tok = scheme::tokens(c, asset, show)?;
+    let tok = scheme::made_from(c, asset, show)?;
     let folder = scheme::render(&s(&finish::settings(show), "sound_folder"), &tok);
     Ok(root.join(folder).join(format!("{} {suffix}.wav", tok.get("stem").cloned().unwrap_or_default())))
 }

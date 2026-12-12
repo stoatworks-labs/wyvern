@@ -191,6 +191,20 @@ pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<S
     Ok(Some(note))
 }
 
+/// Every recording of a show still in its cache, looked at again for clearing.
+pub fn clear_all(c: &rusqlite::Connection, show_id: i64) -> Result<usize> {
+    let mut n = 0;
+    for r in db::q(c, "SELECT DISTINCT k.asset_id FROM asset_copies k JOIN assets a ON a.id=k.asset_id WHERE a.show_id=? AND k.status='verified'", &[json!(show_id)])? {
+        let id = i(&r, "asset_id").unwrap_or(0);
+        let before = db::one(c, "SELECT 1 FROM asset_copies WHERE asset_id=? AND status='cleared'", &[json!(id)])?.is_some();
+        clear_if_safe(c, id)?;
+        if !before && db::one(c, "SELECT 1 FROM asset_copies WHERE asset_id=? AND status='cleared'", &[json!(id)])?.is_some() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Bring a recording cleared from the cache back into it, from a proved copy, and prove it
 /// against the card's hash.
 pub fn fetch(ctx: &Ctx, job: &Job) -> Result<()> {
@@ -352,6 +366,10 @@ pub fn upload(ctx: &Ctx, job: &Job) -> Result<()> {
     })();
     {
         let c = ctx.db();
+        // a standard changed, or clearing turned on, since the copies were proved: look again
+        if res.is_ok() {
+            clear_all(&c, job.show_id)?;
+        }
         let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
         let loc_name = storage::cascade_steps(&c, &show)?.get(n).and_then(|(_, l)| l.clone()).map(|l| s(&l, "name")).unwrap_or_default();
         out_label = format!("step {} {loc_name}", n + 1);
@@ -865,6 +883,26 @@ mod tests {
         let said = clear_if_safe(&x.ctx.db(), 2).unwrap().unwrap_or_default();
         assert!(said.contains("does not check copies by checksum"), "{said}");
         assert!(x.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").is_file());
+    }
+
+    #[test]
+    fn a_standard_changed_after_the_copies_were_proved_is_held_to_at_the_next_send() {
+        let x = set("later", "all", true, "checksum");
+        run(&x, "copy", Some(2), None).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "cleared", "two proved besides the cache, as the standard asks");
+        // three asked: a recording proved on only two stays, and is cleared once the standard is two again
+        let y = set("later3", "all", true, "checksum");
+        y.ctx.db().execute("UPDATE storage_standards SET copies=3 WHERE id=9", []).unwrap();
+        run(&y, "copy", Some(2), None).unwrap();
+        run(&y, "onward", Some(2), Some(1)).unwrap();
+        run(&y, "upload", None, Some(2)).unwrap();
+        assert_eq!(s(&copy(&y, 2, 0), "status"), "verified");
+        y.ctx.db().execute("UPDATE storage_standards SET copies=2 WHERE id=9", []).unwrap();
+        run(&y, "upload", None, Some(2)).unwrap();
+        assert_eq!(s(&copy(&y, 2, 0), "status"), "cleared", "looked at again at the next send");
+        assert!(!y.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").exists());
     }
 
     #[test]

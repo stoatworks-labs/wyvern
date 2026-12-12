@@ -764,8 +764,8 @@ mod tests {
         let Some((py, dir, file)) = stand_in("server", json!({"libraries": libraries(), "current": 0, "projects": {"Disk:Local Database:": {"": {"Something else": {"name": "Something else", "settings": {"timelineFrameRate": "24"}, "bins": {"name": "Master", "clips": [], "bins": []}, "timelines": [], "current": null, "saved": 0}}}}, "open": ["Disk:Local Database:", "", "Something else"]})) else { return };
         let template = dir.join("house style.drp");
         std::fs::write(&template, br#"{"fps": "25"}"#).unwrap();
-        let export = dir.join("out/Example Show.drp");
-        let mut req = request_for(&dir, json!({"library": "server", "library_name": "showserver", "server": "10.0.0.20", "folder": "2026/Example Show", "template": template.to_string_lossy(), "export": export.to_string_lossy()}));
+        let export = dir.join("out/ExampleShow.drp");
+        let mut req = request_for(&dir, json!({"library": "server", "library_name": "showserver", "server": "10.0.0.20", "folder": "2026/ExampleShow", "template": template.to_string_lossy(), "export": export.to_string_lossy()}));
         // somebody's project is open: nothing is closed, switched or saved unless Wyvern has been told it may
         let no = go(&py, &dir, &req);
         assert!(s(&no, "error").starts_with("Resolve has the project 'Something else' open, and switching to the project server 'showserver' at 10.0.0.20 would close it. Nothing was changed."), "{no}");
@@ -782,7 +782,7 @@ mod tests {
         let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         // the project that was open was saved before the switch, and the new one is in its folder on the server
         assert_eq!(state["projects"]["Disk:Local Database:"][""]["Something else"]["saved"], json!(1));
-        assert_eq!(state["projects"]["PostgreSQL:showserver:10.0.0.20"]["2026/Example Show"]["Example Show 2026"]["timelines"][0]["items"].as_array().unwrap().len(), 7);
+        assert_eq!(state["projects"]["PostgreSQL:showserver:10.0.0.20"]["2026/ExampleShow"]["Example Show 2026"]["timelines"][0]["items"].as_array().unwrap().len(), 7);
         // a library Resolve has never been connected to is not guessed at
         let lost = go(&py, &dir, &request_for(&dir, json!({"library": "server", "library_name": "elsewhere", "server": "10.9.9.9", "take_over": true})));
         assert_eq!(lost["ok"], json!(false));

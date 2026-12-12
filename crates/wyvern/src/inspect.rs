@@ -1,6 +1,6 @@
 //! Inspection: find capture faults in a recording without watching it.
 //!
-//! The picture checks are the Example Show capture scan, carried over: ffmpeg reduces every
+//! The picture checks are a real job's capture scan, carried over: ffmpeg reduces every
 //! frame to a 32x18 grid of block averages stacked on a 32x18 grid of frame-to-frame
 //! difference, and the patterns below are looked for in that stream. Every frame is
 //! examined; nothing is sampled. Audio checks run in one more pass over the first audio
@@ -467,7 +467,7 @@ fn scan_pass(ctx: &Ctx, job: i64, path: &Path, fps: f64, duration: f64, cfg: &Cf
     let vf = scan_graph(wins, mask);
     // one plane of a frame of the stream: the two whole-frame grids, then each box's rows
     let plane = GW * (2 * GH + WIN_ROWS * wins.len());
-    // movement was measured in the file's levels; Example Show's numbers are for full range
+    // movement was measured in the file's levels; the job's numbers are for full range
     let gain = if full { 1.0 } else { 255.0 / 219.0 };
     let mut winscans: Vec<WinScan> = wins.iter().map(|_| WinScan { full, ..Default::default() }).collect();
     let mut cmd = crate::tool_cmd("ffmpeg")?;

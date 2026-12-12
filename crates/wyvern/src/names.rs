@@ -154,12 +154,12 @@ mod tests {
     #[test]
     fn names_are_put_together_as_unicode_does() {
         let cases: &[(&str, &str)] = &[
-            ("Enrique Rami\u{301}rez", "Enrique Ram\u{ed}rez"),
-            ("Enrique Ram\u{ed}rez", "Enrique Ram\u{ed}rez"),
-            ("Ma\u{301}rton Hollo", "M\u{e1}rton Hollo"),
-            ("M\u{e1}rton Hollo", "M\u{e1}rton Hollo"),
-            ("Fa\u{301}bio Ferraz", "F\u{e1}bio Ferraz"),
-            ("F\u{e1}bio Ferraz", "F\u{e1}bio Ferraz"),
+            ("Paco Marti\u{301}nez", "Paco Mart\u{ed}nez"),
+            ("Paco Mart\u{ed}nez", "Paco Mart\u{ed}nez"),
+            ("Ba\u{301}lint Hollo", "B\u{e1}lint Hollo"),
+            ("B\u{e1}lint Hollo", "B\u{e1}lint Hollo"),
+            ("Ca\u{301}tia Ferraz", "C\u{e1}tia Ferraz"),
+            ("C\u{e1}tia Ferraz", "C\u{e1}tia Ferraz"),
             ("Jo\u{308}rg Mu\u{308}ller's show", "J\u{f6}rg M\u{fc}ller's show"),
             ("J\u{f6}rg M\u{fc}ller's show", "J\u{f6}rg M\u{fc}ller's show"),
             ("Nikos Andreadis", "Nikos Andreadis"),
@@ -205,22 +205,22 @@ mod tests {
             assert_eq!(apart(&whole(given)), apart(given));
         }
         assert_eq!(whole(""), "");
-        assert_eq!(key(&whole("Enrique Rami\u{301}rez")), key("Enrique Ram\u{ed}rez"));
+        assert_eq!(key(&whole("Paco Marti\u{301}nez")), key("Paco Mart\u{ed}nez"));
     }
 
     #[test]
     fn one_name_however_it_is_spelt() {
         // one character, or a letter and its mark: the same name
-        let (whole, pieces) = ("Enrique Ram\u{ED}rez", "Enrique Rami\u{301}rez");
+        let (whole, pieces) = ("Paco Mart\u{ED}nez", "Paco Marti\u{301}nez");
         assert_ne!(whole, pieces);
         assert_eq!(key(whole), key(pieces));
-        assert_eq!(key("M\u{C1}RTON Br\u{E9}zai"), key("Ma\u{301}rton Bre\u{301}zai"));
+        assert_eq!(key("B\u{C1}LINT Br\u{E9}zai"), key("Ba\u{301}lint Bre\u{301}zai"));
         // two marks on one letter, in either order, and as one character
         assert_eq!((apart("\u{1EC7}"), key("e\u{302}\u{323}")), ("e\u{323}\u{302}".to_string(), key("\u{1EC7}")));
         // Hangul: a syllable, and its letters
         assert_eq!(key("\u{D55C}\u{AE00}"), key("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"));
         // different names stay different
-        assert_ne!(key("Martinez"), key("Ram\u{ED}rez"));
+        assert_ne!(key("Martinez"), key("Mart\u{ED}nez"));
         assert_eq!(key("Day 1/Room A"), "day 1/room a");
         assert!(crate::names_data::UNICODE.starts_with(char::is_numeric));
     }
@@ -230,13 +230,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wyvern-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // the drive has the folder with its accent in pieces, and a file in capitals
-        std::fs::create_dir_all(dir.join("11.50 Kotlin - Enrique Rami\u{301}rez")).unwrap();
+        std::fs::create_dir_all(dir.join("11.50 Kotlin - Paco Marti\u{301}nez")).unwrap();
         std::fs::write(dir.join("NOTES.TXT"), b"x").unwrap();
         let l = Listing::read(&dir);
         // (on a disk that keeps one name for every spelling the listing has what the disk kept: found by key either way)
-        let at = l.place(&dir, "11.50 Kotlin - Enrique Ram\u{ED}rez");
+        let at = l.place(&dir, "11.50 Kotlin - Paco Mart\u{ED}nez");
         assert!(at.is_dir());
-        assert_eq!(key(&at.file_name().unwrap().to_string_lossy()), key("11.50 Kotlin - Enrique Ram\u{ED}rez"));
+        assert_eq!(key(&at.file_name().unwrap().to_string_lossy()), key("11.50 Kotlin - Paco Mart\u{ED}nez"));
         assert_eq!(l.get("notes.txt").map(|x| (x.1, x.2)), Some((false, 1)));
         assert_eq!(l.place(&dir, "new folder"), dir.join("new folder"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1008,13 +1008,13 @@ mod tests {
 
         // a note that changed is sent again, at the same length or another; a new session's folder is named as new
         put(&src, "Day 1/CONTENTS.txt", b"ONE LINE");
-        put(&src, "Day 1/Room A/11.15 Gradle - Arthur/programme/RoomA_ (2).mp4", b"second");
+        put(&src, "Day 1/Room A/11.15 Gradle - Walter/programme/RoomA_ (2).mp4", b"second");
         // a big file on the drive of another size is somebody's: left alone and said. One that is there empty is replaced.
         put(&dst, "Day 1/Room A/10.20 Compose - Ada/programme/RoomA_.mp4", &big[..big.len() - 1]);
         put(&dst, "Day 1/Room A/10.20 Compose - Ada/camera/C0001.MP4", b"");
         let t = push(&src, &dst, &opts, &mut |_, _| true).unwrap();
         // the note that was on the drive is kept there under a name that says so; the empty file had nothing to keep
-        assert_eq!((t.copied, t.there, t.replaced.clone(), t.new_folders.clone()), (1, 0, vec!["Day 1/CONTENTS.txt (the one that was on the drive is kept as “CONTENTS OLD.txt”)".to_string(), "Day 1/Room A/10.20 Compose - Ada/camera/C0001.MP4".to_string()], vec!["Day 1/Room A/11.15 Gradle - Arthur".to_string()]));
+        assert_eq!((t.copied, t.there, t.replaced.clone(), t.new_folders.clone()), (1, 0, vec!["Day 1/CONTENTS.txt (the one that was on the drive is kept as “CONTENTS OLD.txt”)".to_string(), "Day 1/Room A/10.20 Compose - Ada/camera/C0001.MP4".to_string()], vec!["Day 1/Room A/11.15 Gradle - Walter".to_string()]));
         assert_eq!(std::fs::read(dst.join("Day 1/CONTENTS OLD.txt")).unwrap(), b"one line");
         // the folder here keeps its own old versions, and they go to the drive as files like any other: a
         // version the drive already has under an OLD name is not kept there twice
@@ -1079,9 +1079,9 @@ mod tests {
         let dir = tree("names");
         let (src, dst) = (dir.join("here"), dir.join("drive"));
         // the drive already has the session's folder, with its accent in pieces and in capitals
-        put(&src, "Day 1/11.50 Kotlin - Enrique Ram\u{ED}rez/programme/a.mp4", b"picture");
-        put(&src, "Day 1/11.50 Kotlin - Enrique Ram\u{ED}rez/notes.txt", b"note");
-        put(&dst, "DAY 1/11.50 Kotlin - Enrique Rami\u{301}rez/programme/a.mp4", b"picture");
+        put(&src, "Day 1/11.50 Kotlin - Paco Mart\u{ED}nez/programme/a.mp4", b"picture");
+        put(&src, "Day 1/11.50 Kotlin - Paco Mart\u{ED}nez/notes.txt", b"note");
+        put(&dst, "DAY 1/11.50 Kotlin - Paco Marti\u{301}nez/programme/a.mp4", b"picture");
         let t = push(&src, &dst, &Opts { quiet: Duration::ZERO, ..Default::default() }, &mut |_, _| true).unwrap();
         // one file was missing; it went into the folder the drive has, not into a second one beside it
         assert_eq!((t.copied, t.there, t.new_folders.len()), (1, 1, 0));

@@ -548,7 +548,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wyvern-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (here, drive) = (dir.join("show/07_HANDOFF"), dir.join("drive/exampleshow/07_HANDOFF"));
-        let name = "Day1/1115 A Enrique Rami\u{301}rez"; // as a Mac hands it over: the accent as a mark of its own
+        let name = "Day1/1115 A Paco Marti\u{301}nez"; // as a Mac hands it over: the accent as a mark of its own
         let t0 = 1_797_000_000;
         for (rel, bytes) in [("NOTES.txt", &b"first"[..]), ("timeline.fcpxml", b"<a/>"), ("1 PROGRAMME/pgm.mp4", &[7u8; 5000]), ("4 SOUND/voice.wav", &[1u8; 3000])] {
             put(&here.join(name).join(rel), bytes, t0);

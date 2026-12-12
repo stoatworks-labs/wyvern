@@ -483,7 +483,7 @@ PAGES.handoff = async () => {
   // ---- copies out to drives
   const dv = st.deliver, drivesText = (dv.drives || []).map((d) => `${d.name} | ${d.path} | ${(d.what || ['backup', 'handoff']).join(', ')}`).join('\n');
   const deliverSettings = () => formDialog('Copies out to drives', [
-    { key: 'drives', label: 'Drives', type: 'textarea', placeholder: 'Client A | /Volumes/CLIENT A/Example Show | backup, handoff\nEditor | /Volumes/EDIT 4TB/Example Show | handoff',
+    { key: 'drives', label: 'Drives', type: 'textarea', placeholder: 'Client A | /Volumes/CLIENT A/Show | backup, handoff\nEditor | /Volumes/EDIT 4TB/Show | handoff',
       help: 'A line a drive: a name, the folder on the drive to copy into, and what goes there (backup: the one copy of every recording; handoff: the editor\'s folders). The folder must already be there: a drive that is not plugged in is never written to somewhere else.' },
     { key: 'auto', label: 'Start a copy as soon as something is ready', type: 'check', help: 'Ticked: when the one-copy folder has been brought up to date and proved, or an editor\'s folder has been made, what is new goes to every drive that takes it, without being asked.' },
     { key: 'quiet_s', label: 'Seconds of quiet before writing', type: 'number', help: 'If another program (OffShoot, Finder, a copy of yours) has files open where a copy is going, Wyvern waits until nothing has been open there for this long.' },

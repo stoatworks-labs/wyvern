@@ -655,7 +655,7 @@ mod tests {
         let root = dir.join("08_BACKUP");
         let mut wants = vec![
             rec(&dir, "1", "Day 1", "10.20 Compose - Ada", "programme", "RoomA_.mp4", b"programme"),
-            rec(&dir, "2", "Day 1", "11.15 Gradle - Arthur", "programme", "RoomA_ (2).mp4", b"second"),
+            rec(&dir, "2", "Day 1", "11.15 Gradle - Walter", "programme", "RoomA_ (2).mp4", b"second"),
         ];
         build(&root, &mut wants, &[], None);
         let finals = vec!["Day 1".to_string()];
@@ -679,7 +679,7 @@ mod tests {
         let (laid, held) = build(&root, &mut wants, &finals, Some("Day 1"));
         assert_eq!((laid.added.len(), laid.moved, laid.stays, laid.waits.len()), (2, 0, 1, 0));
         assert_eq!(laid.new_folders, vec!["Day 1/Room A/14.00 Workshop - Bo".to_string()]);
-        assert!(root.join("Day 1/Room A/11.15 Gradle - Arthur/programme/RoomA_ (2).mp4").is_file() && !root.join("Day 1/Room A/11.15 Gradle - Grace").exists());
+        assert!(root.join("Day 1/Room A/11.15 Gradle - Walter/programme/RoomA_ (2).mp4").is_file() && !root.join("Day 1/Room A/11.15 Gradle - Grace").exists());
         // proved again: the recording that stayed under its old session is still one of the day's files
         let v = verify(&root, "Day 1", &wants, &held, &mut |_, _| true).unwrap();
         assert_eq!((v["ok"].as_bool(), v["files"].as_i64(), v["waiting"].as_i64()), (Some(true), Some(4), Some(0)), "{v}");
@@ -697,13 +697,13 @@ mod tests {
     fn a_day_that_is_not_final_follows_the_schedule() {
         let dir = tree("moves");
         let root = dir.join("08_BACKUP");
-        let mut wants = vec![rec(&dir, "1", "Day 1", "11.15 Gradle - Arthur", "programme", "RoomA_ (2).mp4", b"second")];
+        let mut wants = vec![rec(&dir, "1", "Day 1", "11.15 Gradle - Walter", "programme", "RoomA_ (2).mp4", b"second")];
         build(&root, &mut wants, &[], None);
         wants[0].path = "Day 1/Room A/11.15 Gradle - Grace/programme/RoomA_ (2).mp4".into();
-        wants[0].said = Some("the speaker was Arthur".into());
+        wants[0].said = Some("the speaker was Walter".into());
         let (laid, held) = build(&root, &mut wants, &[], None);
         assert_eq!((laid.moved, laid.added.len(), laid.new_folders.clone()), (1, 0, vec!["Day 1/Room A/11.15 Gradle - Grace".to_string()]));
-        assert!(root.join("Day 1/Room A/11.15 Gradle - Arthur/READ ME - recordings moved.txt").is_file());
+        assert!(root.join("Day 1/Room A/11.15 Gradle - Walter/READ ME - recordings moved.txt").is_file());
         assert_eq!(verify(&root, "Day 1", &wants, &held, &mut |_, _| true).unwrap()["ok"].as_bool(), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }

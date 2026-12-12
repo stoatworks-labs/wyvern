@@ -523,11 +523,27 @@ PAGES.handoff = async () => {
   };
   // a drive that has left: what it held when the last copy to it ended, and updates made for it since
   const makeUpdate = (name) => guard(async () => { await api('POST', `/api/shows/${id}/deliver/update`, { drive: name }); toast('Update queued'); again(); });
-  const markSent = (o) => () => formDialog(`Update ${o.detail.n} for ${o.detail.drive}: where it went`, [
-    { key: 'route', label: 'Sent by', placeholder: 'WeTransfer, a courier, by hand' },
-    { key: 'to', label: 'To', placeholder: 'who it went to' },
-    { key: 'link', label: 'Link', placeholder: 'the link the transfer gave, if there is one' },
-    { key: 'note', label: 'Note' }], {}, async (v) => { await api('POST', `/api/outputs/${o.id}/sent`, v); toast('Noted'); again(); });
+  // A link that cannot be the transfer's (the clipboard held something else) is questioned in the dialog, which
+  // stays open; Save again with the same link notes it as given.
+  const markSent = (o) => () => {
+    let doubted = null, said = null;
+    const f = formDialog(`Update ${o.detail.n} for ${o.detail.drive}: where it went`, [
+      { key: 'route', label: 'Sent by', placeholder: 'WeTransfer, a courier, by hand' },
+      { key: 'to', label: 'To', placeholder: 'who it went to' },
+      { key: 'link', label: 'Link', placeholder: 'the link the transfer gave, if there is one' },
+      { key: 'note', label: 'Note' }], {}, async (v) => {
+      const link = (v.link || '').trim();
+      const r = await api('POST', `/api/outputs/${o.id}/sent`, { ...v, sure: doubted !== null && doubted === link });
+      if (said) { said.remove(); said = null; }
+      if (r.doubt) {
+        doubted = link;
+        said = h('div', { class: 'warn', style: 'grid-column: 1 / -1' }, `${r.doubt} Copy the link again and paste it here. If this is the right link, press Save again.`);
+        f.grid.appendChild(said);
+        throw new Error('Not noted yet: look at the link');
+      }
+      toast('Noted'); again();
+    });
+  };
   const updateWords = (o) => {
     const d = o.detail || {}, w = WHAT[d.what] || d.what;
     if (o.job_status === 'queued') return h('div', { class: 'sub' }, badge('queued', 'info'), ` update of ${w}`);
@@ -538,7 +554,7 @@ PAGES.handoff = async () => {
       h('button', { class: 'small', onclick: markSent(o) }, 'Sent…'),
       h('div', { class: 'help mono' }, o.path || ''),
       (d.being_made || []).length ? h('div', { class: 'warn' }, `Not in it, still being made: ${d.being_made.join('; ')}`) : null,
-      (d.sent || []).length ? d.sent.map((x) => h('div', {}, `Sent${x.route ? ' by ' + x.route : ''}${x.to ? ' to ' + x.to : ''} · ${(x.at || '').replace('T', ' ')}${x.note ? ' · ' + x.note : ''}`, x.link ? h('div', { class: 'mono' }, x.link) : null))
+      (d.sent || []).length ? d.sent.map((x) => h('div', {}, `Sent${x.route ? ' by ' + x.route : ''}${x.to ? ' to ' + x.to : ''} · ${(x.at || '').replace('T', ' ')}${x.note ? ' · ' + x.note : ''}`, x.link ? h('div', { class: 'mono' }, x.link) : null, x.doubt ? h('div', { class: 'warn' }, `Noted as given. ${x.doubt}`) : null))
         : h('div', { class: 'dimtext' }, 'Not marked as sent yet. The READ ME beside the zip says how it goes onto the drive.'));
   };
   const heldWords = (d) => {

@@ -738,7 +738,7 @@ async fn deliver_update(State(c): S, Path(id): Path<i64>, Json(body): Json<Value
 
 /// Note where an update went and by what route: kept with what it carried.
 async fn output_sent(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
-    Ok(Json(json!({"sent": crate::held::sent(&c.db(), id, &body)?})))
+    Ok(Json(crate::held::sent(&c.db(), id, &body)?))
 }
 
 /// Where the copies on one drive stand, day by day: complete, not started, or how much

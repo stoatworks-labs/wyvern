@@ -924,7 +924,11 @@ name; one of the same name is set aside, not written over. Each update is kept w
 what it carried, so the next carries only what came after; a new copy to the drive
 starts the list again. With nothing new, no zip is made and that is said. *Sent…*
 notes how an update went (by what route, to whom, the link, a note) against what it
-carried. Wyvern does not send anything itself.
+carried. Wyvern does not send anything itself. A link is pasted in from somewhere
+else, and on the job the transfer's link was thought copied while the clipboard still
+held a link to something else: so a link that is not a web address, or one given for
+WeTransfer that does not go to WeTransfer, is questioned and not noted until Save is
+pressed again; it is then noted as given, with the doubt beside it.
 
 **Resolve, when its library goes.** When the network under a cloud or server project
 goes, Resolve gives no error: it goes on answering, saves nothing and writes half a
@@ -967,6 +971,12 @@ page: a job that is stuck looks like one that is running.
   update carried 10 files (6 new, 4 in place of the one there, 539 MB), unpacked with
   `ditto` to the same bytes at the right places; marked as sent; asked for again, it
   said there was nothing new; a drive with no record was refused.
+- The link, by unit test: a WeTransfer link is taken, with or without its `https://`;
+  a link to a video site given for WeTransfer, a file's name and a sentence are
+  questioned and nothing is noted; said to be right, it is noted with the doubt. And
+  on a page, against a made-up update in an empty show: a video-site link was
+  questioned in the dialog and noted with its doubt on the second Save; a file's name
+  was questioned, changed for a WeTransfer link and noted without a word.
 - A folder made before a change was marked behind on *Deliverables* when the session's
   slide blacks were set to be left, and not once that was undone. With seven of its 79
   sessions carrying what they were made from, the board loaded in 0.03 s; with every
@@ -1218,7 +1228,9 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
   reader that has not been run.
 - Captions and a who-speaks-when list are not made: Wyvern has no transcriber.
 - Sending: Wyvern makes the update and notes where it went; it does not upload to a
-  transfer service or write the message that goes with the link.
+  transfer service or write the message that goes with the link. Only WeTransfer's
+  addresses are known to it: a link given for any other route is checked only for
+  being a web address.
 - Sound recorders that drop blocks (a desk recording to a USB stick that loses a
   second or two every half minute): such a file is not followed two minutes at a time
   to place it, so it is placed badly or not at all, and Wyvern does not say that this

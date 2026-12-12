@@ -410,6 +410,51 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
 }
 
 /// Note where an update (or a copy) went and by what route: kept with what it carried.
+/// The host a link goes to, in small letters; None if it is not a web address. "we.tl/t-abc" typed without
+/// its "https://" counts as one.
+fn link_host(link: &str) -> Option<String> {
+    let l = link.trim().to_lowercase();
+    if l.is_empty() || l.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let rest = l.strip_prefix("https://").or_else(|| l.strip_prefix("http://")).unwrap_or(&l);
+    if rest.contains("://") {
+        return None; // some other kind of address
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    let labels: Vec<&str> = host.split('.').collect();
+    let plain = |x: &&str| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let last = labels.last().copied().unwrap_or("");
+    if labels.len() < 2 || !labels.iter().all(plain) || last.len() < 2 || !last.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+/// What may be wrong with the link given for an update that was sent; None if nothing is known to be.
+///
+/// On the job this comes from, the transfer's link was thought copied while the clipboard still held a link to
+/// something else. Only what is known is judged: a link that is not a web address at all, and, for a transfer
+/// said to be by WeTransfer, a link that does not go to WeTransfer.
+pub(crate) fn link_doubt(route: &str, link: &str) -> Option<String> {
+    let link = link.trim();
+    if link.is_empty() {
+        return None;
+    }
+    let Some(host) = link_host(link) else {
+        return Some(format!("\"{link}\" is not a web address: what was copied last may not have been the link."));
+    };
+    let by: String = route.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+    if by.contains("wetransfer") && host != "we.tl" && host != "wetransfer.com" && !host.ends_with(".wetransfer.com") {
+        return Some(format!("This link goes to {host}, not to WeTransfer (we.tl or wetransfer.com): what was copied last may not have been the transfer's link."));
+    }
+    None
+}
+
+/// Notes where an update went. A link that cannot be the transfer's is not noted: the answer is the doubt, and
+/// nothing is written, until the same is sent again with "sure". It is then noted as given, with the doubt.
 pub fn sent(c: &rusqlite::Connection, output_id: i64, body: &Value) -> Result<Value> {
     let o = db::must(c, "SELECT * FROM outputs WHERE id=?", &[json!(output_id)], "output")?;
     if s(&o, "kind") != "update" || s(&o, "status") != "done" {
@@ -419,12 +464,20 @@ pub fn sent(c: &rusqlite::Connection, output_id: i64, body: &Value) -> Result<Va
     if route.trim().is_empty() && link.trim().is_empty() && to.trim().is_empty() {
         bail!("say at least how it was sent, or to whom");
     }
+    let doubt = link_doubt(&route, &link);
+    if let (Some(doubt), false) = (&doubt, body["sure"].as_bool().unwrap_or(false)) {
+        return Ok(json!({"doubt": doubt}));
+    }
     let mut d = o["detail"].clone();
     let mut list = d["sent"].as_array().cloned().unwrap_or_default();
-    list.push(json!({"at": db::now(), "route": route.trim(), "link": link.trim(), "to": to.trim(), "note": note.trim()}));
+    let mut entry = json!({"at": db::now(), "route": route.trim(), "link": link.trim(), "to": to.trim(), "note": note.trim()});
+    if let Some(doubt) = doubt {
+        entry["doubt"] = json!(doubt);
+    }
+    list.push(entry);
     d["sent"] = json!(list);
     db::exec(c, "UPDATE outputs SET detail=? WHERE id=?", &[d.clone(), json!(output_id)])?;
-    Ok(d["sent"].clone())
+    Ok(json!({"sent": d["sent"]}))
 }
 
 #[cfg(test)]
@@ -435,6 +488,56 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
         filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(t, 0)).unwrap();
+    }
+
+    /// The transfer's link was thought copied while the clipboard held a link to something else. A link that
+    /// cannot be the transfer's is questioned and nothing is noted; said to be right, it is noted as given.
+    #[test]
+    fn a_link_that_cannot_be_the_transfers_is_questioned() {
+        for (route, link) in [
+            ("WeTransfer", "https://we.tl/t-AbCdEf123"),
+            ("we transfer", "we.tl/t-AbCdEf123"),
+            ("WeTransfer", "https://acme.wetransfer.com/downloads/abc"),
+            ("WeTransfer", "HTTPS://WeTransfer.com/downloads/abc?x=1"),
+            ("WeTransfer", ""),
+            ("a courier", ""),
+            ("Dropbox", "https://www.dropbox.com/scl/fo/abc"),
+            ("", "https://example.org:8443/x#y"),
+        ] {
+            assert_eq!(link_doubt(route, link), None, "{route} / {link}");
+        }
+        let d = link_doubt("WeTransfer", "https://www.youtube.com/watch?v=abc").unwrap();
+        assert!(d.contains("www.youtube.com") && d.contains("we.tl"), "{d}");
+        assert!(link_doubt("WeTransfer", "https://notwetransfer.com/x").is_some());
+        assert!(link_doubt("WeTransfer", "https://we.tl.example.org/x").is_some());
+        for link in ["07_HANDOFF update 01 for Client A.zip", "see the email", "ftp://files.example.org/x", "https://", "1.5"] {
+            let d = link_doubt("by hand", link).unwrap();
+            assert!(d.contains("not a web address"), "{link}: {d}");
+        }
+
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE outputs (id INTEGER PRIMARY KEY, show_id INTEGER, asset_id INTEGER, session_id INTEGER, kind TEXT, label TEXT, path TEXT, status TEXT, error TEXT, detail TEXT, at TEXT);
+             INSERT INTO outputs VALUES (1, 1, NULL, NULL, 'update', 'handoff > Client A #1', '', 'done', NULL, '{\"n\":1}', '');",
+        )
+        .unwrap();
+        let noted = |c: &rusqlite::Connection| db::must(c, "SELECT * FROM outputs WHERE id=1", &[], "output").unwrap()["detail"]["sent"].as_array().cloned().unwrap_or_default();
+        let wrong = json!({"route": "WeTransfer", "to": "the editor", "link": "https://www.youtube.com/watch?v=abc"});
+        let r = sent(&c, 1, &wrong).unwrap();
+        assert!(r["doubt"].as_str().unwrap().contains("youtube"), "{r}");
+        assert!(r.get("sent").is_none() && noted(&c).is_empty(), "nothing is noted while the link is in doubt");
+        // the right link is noted without a word
+        let r = sent(&c, 1, &json!({"route": "WeTransfer", "to": "the editor", "link": " https://we.tl/t-AbCdEf123 "})).unwrap();
+        assert_eq!(r["sent"].as_array().unwrap().len(), 1);
+        assert_eq!(r["sent"][0]["link"], "https://we.tl/t-AbCdEf123");
+        assert!(r["sent"][0].get("doubt").is_none());
+        // said to be right: noted as given, and the doubt with it
+        let mut sure = wrong.clone();
+        sure["sure"] = json!(true);
+        let r = sent(&c, 1, &sure).unwrap();
+        assert_eq!(noted(&c).len(), 2);
+        assert_eq!(r["sent"][1]["link"], "https://www.youtube.com/watch?v=abc");
+        assert!(r["sent"][1]["doubt"].as_str().unwrap().contains("youtube"));
     }
 
     /// A drive is copied to and recorded, and leaves. What is made and changed here afterwards goes into an update

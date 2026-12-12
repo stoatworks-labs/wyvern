@@ -355,7 +355,7 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
     let size = i(&asset, "size").unwrap_or(0).max(1) as u64;
     let passes = steps.len() as u64 * if verify == "checksum" { 2 } else { 1 };
     let mut moved = 0u64;
-    let mut last = std::time::Instant::now();
+    let mut last = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1)).unwrap_or_else(std::time::Instant::now);
     let mut known = asset["hash"].as_str().filter(|_| s(&asset, "hash_algo") == algo).map(String::from);
     let mut prev: Option<PathBuf> = None;
     let mut problems = Vec::new();
@@ -392,10 +392,14 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
                 let dest = root.join(s(&show, "folder_name")).join(&rel);
                 let res = if !root.is_dir() {
                     Err(anyhow!("{} is not mounted", root.display()))
-                } else if let Err(e) = make_way(&ctx.db(), &asset, &dest) {
-                    Err(anyhow!("the file this one replaced could not be set aside at {}: {e}", dest.display()))
                 } else {
-                    fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick)
+                    // The database is let go at the end of this statement, before the copy: the copy says how far it
+                    // has gone, and saying so takes the database. (Held in an `if let`, it would last to the end.)
+                    let way = make_way(&ctx.db(), &asset, &dest);
+                    match way {
+                        Err(e) => Err(anyhow!("the file this one replaced could not be set aside at {}: {e}", dest.display())),
+                        Ok(_) => fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick),
+                    }
                 };
                 if res.is_ok() {
                     prev = Some(dest.clone());
@@ -591,4 +595,49 @@ pub fn work_root(c: &rusqlite::Connection, show: &Value) -> Result<Option<PathBu
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+
+    /// A recording copied into the show's storage the way the copy job does it, saying how far it has gone as it
+    /// goes. Saying so takes the database, so the copy must not be holding it: on the reference job's footage it
+    /// was, and every job and every page stopped. The copy runs on a thread of its own here, so that a lock held
+    /// across it fails this test instead of hanging it.
+    #[test]
+    fn a_copy_lets_the_database_go_while_it_copies() {
+        let dir = std::env::temp_dir().join(format!("wyvern-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (card, store) = (dir.join("card"), dir.join("store"));
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let clip = card.join("RoomA_.mp4");
+        std::fs::write(&clip, vec![7u8; 3 << 20]).unwrap();
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        conn.execute("INSERT INTO storage_locations (id, name, kind, path, enabled) VALUES (1, 'Here', 'local', ?, 1)", [store.to_string_lossy()]).unwrap();
+        conn.execute("INSERT INTO cascades (id, name, steps) VALUES (1, 'One place', '[{\"location_id\": 1}]')", []).unwrap();
+        conn.execute("INSERT INTO shows (id, name, folder_name, cascade_id, auto_inspect) VALUES (1, 'S', 'show', 1, 0)", []).unwrap();
+        conn.execute(
+            "INSERT INTO assets (id, show_id, source_path, rel_path, file_name, size, mtime, kind, status, dest_rel, created_at) VALUES (1, 1, ?, 'RoomA_.mp4', 'RoomA_.mp4', ?, 1765000000, 'other', 'scanned', '01_INGEST/RoomA_.mp4', '')",
+            rusqlite::params![clip.to_string_lossy(), 3i64 << 20],
+        )
+        .unwrap();
+        let job_id = jobs::enqueue(&conn, "copy", 1, Some(1), None, None, "RoomA_.mp4").unwrap();
+        let ctx = Arc::new(Ctx { db: std::sync::Mutex::new(conn), data_dir: dir.clone(), cancels: std::sync::Mutex::new(Default::default()) });
+        let job = Job { id: job_id, kind: "copy".into(), show_id: 1, asset_id: Some(1), offload_id: None, ref_id: None };
+        let (tx, rx) = mpsc::channel();
+        let on = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy_asset(&on, &job).map_err(|e| e.to_string()));
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the copy did not finish: it holds the database while it says how far it has gone");
+        assert_eq!(done, Ok(()));
+        let c = ctx.db();
+        let job_row = db::must(&c, "SELECT * FROM jobs WHERE id=?", &[json!(job_id)], "job").unwrap();
+        assert!(s(&job_row, "said_at") != "", "the copy said how far it had gone: {job_row}");
+        assert_eq!(s(&db::must(&c, "SELECT status FROM assets WHERE id=1", &[], "recording").unwrap(), "status"), "copied");
+        assert_eq!(std::fs::read(store.join("show/01_INGEST/RoomA_.mp4")).unwrap().len(), 3 << 20);
+    }
 }

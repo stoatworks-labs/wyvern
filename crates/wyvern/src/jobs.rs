@@ -50,7 +50,7 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
         (&["colour"], 1),
         // Finishing reads sound and compares it: steady work that waits for nothing else.
-        (&["sync", "soundfix", "voice", "talks"], 2),
+        (&["sync", "soundfix", "voice", "talks", "split", "split_make"], 2),
         (&["render"], 1),
         // Folders for the editor and the one copy of everything: clones and short patch clips.
         (&["handoff", "backup", "backup_add", "backup_verify"], 1),
@@ -113,6 +113,8 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "soundfix" => soundfix::run_fix(&ctx, &job),
             "voice" => soundfix::run_voice(&ctx, &job),
             "talks" => talks::run(&ctx, &job),
+            "split" => crate::split::run(&ctx, &job),
+            "split_make" => crate::split::make(&ctx, &job),
             "render" => render::run(&ctx, &job),
             "handoff" => handoff::run(&ctx, &job),
             "backup" => onecopy::run(&ctx, &job),

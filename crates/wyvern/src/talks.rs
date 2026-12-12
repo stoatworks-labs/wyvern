@@ -303,7 +303,7 @@ pub fn recheck(c: &rusqlite::Connection, data_dir: &Path, session_id: i64) -> Re
 
 /// A picture as a small colour thumbnail, one per second of it when it moves.
 /// `span`: only this stretch of it (from, length, in seconds).
-fn thumbs(path: &Path, filters: &str, keys_only: bool, span: Option<(f64, f64)>) -> Result<Vec<Vec<f32>>> {
+pub(crate) fn thumbs(path: &Path, filters: &str, keys_only: bool, span: Option<(f64, f64)>) -> Result<Vec<Vec<f32>>> {
     let mut cmd = crate::tool_cmd("ffmpeg")?;
     cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
     if let Some((from, len)) = span {
@@ -387,7 +387,7 @@ pub fn cut_of(session: &Value) -> Option<(i64, i64, String, String)> {
 
 /// A file of little-endian numbers kept beside the database, so that a recording is
 /// only measured once.
-fn cached<T: Copy>(path: &Path, make: impl FnOnce() -> Result<Vec<T>>, to: fn(&T) -> [u8; 4], from: fn([u8; 4]) -> T) -> Result<Vec<T>> {
+pub(crate) fn cached<T: Copy>(path: &Path, make: impl FnOnce() -> Result<Vec<T>>, to: fn(&T) -> [u8; 4], from: fn([u8; 4]) -> T) -> Result<Vec<T>> {
     if let Ok(raw) = std::fs::read(path) {
         if !raw.is_empty() && raw.len() % 4 == 0 {
             return Ok(raw.chunks_exact(4).map(|b| from([b[0], b[1], b[2], b[3]])).collect());

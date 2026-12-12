@@ -30,6 +30,16 @@ pub fn defaults() -> Value {
         // as quiet, the longest pause that does not end it, the shortest block that is a
         // talk, how far outside its slot a talk may start and run, and how alike the
         // slide box must be to a holding slide to count as one
+        // splitting a recording that ran all day into a piece for each session: where the pieces go; which
+        // recording of those made together is looked at (programme, slides or camera) and which listened to;
+        // the box looked at (a box of the set-up by name, or empty: the whole frame); a second at or under
+        // quiet_db, or rel_db under the usual speech, is quiet; the shortest changeover; how far either side of
+        // the schedule a changeover is looked for; how far the box must change at once to be a new picture;
+        // seconds between looks; reading words with tesseract, in which box, how often, in which language;
+        // seconds kept either side; the shortest piece; how close in start recordings made together are
+        "split": {"folder": "05_EDIT/Split/Day{daynum}_{date}/{space}", "look": "slides", "hear": "programme", "box": "",
+                  "quiet_db": -50, "rel_db": 25, "min_gap": 20, "search": 900, "change": 30, "step": 2,
+                  "ocr": false, "ocr_box": "", "ocr_every": 30, "lang": "eng", "handle": 5, "min_piece": 300, "together_s": 5},
         "talks": {"handle": 5, "quiet_db": -58, "rel_db": 10, "bridge": 45, "min_block": 120, "look_before": 900, "look_after": 1200, "hold_match": 25},
         // the editor's folders: where they go, whether each session's files are put in
         // its folder (clone: a copy that takes no room until it is changed or moved to

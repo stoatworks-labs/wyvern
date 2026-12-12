@@ -72,6 +72,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .merge(crate::deckapi::routes())
         .merge(crate::colourapi::routes())
         .merge(crate::finishapi::routes())
+        .merge(crate::split::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }

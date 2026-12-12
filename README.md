@@ -327,6 +327,17 @@ what is made goes beside them, in the show folder.
    slide box shows one, that second is not the talk. An edge that falls at the very
    start or end of a recording is marked, because sound cannot tell a speaker from
    walk-in music there. A start or end set by hand wins, with its reason kept.
+   **Split all-day** does the same for a recorder that was left running, an ATEM Mini
+   Extreme ISO above all, and cuts the recording into a file for each session. The
+   clock and the schedule put each session in the file; within a window around each
+   changeover the edge is then moved to a stretch without talk (quiet, or a holding
+   slide up while walk-in music plays), to the moment the picture in a chosen box
+   changes outright (the background art), and, with tesseract, kept out of a talk
+   whose title or speaker is still read on screen. Every recording started with the
+   one looked at (the ISO of each input) is cut at the same times, by copying (no new
+   encode, so a piece starts at a key frame). The page says how each edge was found;
+   an edge set by hand is kept when the rest is found again. The recordings are never
+   changed, and a piece made again sets the one before aside.
 6. **Outputs** — a finished session built from its parts. A layout is a list of layers,
    bottom to top: a colour, artwork (background, overlay, header, footer), the camera in
    one box, the slides in another, the programme. A new layout starts from the show's
@@ -1107,6 +1118,7 @@ crates/wyvern/src
   camsound.rs   a programme recording's sound taken from its camera: too quiet, dead, a break
   graphics.rs   artwork: roles, which session each piece is for, a pack sent again
   talks.rs      where each talk starts and ends
+  split.rs      a recording that ran all day: where each session is in it, and its pieces
   render.rs     layouts, and building a session from its parts
   board.rs      what there is for each session: the Deliverables table
   timeline.rs   a session as a timeline: EDL, FCPXML, Premiere XML, JSON

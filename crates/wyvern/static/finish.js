@@ -1,7 +1,7 @@
 'use strict';
 // Finishing: what is done to recordings once they are safe.
-NAV.splice(2, 0, ['Finishing', [['finishing', 'Set-up'], ['graphics', 'Graphics'], ['bysound', 'Place by sound'], ['sound', 'Sound'], ['talks', 'Talks'], ['outputs', 'Outputs'], ['handoff', 'Hand-off']]]);
-LIVE_PAGES.push('bysound', 'sound', 'talks', 'outputs');
+NAV.splice(2, 0, ['Finishing', [['finishing', 'Set-up'], ['graphics', 'Graphics'], ['bysound', 'Place by sound'], ['sound', 'Sound'], ['talks', 'Talks'], ['split', 'Split all-day'], ['outputs', 'Outputs'], ['handoff', 'Hand-off']]]);
+LIVE_PAGES.push('bysound', 'sound', 'talks', 'split', 'outputs');
 NAV[0][1].splice(1, 0, ['deliverables', 'Deliverables']);
 LIVE_PAGES.push('deliverables', 'handoff');
 
@@ -166,6 +166,56 @@ PAGES.talks = async () => {
     ses.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Scheduled', 'Starts', 'Ends', 'Length', 'Edges', 'Notes'].map((t) => h('th', {}, t)))), h('tbody', {}, ses.map(row)))
       : h('div', { class: 'card dimtext' }, 'No sessions with a space, a date and a time yet.'),
     h('p', { class: 'dimtext' }, `A second at or below ${r.settings.quiet_db} dB is silence, as is one more than ${r.settings.rel_db} dB under the talk's own level. Pauses up to ${r.settings.bridge} s do not end a talk, and a block under ${r.settings.min_block} s is not one. A talk may start up to ${Math.round(r.settings.look_before / 60)} minutes before its slot and run ${Math.round(r.settings.look_after / 60)} past it. ${r.holding_slides ? r.holding_slides + ' holding slide(s) are known: while one is in the slide box, it is not the talk.' : 'No holding slides are known: add them under Graphics, and set the slide box under Set-up, to keep break music out of a talk.'} When a talk is cut out, ${r.settings.handle} s are kept either side.`),
+  ];
+};
+
+// ------------------------------------------------------------------ recordings that ran all day
+PAGES.split = async () => {
+  const id = S.show.id, r = await get(`/api/shows/${id}/split`), st = r.settings;
+  const title = (sid) => (S.sessions.find((x) => x.id === sid) || {}).title || 'session ' + sid;
+  const atDay = (g, sec) => { if (!g.lead.start) return sodTime(sec); const t = g.lead.start.slice(11).split(':').map(Number); return sodTime(t[0] * 3600 + t[1] * 60 + t[2] + sec); };
+  const go = (g, make) => guard(async () => { await api('POST', `/api/assets/${g.lead.id}/split`, { make }); toast('Queued'); render(); })();
+  const setOne = (g, p) => formDialog('Edges of ' + title(p.session_id), [
+    { key: 'start', label: 'Starts at', placeholder: 'HH:MM:SS', help: 'Time of day. Empty: leave it as it is (' + atDay(g, p.start) + ', by ' + p.start_by + ').' },
+    { key: 'end', label: 'Ends at', placeholder: 'HH:MM:SS', help: 'Empty: leave it as it is (' + atDay(g, p.end) + ', by ' + p.end_by + ').' }], {},
+  (v) => api('PUT', `/api/assets/${g.lead.id}/split/piece`, { session_id: p.session_id, start: v.start, end: v.end }));
+  const settings = () => formDialog('Splitting all-day recordings', [
+    { key: 'look', label: 'Look at', type: 'select', options: [['slides', 'the slides recording'], ['programme', 'the programme'], ['camera', 'a camera']], help: 'Which of the recordings made together the picture is read from. The first one of that kind, or else the recording itself.' },
+    { key: 'hear', label: 'Listen to', type: 'select', options: [['programme', 'the programme'], ['audio', 'the sound recorder'], ['camera', 'a camera'], ['slides', 'the slides recording']] },
+    { key: 'box', label: 'Box looked at', placeholder: 'slides', help: 'A box of the set-up by its name (or camera / slides), where the background art or the slides are. Empty: the whole frame.' },
+    { key: 'quiet_db', label: 'Quiet at or under (dB)', type: 'number' }, { key: 'rel_db', label: 'or under the usual speech by (dB)', type: 'number' },
+    { key: 'min_gap', label: 'Shortest changeover (s)', type: 'number' }, { key: 'search', label: 'Look this far from the schedule (s)', type: 'number' },
+    { key: 'change', label: 'A new picture changes the box by', type: 'number', help: '0–255, the mean change of the box from one look to the next. A change of background art is 30 or more; a speaker moving is under 10.' },
+    { key: 'step', label: 'Seconds between looks', type: 'number' },
+    { key: 'ocr', label: 'Read the words on screen', type: 'check', help: r.tesseract ? 'With tesseract. Words of a session\'s title or speakers show that session is on, which keeps a changeover out of a talk still on screen.' : 'Needs tesseract, which is not installed: brew install tesseract.' },
+    { key: 'ocr_box', label: 'Box read', placeholder: 'slides', help: 'Where a title card, a lower third or the art with the session\'s name is. Empty: the whole frame.' },
+    { key: 'ocr_every', label: 'Read every (s)', type: 'number' }, { key: 'lang', label: 'Language (tesseract)', placeholder: 'eng' },
+    { key: 'handle', label: 'Kept either side (s)', type: 'number' }, { key: 'min_piece', label: 'Shortest piece (s)', type: 'number' },
+    { key: 'together_s', label: 'Made together: started within (s)', type: 'number' },
+    { key: 'folder', label: 'Pieces go to', help: 'Inside the show folder. {daynum} {date} {space} as elsewhere.' }],
+  { ...st, ocr: st.ocr ? 1 : 0 }, (v) => api('PUT', `/api/shows/${id}/finish`, { split: { ...v, ocr: !!v.ocr } }));
+  const group = (g) => {
+    const d = g.plan ? g.plan.detail : null, made = g.made || [];
+    const pieces = d ? d.pieces : g.sessions.map((sid) => ({ session_id: sid }));
+    const madeOf = (sid) => made.filter((m) => m.session_id === sid);
+    return h('div', { class: 'card' },
+      h('div', { class: 'row spread' },
+        h('div', {}, h('b', {}, g.lead.name), h('div', { class: 'sub' }, [spaceName(g.lead.space_id), g.lead.start ? g.lead.start.replace('T', ' ') : '', dur(g.lead.duration), g.members.length > 1 ? `cut with ${g.members.length - 1} recorded with it: ` + g.members.slice(1).map((m) => m.name).join(', ') : ''].filter(Boolean).join(' · '))),
+        h('div', { class: 'row' }, h('button', { onclick: () => go(g, false) }, d ? 'Find again' : 'Find the sessions'), d ? h('button', { class: 'primary', onclick: () => go(g, true) }, made.length ? 'Cut again' : 'Cut the pieces') : null)),
+      d ? h('div', { class: 'sub' }, ['listened to ' + (d.used.hear || 'nothing'), d.used.look ? `looked at ${d.used.look} (${d.used.box})` : 'no picture looked at', d.used.words_read != null ? d.used.words_read + ' readings of words' : '', `${d.gaps} changeover(s) in the sound or on screen, ${d.cuts} new picture(s)`].filter(Boolean).join(' · ')) : null,
+      h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Starts', 'Ends', 'Length', 'Found by', 'Pieces', 'Notes'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, pieces.map((p) => h('tr', d ? { class: 'click', onclick: () => setOne(g, p) } : {},
+          h('td', {}, h('b', {}, title(p.session_id))),
+          h('td', { class: 'mono' }, d ? atDay(g, p.start) : '—'), h('td', { class: 'mono' }, d ? atDay(g, p.end) : '—'),
+          h('td', { class: 'mono' }, d ? dur(p.end - p.start) : ''),
+          h('td', {}, d ? [badge(p.start_by, p.start_by === 'clock' || p.start_by === 'recording edge' ? 'warn' : p.start_by === 'hand' ? '' : 'good'), ' ', badge(p.end_by, p.end_by === 'clock' || p.end_by === 'recording edge' ? 'warn' : p.end_by === 'hand' ? '' : 'good')] : ''),
+          h('td', {}, madeOf(p.session_id).map((m) => badge(m.status === 'done' ? 'made' : 'failed', m.status === 'done' ? 'good' : 'bad'))),
+          h('td', { class: 'sub' }, (p.notes || []).join(' · ')))))));
+  };
+  return [
+    head('Split all-day recordings', 'A recorder left running all day (an ATEM Mini Extreme ISO writes one file for each input) holds many sessions. Wyvern finds where each one starts and ends from the clock and the schedule, from the sound (a changeover is a stretch in which no one talks), from the picture in a box (a holding slide up, the background art changing) and, if asked, from the words on screen. Every recording made with the one looked at is cut at the same times; the recordings themselves are never changed. Click a session to set an edge by hand: it is kept when the rest is found again.',
+      h('button', { onclick: settings }, 'Settings')),
+    r.groups.length ? r.groups.map(group) : h('div', { class: 'card dimtext' }, 'No recording runs across two sessions or more of its space. A recording needs a space, a start time and a length (inspect it) to be split.'),
   ];
 };
 

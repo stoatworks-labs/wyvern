@@ -40,6 +40,7 @@ mod resolve;
 mod rules;
 mod scheme;
 mod sort;
+mod split;
 mod soundfix;
 mod storage;
 mod sync;

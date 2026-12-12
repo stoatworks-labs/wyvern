@@ -312,6 +312,11 @@ pub fn marks(ctx: &Ctx, show: &Value) -> Result<Value> {
 /// The request that builds a session's timeline: where the project is, and the
 /// timeline. Where the session's editor's folder has been made the timeline is that
 /// folder's, so Resolve points at the same files the editor was given.
+/// Whether a timeline, as the link reads it, has anything on any of its tracks.
+fn has_clips(tl: &Value) -> bool {
+    ["video", "audio"].iter().any(|k| tl[k].as_array().is_some_and(|ts| ts.iter().any(|t| t["clips"].as_array().is_some_and(|c| !c.is_empty()))))
+}
+
 pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
     let opt = finish::section(show, "resolve");
     let tok = scheme::tokens(c, &json!({"show_id": show["id"], "session_id": session["id"], "space_id": session["space_id"], "file_name": "", "rel_path": ""}), show)?;
@@ -332,6 +337,10 @@ pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
         Some(t) => (t, "the editor's folder"),
         None => (timeline::for_session(c, show, session)?.to_json(), "the recordings where they are"),
     };
+    // as the editor's folders: a session nothing was recorded of is said, not sent as an empty timeline
+    if !has_clips(&tl) {
+        bail!("there is no recording for this session");
+    }
     let project = Some(fill("project")).filter(|p| !p.is_empty()).unwrap_or_else(|| s(show, "name"));
     let mut export = fill("export");
     if !export.is_empty() {
@@ -639,6 +648,21 @@ mod tests {
     /// The venue's network goes while a cloud project is open. Resolve gives no error: it saves nothing and writes
     /// half a project file. The link asks for the library before and after each step, so the send stops at the
     /// first step that ran without one and says so; and the next send asks nothing of a Resolve in that state.
+    /// A session nothing was recorded of (on the Example Show dry run, the last talk of a day after the room's
+    /// recorder had stopped) is not sent: Resolve built it as an empty timeline and called it built.
+    #[test]
+    fn a_timeline_with_nothing_on_it_is_not_sent() {
+        let full = crate::timeline::tests::sample().to_json();
+        assert!(has_clips(&full));
+        let mut empty = full.clone();
+        for k in ["video", "audio"] {
+            for t in empty[k].as_array_mut().unwrap() {
+                t["clips"] = json!([]);
+            }
+        }
+        assert!(!has_clips(&empty) && !has_clips(&json!({})));
+    }
+
     /// A project made in Resolve and not yet saved is open but not in the library's list (so the real Resolve 21.1
     /// was found on the Example Show dry run): it is the show's own, not somebody else's, and the session is built in it.
     #[test]

@@ -1,0 +1,890 @@
+//! What happens after the card. A cascade's first step can be fast local storage used as
+//! a cache: the card is copied there, proved, and can leave. Every other step goes on in
+//! the background from the cache, so the card is not held while a NAS or a cloud service
+//! catches up.
+//!
+//! - A later step on a filesystem (a NAS, a second drive) is an *onward* copy, one job a
+//!   recording, made from the cache and held to the hash taken when the card was read.
+//! - A step on an rclone remote (Box, Google Drive, Dropbox, OneDrive, Nextcloud, S3...)
+//!   is sent up by one *upload* job for the show and that step. It sends the recordings,
+//!   and what Wyvern has made from them, in an order the step chooses: everything, or the
+//!   proxies and whatever has no proxy first and the originals after, or the proxies and
+//!   whatever has no proxy only (as Blackmagic Cloud does). Each file is then listed on the
+//!   remote with the remote's own hash and compared with the same hash taken here of the
+//!   cache copy. Nothing on the remote is written over: what a newer file replaces is moved
+//!   aside to `.wyvern-replaced` beside the show's folder there.
+//! - Every hash taken of a recording, where and when, and whether it matched, is kept as
+//!   its chain of custody.
+//! - A cache step can be set to clear a recording once it is safe elsewhere: as many
+//!   copies on the other steps as the show's standard asks, every one checked by checksum
+//!   against the card's hash. Only then, and only when that is turned on, is the cached
+//!   file removed. *Bring back* copies it in again from a copy that is proved, and proves
+//!   it against the card's hash.
+
+use crate::db::{self, i, s};
+use crate::jobs::{self, Job};
+use crate::storage::{self, Root};
+use crate::Ctx;
+use anyhow::{anyhow, bail, Result};
+use axum::extract::{Path as P, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One link in a recording's chain of custody.
+#[allow(clippy::too_many_arguments)]
+pub fn log(c: &rusqlite::Connection, asset_id: i64, event: &str, step: Option<usize>, location_id: Option<i64>, path: &str, algo: &str, hash: &str, ok: bool, note: &str) -> Result<()> {
+    db::exec(
+        c,
+        "INSERT INTO custody (asset_id, at, event, step, location_id, path, algo, hash, ok, note) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        &[json!(asset_id), json!(db::now()), json!(event), json!(step), json!(location_id), json!(path), json!(algo), json!(hash), json!(ok as i64), json!(note)],
+    )?;
+    Ok(())
+}
+
+/// The custody link for a copy written to a filesystem step.
+pub(crate) fn log_copy(c: &rusqlite::Connection, asset_id: i64, step: usize, loc: &Value, path: &str, algo: &str, res: &Result<storage::Outcome>) -> Result<()> {
+    match res {
+        Ok(o) => {
+            let event = match o.method {
+                "checksum" => "copied, read back and matched",
+                "size" => "copied, checked by size",
+                _ => "copied, not checked",
+            };
+            log(c, asset_id, event, Some(step), i(loc, "id"), path, algo, o.hash.as_deref().unwrap_or(""), true, "")
+        }
+        Err(e) if e.to_string() == "cancelled" => Ok(()),
+        Err(e) => log(c, asset_id, "copy failed", Some(step), i(loc, "id"), path, algo, "", false, &e.to_string()),
+    }
+}
+
+/// A step's own settings, kept in the cascade beside its location.
+pub fn step_opt<'a>(step: &'a Value, key: &str) -> Option<&'a Value> {
+    step.get(key).filter(|v| !v.is_null())
+}
+
+fn flag(step: &Value, key: &str) -> bool {
+    step_opt(step, key).map(|v| v.as_bool().unwrap_or(v.as_i64().unwrap_or(0) != 0)).unwrap_or(false)
+}
+
+fn standard_of(c: &rusqlite::Connection, show: &Value) -> Result<Value> {
+    Ok(match i(show, "standard_id") {
+        Some(id) => db::one(c, "SELECT * FROM storage_standards WHERE id=?", &[json!(id)])?,
+        None => None,
+    }
+    .unwrap_or(json!({"verify": "checksum", "algo": "xxh64", "copies": 1})))
+}
+
+/// A copy to a later filesystem step, made from the cache (or the step before), and held
+/// to the hash taken when the card was read.
+pub fn onward(ctx: &Ctx, job: &Job) -> Result<()> {
+    let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
+    let n = job.ref_id.ok_or_else(|| anyhow!("no step"))? as usize;
+    let (asset, show, step, loc, standard, copies) = {
+        let c = ctx.db();
+        let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+        let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[a["show_id"].clone()], "show")?;
+        let steps = storage::cascade_steps(&c, &show)?;
+        let (step, loc) = steps.get(n).cloned().ok_or_else(|| anyhow!("the cascade has no step {}", n + 1))?;
+        let loc = loc.ok_or_else(|| anyhow!("step {}: storage location missing", n + 1))?;
+        let copies = db::q(&c, "SELECT * FROM asset_copies WHERE asset_id=? ORDER BY step", &[json!(asset_id)])?;
+        (a, show.clone(), step, loc, standard_of(&c, &show)?, copies)
+    };
+    let Root::Fs(root) = storage::root_of(&loc) else { bail!("step {} is not on a filesystem", n + 1) };
+    let (algo, verify) = (s(&standard, "algo"), s(&standard, "verify"));
+    // what it is made from: the step before if that is asked and there, else whichever proved copy is here, else the card
+    let proved = |c: &Value| ["verified", "copied"].contains(&s(c, "status").as_str()) && Path::new(&s(c, "path")).is_file();
+    let before = copies.iter().filter(|c| i(c, "step").unwrap_or(-1) < n as i64 && proved(c));
+    let src = if step["source"].as_str() == Some("media") && Path::new(&s(&asset, "source_path")).is_file() {
+        PathBuf::from(s(&asset, "source_path"))
+    } else if let Some(c) = before.clone().max_by_key(|c| i(c, "step")) {
+        PathBuf::from(s(c, "path"))
+    } else if Path::new(&s(&asset, "source_path")).is_file() {
+        PathBuf::from(s(&asset, "source_path"))
+    } else {
+        bail!("nothing to copy {} from: no proved copy is on this computer and the card is gone", s(&asset, "file_name"));
+    };
+    let dest = root.join(s(&show, "folder_name")).join(s(&asset, "dest_rel"));
+    if !root.is_dir() {
+        bail!("{} is not mounted", root.display());
+    }
+    let mut known = asset["hash"].as_str().filter(|_| s(&asset, "hash_algo") == algo).map(String::from);
+    let size = i(&asset, "size").unwrap_or(0).max(1) as u64;
+    let mut moved = 0u64;
+    let label = format!("{} → {}", s(&asset, "file_name"), s(&loc, "name"));
+    let mut last = std::time::Instant::now();
+    let mut tick = |b: u64| {
+        moved += b;
+        if last.elapsed().as_millis() > 400 {
+            last = std::time::Instant::now();
+            jobs::progress(ctx, job.id, moved as f64 / (size * 2) as f64, &label);
+        }
+    };
+    let res = storage::fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick);
+    let c = ctx.db();
+    let path = dest.to_string_lossy().to_string();
+    let (status, method, hash, err) = match &res {
+        Ok(o) => (o.status, Some(o.method), o.hash.clone(), None),
+        Err(e) => ("failed", None, None, Some(e.to_string())),
+    };
+    db::exec(
+        &c,
+        "INSERT INTO asset_copies (asset_id, step, location_id, path, rel, status, method, hash, error, at) VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(asset_id, step) DO UPDATE SET location_id=excluded.location_id, path=excluded.path, rel=excluded.rel,
+           status=excluded.status, method=excluded.method, hash=excluded.hash, error=excluded.error, at=excluded.at",
+        &[json!(asset_id), json!(n), loc["id"].clone(), json!(path), json!(s(&asset, "dest_rel")), json!(status), json!(method), json!(hash), json!(err), json!(db::now())],
+    )?;
+    log_copy(&c, asset_id, n, &loc, &path, &algo, &res)?;
+    res?;
+    clear_if_safe(&c, asset_id)?;
+    Ok(())
+}
+
+/// Whether a recording's cache copy may go, and if so it goes: the cache step must be set
+/// to clear, the standard must check by checksum, and the other steps must hold as many
+/// proved copies as the standard asks, each tied to the card's hash. What was decided is
+/// said either way.
+pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<String>> {
+    let asset = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[asset["show_id"].clone()], "show")?;
+    let steps = storage::cascade_steps(c, &show)?;
+    let Some(k) = steps.iter().position(|(st, loc)| flag(st, "cache") && flag(st, "clear") && loc.as_ref().map(|l| matches!(storage::root_of(l), Root::Fs(_))).unwrap_or(false)) else {
+        return Ok(None);
+    };
+    let standard = standard_of(c, &show)?;
+    if s(&standard, "verify") != "checksum" {
+        return Ok(Some("the cache is not cleared: the show's standard does not check copies by checksum".into()));
+    }
+    let card = s(&asset, "hash");
+    if card.is_empty() || s(&asset, "hash_algo") != s(&standard, "algo") {
+        return Ok(Some("the cache is not cleared: there is no hash from the card to hold the copies to".into()));
+    }
+    let copies = db::q(c, "SELECT * FROM asset_copies WHERE asset_id=? ORDER BY step", &[json!(asset_id)])?;
+    let Some(cached) = copies.iter().find(|r| i(r, "step") == Some(k as i64) && s(r, "status") == "verified") else { return Ok(None) };
+    // a copy counts if it was read back and matched the card's hash (a filesystem step), or
+    // the remote's own hash matched the same hash taken here of a copy that matched the card's
+    let mut good = Vec::new();
+    for r in copies.iter().filter(|r| i(r, "step") != Some(k as i64) && s(r, "status") == "verified") {
+        let method = s(r, "method");
+        let fs = method == "checksum" && s(r, "hash") == card && Path::new(&s(r, "path")).is_file();
+        let remote = method.starts_with("checksum:");
+        if fs || remote {
+            good.push(s(r, "path"));
+        }
+    }
+    let want = i(&standard, "copies").unwrap_or(1).max(1) as usize;
+    if good.len() < want {
+        return Ok(None);
+    }
+    let path = PathBuf::from(s(cached, "path"));
+    if path.is_file() {
+        std::fs::remove_file(&path).map_err(|e| anyhow!("the cache copy {} could not be cleared: {e}", path.display()))?;
+    }
+    db::exec(c, "UPDATE asset_copies SET status='cleared', at=? WHERE asset_id=? AND step=?", &[json!(db::now()), json!(asset_id), json!(k)])?;
+    let note = format!("safe on {} other step{}: {}", good.len(), if good.len() == 1 { "" } else { "s" }, good.join("; "));
+    log(c, asset_id, "cleared from the cache", Some(k), i(cached, "location_id"), &path.to_string_lossy(), &s(&asset, "hash_algo"), &card, true, &note)?;
+    Ok(Some(note))
+}
+
+/// Bring a recording cleared from the cache back into it, from a proved copy, and prove it
+/// against the card's hash.
+pub fn fetch(ctx: &Ctx, job: &Job) -> Result<()> {
+    let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
+    let (asset, copies) = {
+        let c = ctx.db();
+        (db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?,
+         db::q(&c, "SELECT * FROM asset_copies WHERE asset_id=? ORDER BY step", &[json!(asset_id)])?)
+    };
+    let cleared = copies.iter().find(|r| s(r, "status") == "cleared").ok_or_else(|| anyhow!("{} has not been cleared from the cache", s(&asset, "file_name")))?;
+    let dest = PathBuf::from(s(cleared, "path"));
+    let (algo, card) = (s(&asset, "hash_algo"), s(&asset, "hash"));
+    if card.is_empty() {
+        bail!("there is no hash from the card to prove the copy brought back against");
+    }
+    let dir = dest.parent().ok_or_else(|| anyhow!("bad place"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut tried = Vec::new();
+    for r in copies.iter().filter(|r| s(r, "status") == "verified") {
+        let from = s(r, "path");
+        let tmp = dir.join(format!(".{}.wyvern-part", dest.file_name().unwrap_or_default().to_string_lossy()));
+        let got = if Path::new(&from).is_file() {
+            std::fs::copy(&from, &tmp).map(|_| ()).map_err(|e| anyhow!("{e}"))
+        } else if from.contains(':') && !from.starts_with('/') {
+            storage::rclone(&["copyto", &from, &tmp.to_string_lossy()]).map(|_| ())
+        } else {
+            continue;
+        };
+        let hash = got.and_then(|_| storage::stream(ctx, job.id, &tmp, None, &algo, &mut |_| {}));
+        match hash {
+            Ok(h) if h == card => {
+                let _ = filetime::set_file_mtime(&tmp, filetime::FileTime::from_unix_time(i(&asset, "mtime").unwrap_or(0), 0));
+                std::fs::rename(&tmp, &dest)?;
+                let c = ctx.db();
+                db::exec(&c, "UPDATE asset_copies SET status='verified', method='checksum', hash=?, error=NULL, at=? WHERE asset_id=? AND step=?", &[json!(card), json!(db::now()), json!(asset_id), cleared["step"].clone()])?;
+                log(&c, asset_id, "brought back into the cache, matched the card", i(cleared, "step").map(|k| k as usize), i(cleared, "location_id"), &dest.to_string_lossy(), &algo, &card, true, &format!("from {from}"))?;
+                return Ok(());
+            }
+            Ok(h) => {
+                let _ = std::fs::remove_file(&tmp);
+                log(&ctx.db(), asset_id, "a copy did not match the card", i(r, "step").map(|k| k as usize), i(r, "location_id"), &from, &algo, &h, false, "not brought back from it")?;
+                tried.push(format!("{from}: does not match the card"));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                tried.push(format!("{from}: {e}"));
+            }
+        }
+    }
+    bail!("{} could not be brought back: {}", s(&asset, "file_name"), if tried.is_empty() { "there is no proved copy to bring it from".to_string() } else { tried.join("; ") })
+}
+
+/// One file to send up: where it is here, where it goes under the show's folder there.
+#[derive(Clone, Debug)]
+struct Item {
+    local: PathBuf,
+    rel: String,
+    size: u64,
+    mtime: i64,
+    asset: Option<Value>,
+    /// sent with the first pass: proxies, and whatever has no proxy
+    first: bool,
+}
+
+/// What a show's folder here holds that Wyvern made (sound, editor's folders, finished
+/// files, reports, proxies): everything that is not a recording's own copy, is not being
+/// written, and has not changed for a while.
+fn made_files(root: &Path, skip: &HashSet<String>, quiet: Duration) -> Vec<(PathBuf, String, u64, i64)> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    let now = std::time::SystemTime::now();
+    while let Some(dir) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.contains(".wyvern-part") || name.contains("wyvern-corrupt") || name.contains(".part.") {
+                continue;
+            }
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+            if md.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            if !md.is_file() {
+                continue;
+            }
+            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if skip.contains(&rel) {
+                continue;
+            }
+            let changed = md.modified().ok();
+            if changed.and_then(|t| now.duration_since(t).ok()).map(|age| age < quiet).unwrap_or(false) {
+                continue;
+            }
+            let mtime = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+            out.push((p, rel, md.len(), mtime));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// The hash a remote keeps, best first, that rclone can also take of a file here.
+const HASHES: &[&str] = &["sha1", "md5", "sha256", "quickxor", "dropbox", "crc32", "whirlpool", "hidrive", "mailru", "blake3", "xxh3", "xxh128"];
+
+/// Send up to a remote step what it lacks, in the step's order, then prove it there.
+pub fn upload(ctx: &Ctx, job: &Job) -> Result<()> {
+    let n = job.ref_id.ok_or_else(|| anyhow!("no step"))? as usize;
+    let out_label;
+    let res = (|| -> Result<Value> {
+        let (show, step, loc, root, items, held) = {
+            let c = ctx.db();
+            let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
+            let steps = storage::cascade_steps(&c, &show)?;
+            let (step, loc) = steps.get(n).cloned().ok_or_else(|| anyhow!("the cascade has no step {}", n + 1))?;
+            let loc = loc.ok_or_else(|| anyhow!("step {}: storage location missing", n + 1))?;
+            let Root::Rclone(remote) = storage::root_of(&loc) else { bail!("step {} is not an rclone remote", n + 1) };
+            let root = storage::work_root(&c, &show)?;
+            let (items, held) = plan(&c, &show, n, &step, &loc, root.as_deref())?;
+            (show, step, loc, (remote, root), items, held)
+        };
+        let (remote, work) = root;
+        let dest = format!("{remote}/{}", s(&show, "folder_name"));
+        let mode = step_opt(&step, "mode").and_then(|v| v.as_str()).unwrap_or("all").to_string();
+        let mut detail = json!({"location": s(&loc, "name"), "mode": mode, "dest": dest, "held": held, "passes": [], "sent": 0, "proved": 0, "by_size": 0, "failed": []});
+        if items.is_empty() {
+            return Ok(detail);
+        }
+        // room on the remote first, where it says
+        let total: u64 = items.iter().map(|x| x.size).sum();
+        if let Some(free) = storage::rclone(&["about", &format!("{remote}/"), "--json"]).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["free"].as_u64()) {
+            if let Some(words) = crate::push::too_big(total, free, &s(&loc, "name")) {
+                bail!("{words} Make room there, or send less to it.");
+            }
+        }
+        let stamp = db::now().replace([':', 'T'], "-");
+        let aside = format!("{remote}/.wyvern-replaced/{}/{stamp}", s(&show, "folder_name"));
+        let passes: Vec<Vec<Item>> = {
+            let (a, b): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|x| x.first);
+            [a, b].into_iter().filter(|p| !p.is_empty()).collect()
+        };
+        let total = total.max(1);
+        let mut sent_bytes = 0u64;
+        for (k, pass) in passes.iter().enumerate() {
+            detail["passes"].as_array_mut().unwrap().push(json!(pass.iter().map(|x| x.rel.clone()).collect::<Vec<_>>()));
+            let base = sent_bytes;
+            let words = if passes.len() > 1 && k == 0 { "proxies and what has no proxy" } else if passes.len() > 1 { "originals" } else { "files" };
+            let mut say = |b: u64| {
+                jobs::progress(ctx, job.id, (base + b) as f64 / total as f64, &format!("{} {words} → {}", pass.len(), s(&loc, "name")));
+                !ctx.cancelled(job.id)
+            };
+            send(pass, work.as_deref(), &dest, &aside, step_opt(&step, "bwlimit").and_then(|v| v.as_str()).unwrap_or(""), &mut say)?;
+            sent_bytes += pass.iter().map(|x| x.size).sum::<u64>();
+            detail["sent"] = json!(detail["sent"].as_u64().unwrap_or(0) + pass.len() as u64);
+            prove(ctx, &show, n, &loc, pass, &dest, &mut detail)?;
+        }
+        Ok(detail)
+    })();
+    {
+        let c = ctx.db();
+        let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
+        let loc_name = storage::cascade_steps(&c, &show)?.get(n).and_then(|(_, l)| l.clone()).map(|l| s(&l, "name")).unwrap_or_default();
+        out_label = format!("step {} {loc_name}", n + 1);
+        match &res {
+            Ok(d) => {
+                let failed = d["failed"].as_array().map(|a| a.len()).unwrap_or(0);
+                crate::finish::put_output(&c, job.show_id, None, None, "upload", &out_label, None, if failed > 0 { "failed" } else { "done" }, (failed > 0).then(|| format!("{failed} file(s) did not match on {loc_name}")).as_deref(), d.clone())?;
+            }
+            Err(e) => {
+                crate::finish::put_output(&c, job.show_id, None, None, "upload", &out_label, None, "failed", Some(&e.to_string()), json!({}))?;
+            }
+        }
+    }
+    res.map(|_| ())
+}
+
+/// What a remote step lacks, and what it is not sent.
+fn plan(c: &rusqlite::Connection, show: &Value, n: usize, step: &Value, loc: &Value, work: Option<&Path>) -> Result<(Vec<Item>, Vec<Value>)> {
+    let mode = step_opt(step, "mode").and_then(|v| v.as_str()).unwrap_or("all");
+    let quiet = Duration::from_secs_f64(step_opt(step, "quiet_s").and_then(|v| v.as_f64()).unwrap_or(120.0).max(0.0));
+    let assets = db::q(c, "SELECT * FROM assets WHERE show_id=? AND IFNULL(dest_rel,'')<>'' AND status IN ('copied','verified') ORDER BY id", &[show["id"].clone()])?;
+    // proxies made for editing, by the recording they are of
+    let proxies: HashMap<i64, String> = db::q(c, "SELECT t.asset_id, t.out_path FROM transcodes t JOIN transcode_presets p ON p.id=t.preset_id WHERE p.proxy=1 AND t.status='done' AND p.show_id=?", &[show["id"].clone()])?
+        .into_iter()
+        .filter(|r| Path::new(&s(r, "out_path")).is_file())
+        .filter_map(|r| Some((i(&r, "asset_id")?, s(&r, "out_path"))))
+        .collect();
+    let mut items = Vec::new();
+    let mut held = Vec::new();
+    let mut skip: HashSet<String> = HashSet::new();
+    for a in &assets {
+        let rel = s(a, "dest_rel");
+        skip.insert(rel.clone());
+        let id = i(a, "id").unwrap_or(0);
+        let here = db::one(c, "SELECT status FROM asset_copies WHERE asset_id=? AND step=?", &[json!(id), json!(n)])?;
+        if here.as_ref().map(|r| s(r, "status") == "verified").unwrap_or(false) {
+            continue;
+        }
+        let Some(local) = storage::readable(c, a)? else {
+            held.push(json!({"rel": rel, "why": "no copy of it can be read on this computer: bring it back first"}));
+            continue;
+        };
+        let original = s(a, "kind") == "video";
+        if original && mode == "proxies_only" {
+            held.push(json!({"rel": rel, "why": if proxies.contains_key(&id) { "an original: this step is sent proxies only" } else { "an original with no proxy yet: this step is sent proxies only" }}));
+            continue;
+        }
+        items.push(Item { local, rel, size: i(a, "size").unwrap_or(0) as u64, mtime: i(a, "mtime").unwrap_or(0), asset: Some(a.clone()), first: !original || mode == "all" });
+    }
+    if step_opt(step, "made").map(|v| v.as_bool() != Some(false)).unwrap_or(true) {
+        if let Some(root) = work {
+            // folders of clones of the recordings (the editor's folders, the one copy) and
+            // updates for drives: sending them would send the originals again
+            let mut apart: Vec<String> = Vec::new();
+            for (sec, key, or) in [("handoff", "folder", "07_HANDOFF"), ("backup", "folder", "08_BACKUP"), ("deliver", "updates", "09_UPDATES")] {
+                let v = s(&crate::finish::section(show, sec), key);
+                let v = if v.trim().is_empty() { or.to_string() } else { v };
+                if let Some(top) = v.split('/').find(|p| !p.is_empty() && !p.contains('{')) {
+                    apart.push(format!("{top}/"));
+                }
+            }
+            let sent: HashMap<String, (i64, i64)> = db::q(c, "SELECT rel, size, mtime FROM uploads WHERE show_id=? AND location_id=? AND status='verified'", &[show["id"].clone(), loc["id"].clone()])?
+                .into_iter()
+                .map(|r| (s(&r, "rel"), (i(&r, "size").unwrap_or(-1), i(&r, "mtime").unwrap_or(-1))))
+                .collect();
+            for (local, rel, size, mtime) in made_files(root, &skip, quiet) {
+                if apart.iter().any(|a| rel.starts_with(a.as_str())) || sent.get(&rel) == Some(&(size as i64, mtime)) {
+                    continue;
+                }
+                // made picture (a split piece, a render) weighs what an original does; a proxy does not
+                let picture = !rel.contains("/Proxy/") && matches!(rel.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref(), Some("mov" | "mp4" | "mxf" | "mkv" | "m4v" | "braw" | "r3d"));
+                if picture && mode == "proxies_only" {
+                    held.push(json!({"rel": rel, "why": "picture made here: this step is sent proxies only"}));
+                    continue;
+                }
+                items.push(Item { local, rel, size, mtime, asset: None, first: !picture || mode == "all" });
+            }
+        }
+    }
+    Ok((items, held))
+}
+
+/// Run rclone to send a pass: files under the show's folder here as one list, anything
+/// else one by one. What a file replaces there is moved aside, never written over.
+fn send(pass: &[Item], work: Option<&Path>, dest: &str, aside: &str, bwlimit: &str, say: &mut dyn FnMut(u64) -> bool) -> Result<()> {
+    let (under, apart): (Vec<&Item>, Vec<&Item>) = pass.iter().partition(|x| work.map(|w| x.local == w.join(&x.rel)).unwrap_or(false));
+    let mut common = vec!["--backup-dir".to_string(), aside.to_string(), "--use-json-log".into(), "--stats".into(), "1s".into(), "-v".into()];
+    if !bwlimit.trim().is_empty() {
+        common.extend(["--bwlimit".to_string(), bwlimit.trim().to_string()]);
+    }
+    if let (Some(w), false) = (work, under.is_empty()) {
+        let list = std::env::temp_dir().join(format!("wyvern-send-{}-{}.txt", std::process::id(), rand_tag()));
+        std::fs::write(&list, under.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>().join("\n"))?;
+        let mut args = vec!["copy".to_string(), w.to_string_lossy().to_string(), dest.to_string(), "--files-from-raw".into(), list.to_string_lossy().to_string()];
+        args.extend(common.clone());
+        let r = run_rclone(&args, say);
+        let _ = std::fs::remove_file(&list);
+        r?;
+    }
+    for x in apart {
+        let mut args = vec!["copyto".to_string(), x.local.to_string_lossy().to_string(), format!("{dest}/{}", x.rel)];
+        args.extend(common.clone());
+        run_rclone(&args, say)?;
+    }
+    Ok(())
+}
+
+fn rand_tag() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+/// rclone, saying how far it has got from its own figures as it goes, and stopped if asked.
+fn run_rclone(args: &[String], say: &mut dyn FnMut(u64) -> bool) -> Result<()> {
+    let mut child = crate::tool_cmd("rclone")?.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()?;
+    let err = child.stderr.take().ok_or_else(|| anyhow!("rclone gave no output"))?;
+    let mut last_error = String::new();
+    for line in BufReader::new(err).lines().map_while(Result::ok) {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Some(b) = v["stats"]["bytes"].as_u64() {
+                if !say(b) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("cancelled");
+                }
+            }
+            if s(&v, "level") == "error" {
+                last_error = s(&v, "msg");
+            }
+        } else if !line.trim().is_empty() {
+            last_error = line;
+        }
+    }
+    let st = child.wait()?;
+    if !st.success() {
+        bail!("rclone: {}", if last_error.is_empty() { "failed".to_string() } else { last_error });
+    }
+    Ok(())
+}
+
+/// List what was sent, with the remote's own hash, and compare each with the same hash
+/// taken here; a recording is first checked to be still the copy that matched the card.
+fn prove(ctx: &Ctx, show: &Value, n: usize, loc: &Value, pass: &[Item], dest: &str, detail: &mut Value) -> Result<()> {
+    let listed: Vec<Value> = {
+        let list = std::env::temp_dir().join(format!("wyvern-prove-{}-{}.txt", std::process::id(), rand_tag()));
+        std::fs::write(&list, pass.iter().map(|x| x.rel.as_str()).collect::<Vec<_>>().join("\n"))?;
+        let got = storage::rclone(&["lsjson", dest, "--files-from-raw", &list.to_string_lossy(), "--hash", "--files-only", "-R"]);
+        let _ = std::fs::remove_file(&list);
+        serde_json::from_str(&got?)?
+    };
+    let there: HashMap<String, &Value> = listed.iter().map(|v| (s(v, "Path"), v)).collect();
+    let kind = listed.iter().find_map(|v| v["Hashes"].as_object().and_then(|h| HASHES.iter().find(|t| h.get(**t).and_then(|x| x.as_str()).map(|x| !x.is_empty()).unwrap_or(false)))).map(|t| t.to_string());
+    for x in pass {
+        let item = there.get(&x.rel);
+        let size_ok = item.and_then(|v| v["Size"].as_u64()) == Some(x.size);
+        // the same hash, taken here
+        let mut words = String::new();
+        let (status, method, hash) = match (item, size_ok, &kind) {
+            (None, _, _) => ("failed", String::new(), String::new()),
+            (Some(_), false, _) => ("failed", String::new(), String::new()),
+            (Some(v), true, Some(t)) => {
+                let remote = v["Hashes"][t.as_str()].as_str().unwrap_or("").to_string();
+                // a recording's copy here is the one proved against the card, unless it has changed since
+                let changed = x.asset.as_ref().map(|a| std::fs::metadata(&x.local).map(|m| m.len() != i(a, "size").unwrap_or(-1) as u64).unwrap_or(true)).unwrap_or(false);
+                if changed {
+                    words = "the copy here is no longer the size the card was".into();
+                    ("failed", String::new(), String::new())
+                } else {
+                    let here = storage::rclone(&["hashsum", t, &x.local.to_string_lossy()]).map(|o| o.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+                    if !here.is_empty() && here.eq_ignore_ascii_case(&remote) {
+                        ("verified", format!("checksum:{t}"), format!("{t}:{remote}"))
+                    } else {
+                        words = format!("{t} there is not the {t} here");
+                        ("failed", String::new(), String::new())
+                    }
+                }
+            }
+            (Some(_), true, None) => ("copied", "size".to_string(), String::new()),
+        };
+        let at = format!("{dest}/{}", x.rel);
+        let c = ctx.db();
+        match status {
+            "verified" => detail["proved"] = json!(detail["proved"].as_u64().unwrap_or(0) + 1),
+            "copied" => detail["by_size"] = json!(detail["by_size"].as_u64().unwrap_or(0) + 1),
+            _ => detail["failed"].as_array_mut().unwrap().push(json!({"rel": x.rel, "why": if words.is_empty() { "not there at its size after sending".to_string() } else { words.clone() }})),
+        }
+        match &x.asset {
+            Some(a) => {
+                let id = i(a, "id").unwrap_or(0);
+                db::exec(
+                    &c,
+                    "INSERT INTO asset_copies (asset_id, step, location_id, path, rel, status, method, hash, error, at) VALUES (?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(asset_id, step) DO UPDATE SET location_id=excluded.location_id, path=excluded.path, rel=excluded.rel,
+                       status=excluded.status, method=excluded.method, hash=excluded.hash, error=excluded.error, at=excluded.at",
+                    &[json!(id), json!(n), loc["id"].clone(), json!(at), json!(x.rel), json!(status), json!(method), json!(hash), json!((status == "failed").then(|| words.clone())), json!(db::now())],
+                )?;
+                let (algo, h) = hash.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                let event = match status {
+                    "verified" => "sent up; the remote's hash matched the copy that matched the card",
+                    "copied" => "sent up; the remote keeps no hash, checked by size",
+                    _ => "sent up and did not match",
+                };
+                log(&c, id, event, Some(n), i(loc, "id"), &at, &algo, &h, status != "failed", &words)?;
+                if status == "verified" {
+                    clear_if_safe(&c, id)?;
+                }
+            }
+            None => {
+                db::exec(
+                    &c,
+                    "INSERT INTO uploads (show_id, location_id, rel, size, mtime, algo, hash, status, at) VALUES (?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(show_id, location_id, rel) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, algo=excluded.algo, hash=excluded.hash, status=excluded.status, at=excluded.at",
+                    &[show["id"].clone(), loc["id"].clone(), json!(x.rel), json!(x.size), json!(x.mtime), json!(hash.split(':').next().unwrap_or("")), json!(hash.split_once(':').map(|h| h.1).unwrap_or("")), json!(if status == "failed" { "failed" } else { "verified" }), json!(db::now())],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every few minutes, each show with a remote step is sent what it lacks: what Wyvern
+/// makes turns up there without anyone asking.
+pub fn start_sender(ctx: Arc<Ctx>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(300));
+        let _ = queue_all(&ctx.db());
+    });
+}
+
+/// An upload queued for every remote step of every show that has one.
+pub fn queue_all(c: &rusqlite::Connection) -> Result<usize> {
+    let mut n = 0;
+    for show in db::q(c, "SELECT * FROM shows WHERE cascade_id IS NOT NULL", &[])? {
+        for (k, (_, loc)) in storage::cascade_steps(c, &show)?.iter().enumerate() {
+            if let Some(l) = loc.as_ref().filter(|l| i(l, "enabled") != Some(0) && matches!(storage::root_of(l), Root::Rclone(_))) {
+                jobs::enqueue(c, "upload", i(&show, "id").unwrap_or(0), None, None, Some(k as i64), &format!("send up to {}", s(l, "name")))?;
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+use crate::api::{R, S};
+
+pub fn routes() -> Router<Arc<Ctx>> {
+    Router::new()
+        .route("/api/assets/{id}/custody", get(custody))
+        .route("/api/assets/{id}/fetch", post(fetch_queue))
+        .route("/api/shows/{id}/uploads", get(uploads).post(uploads_queue))
+}
+
+async fn custody(State(c): S, P(id): P<i64>) -> R {
+    let conn = c.db();
+    let rows = db::q(&conn, "SELECT k.*, l.name AS location FROM custody k LEFT JOIN storage_locations l ON l.id=k.location_id WHERE k.asset_id=? ORDER BY k.id", &[json!(id)])?;
+    let copies = db::q(&conn, "SELECT k.*, l.name AS location FROM asset_copies k LEFT JOIN storage_locations l ON l.id=k.location_id WHERE k.asset_id=? ORDER BY k.step", &[json!(id)])?;
+    Ok(Json(json!({"chain": rows, "copies": copies})))
+}
+
+async fn fetch_queue(State(c): S, P(id): P<i64>) -> R {
+    let conn = c.db();
+    let a = db::must(&conn, "SELECT * FROM assets WHERE id=?", &[json!(id)], "recording")?;
+    let job = jobs::enqueue(&conn, "fetch", i(&a, "show_id").unwrap_or(0), Some(id), None, None, &format!("bring {} back into the cache", s(&a, "file_name")))?;
+    Ok(Json(json!({"job": job})))
+}
+
+/// Each remote step of the show: what it has of the recordings, what was last sent, and
+/// whether a send is under way.
+async fn uploads(State(c): S, P(id): P<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let mut out = Vec::new();
+    for (k, (step, loc)) in storage::cascade_steps(&conn, &show)?.iter().enumerate() {
+        let Some(loc) = loc else { continue };
+        let remote = matches!(storage::root_of(loc), Root::Rclone(_));
+        let counts = db::one(&conn, "SELECT COUNT(*) n, COALESCE(SUM(k.status='verified'),0) proved, COALESCE(SUM(k.status='copied'),0) by_size, COALESCE(SUM(k.status='failed'),0) failed, COALESCE(SUM(k.status='waiting'),0) waiting, COALESCE(SUM(k.status='cleared'),0) cleared FROM asset_copies k JOIN assets a ON a.id=k.asset_id WHERE a.show_id=? AND k.step=?", &[json!(id), json!(k)])?;
+        let made = db::one(&conn, "SELECT COUNT(*) n, COALESCE(SUM(size),0) bytes FROM uploads WHERE show_id=? AND location_id=? AND status='verified'", &[json!(id), loc["id"].clone()])?;
+        let last = db::one(&conn, "SELECT status, error, detail, at FROM outputs WHERE show_id=? AND kind='upload' AND label LIKE ? ORDER BY id DESC", &[json!(id), json!(format!("step {} %", k + 1))])?;
+        let running = db::one(&conn, "SELECT id, status, progress, message FROM jobs WHERE show_id=? AND kind IN ('upload','onward') AND ref_id=? AND status IN ('queued','running') ORDER BY status DESC LIMIT 1", &[json!(id), json!(k)])?;
+        out.push(json!({"step": k, "location": loc, "remote": remote, "options": step, "recordings": counts, "made": made, "last": last, "job": running}));
+    }
+    Ok(Json(json!({"steps": out})))
+}
+
+async fn uploads_queue(State(c): S, P(id): P<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let mut n = 0;
+    for (k, (_, loc)) in storage::cascade_steps(&conn, &show)?.iter().enumerate() {
+        if let Some(l) = loc.as_ref().filter(|l| matches!(storage::root_of(l), Root::Rclone(_))) {
+            jobs::enqueue(&conn, "upload", id, None, None, Some(k as i64), &format!("send up to {}", s(l, "name")))?;
+            n += 1;
+        }
+    }
+    Ok(Json(json!({"queued": n})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// rclone here reads a config of its own, empty: tests only ever use `:local:` remotes.
+    fn own_rclone(dir: &Path) {
+        let cfg = dir.join("rclone.conf");
+        std::fs::write(&cfg, "").unwrap();
+        std::env::set_var("RCLONE_CONFIG", &cfg);
+    }
+
+    struct Set {
+        dir: PathBuf,
+        ctx: Arc<Ctx>,
+        cache: PathBuf,
+        nas: PathBuf,
+        cloud: PathBuf,
+    }
+
+    /// A show whose cascade is a cache here, a NAS, and a cloud service; two copies besides
+    /// the cache, checked by checksum. One camera recording, one sound recording.
+    fn set(name: &str, mode: &str, clear: bool, verify: &str) -> Set {
+        let dir = std::env::temp_dir().join(format!("wyvern-offshoot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        own_rclone(&dir.join("cfg").tap_mk());
+        let (card, cache, nas, cloud) = (dir.join("card"), dir.join("cache"), dir.join("nas"), dir.join("cloud"));
+        for d in [&card, &cache, &nas, &cloud] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(card.join("CAM_0001.mp4"), vec![3u8; 2 << 20]).unwrap();
+        std::fs::write(card.join("DESK_0001.wav"), vec![5u8; 1 << 20]).unwrap();
+        let conn = db::open(&dir.join("t.db")).unwrap();
+        conn.execute("INSERT INTO storage_locations (id, name, kind, path, enabled) VALUES (1, 'Fast SSD', 'local', ?, 1)", [cache.to_string_lossy()]).unwrap();
+        conn.execute("INSERT INTO storage_locations (id, name, kind, path, enabled) VALUES (2, 'NAS', 'nas', ?, 1)", [nas.to_string_lossy()]).unwrap();
+        conn.execute("INSERT INTO storage_locations (id, name, kind, path, enabled) VALUES (3, 'Drive', 'cloud', ?, 1)", [format!(":local:{}", cloud.display())]).unwrap();
+        let steps = json!([
+            {"location_id": 1, "cache": true, "clear": clear},
+            {"location_id": 2, "source": "previous"},
+            {"location_id": 3, "mode": mode, "quiet_s": 0}
+        ]);
+        conn.execute("INSERT INTO cascades (id, name, steps) VALUES (1, 'Cache, NAS, cloud', ?)", [steps.to_string()]).unwrap();
+        conn.execute("INSERT INTO storage_standards (id, name, copies, verify, algo) VALUES (9, 'Two besides', 2, ?, 'xxh64')", [verify]).unwrap();
+        conn.execute("INSERT INTO shows (id, name, folder_name, cascade_id, standard_id, auto_inspect) VALUES (1, 'S', 'show', 1, 9, 0)", []).unwrap();
+        for (id, f, kind, size) in [(1, "CAM_0001.mp4", "video", 2i64 << 20), (2, "DESK_0001.wav", "audio", 1 << 20)] {
+            conn.execute(
+                "INSERT INTO assets (id, show_id, source_path, rel_path, file_name, size, mtime, kind, status, dest_rel, created_at) VALUES (?, 1, ?, ?, ?, ?, 1765000000, ?, 'scanned', ?, '')",
+                rusqlite::params![id, card.join(f).to_string_lossy(), f, f, size, kind, format!("01_INGEST/Day1/RoomA/{f}")],
+            )
+            .unwrap();
+        }
+        let ctx = Arc::new(Ctx { db: Mutex::new(conn), data_dir: dir.clone(), cancels: Mutex::new(Default::default()) });
+        Set { dir, ctx, cache, nas, cloud }
+    }
+
+    trait Mk {
+        fn tap_mk(self) -> Self;
+    }
+    impl Mk for PathBuf {
+        fn tap_mk(self) -> Self {
+            std::fs::create_dir_all(&self).unwrap();
+            self
+        }
+    }
+
+    fn run(x: &Set, kind: &str, asset: Option<i64>, step: Option<i64>) -> Result<()> {
+        let id = jobs::enqueue(&x.ctx.db(), kind, 1, asset, None, step, kind).unwrap();
+        x.ctx.db().execute("UPDATE jobs SET status='running' WHERE id=?", [id]).unwrap();
+        let job = Job { id, kind: kind.into(), show_id: 1, asset_id: asset, offload_id: None, ref_id: step };
+        let r = match kind {
+            "copy" => storage::copy_asset(&x.ctx, &job),
+            "onward" => onward(&x.ctx, &job),
+            "upload" => upload(&x.ctx, &job),
+            "fetch" => fetch(&x.ctx, &job),
+            _ => unreachable!(),
+        };
+        x.ctx.db().execute("UPDATE jobs SET status='done' WHERE id=?", [id]).unwrap();
+        r
+    }
+
+    fn copy(x: &Set, asset: i64, step: i64) -> Value {
+        db::must(&x.ctx.db(), "SELECT * FROM asset_copies WHERE asset_id=? AND step=?", &[json!(asset), json!(step)], "copy").unwrap()
+    }
+
+    fn chain(x: &Set, asset: i64) -> Vec<String> {
+        db::q(&x.ctx.db(), "SELECT event FROM custody WHERE asset_id=? ORDER BY id", &[json!(asset)]).unwrap().iter().map(|r| s(r, "event")).collect()
+    }
+
+    /// A proxy of the camera recording, made where the proxy preset puts it.
+    fn proxy(x: &Set) -> PathBuf {
+        let c = x.ctx.db();
+        c.execute("INSERT INTO transcode_presets (id, show_id, name, args, ext, folder_template, name_template, proxy) VALUES (5, 1, 'Proxy', '', 'mov', '{filed}/Proxy', '{stem}', 1)", []).unwrap();
+        let a = db::must(&c, "SELECT * FROM assets WHERE id=1", &[], "recording").unwrap();
+        let show = db::must(&c, "SELECT * FROM shows WHERE id=1", &[], "show").unwrap();
+        let preset = db::must(&c, "SELECT * FROM transcode_presets WHERE id=5", &[], "preset").unwrap();
+        let rel = crate::scheme::transcode_rel(&c, &a, &show, &preset).unwrap();
+        assert_eq!(rel, "01_INGEST/Day1/RoomA/Proxy/CAM_0001.mov", "a proxy goes in a Proxy folder beside its recording");
+        let p = x.cache.join("show").join(&rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![9u8; 64 << 10]).unwrap();
+        c.execute("INSERT INTO transcodes (asset_id, preset_id, status, out_path) VALUES (1, 5, 'done', ?)", [p.to_string_lossy()]).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_card_goes_to_the_cache_and_the_rest_follows_from_it() {
+        let x = set("cascade", "proxies_first", true, "checksum");
+        run(&x, "copy", Some(1), None).unwrap();
+        run(&x, "copy", Some(2), None).unwrap();
+        // the card job wrote only the cache, proved; the NAS and the cloud wait their turn
+        assert_eq!(s(&copy(&x, 1, 0), "status"), "verified");
+        assert_eq!(s(&copy(&x, 1, 1), "status"), "waiting");
+        assert_eq!(s(&copy(&x, 1, 2), "status"), "waiting");
+        assert!(!x.nas.join("show").exists(), "the NAS is not written while the card is read");
+        let queued: Vec<String> = db::q(&x.ctx.db(), "SELECT kind FROM jobs WHERE status='queued' ORDER BY id", &[]).unwrap().iter().map(|r| s(r, "kind")).collect();
+        assert_eq!(queued, ["onward", "upload", "onward"], "one onward copy a recording, one upload for the step");
+
+        // the onward copy is made from the cache and held to the card's hash
+        std::fs::remove_dir_all(x.dir.join("card")).unwrap();
+        run(&x, "onward", Some(1), Some(1)).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        let card = s(&db::must(&x.ctx.db(), "SELECT hash FROM assets WHERE id=1", &[], "a").unwrap(), "hash");
+        assert_eq!(s(&copy(&x, 1, 1), "hash"), card);
+        assert_eq!(s(&copy(&x, 1, 1), "method"), "checksum");
+        // one copy besides the cache is not two: the cache stays
+        assert_eq!(s(&copy(&x, 1, 0), "status"), "verified");
+        assert!(x.cache.join("show/01_INGEST/Day1/RoomA/CAM_0001.mp4").is_file());
+
+        // proxies and what has no proxy go up first, the camera original after
+        let px = proxy(&x);
+        std::fs::write(x.cache.join("show/report.pdf"), b"a report").unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        let out = db::must(&x.ctx.db(), "SELECT * FROM outputs WHERE kind='upload'", &[], "output").unwrap();
+        let passes = out["detail"]["passes"].clone();
+        let first: Vec<&str> = passes[0].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(first.contains(&"01_INGEST/Day1/RoomA/DESK_0001.wav") && first.contains(&"01_INGEST/Day1/RoomA/Proxy/CAM_0001.mov") && first.contains(&"report.pdf"), "{passes}");
+        assert_eq!(passes[1], json!(["01_INGEST/Day1/RoomA/CAM_0001.mp4"]), "{passes}");
+        assert!(x.cloud.join("show/01_INGEST/Day1/RoomA/Proxy/CAM_0001.mov").is_file());
+        assert_eq!(std::fs::read(x.cloud.join("show/01_INGEST/Day1/RoomA/CAM_0001.mp4")).unwrap().len(), 2 << 20);
+        assert_eq!(s(&copy(&x, 1, 2), "method"), "checksum:sha1", "proved by the remote's own hash");
+
+        // two proved copies besides the cache: now, and only now, the cache copy goes
+        assert_eq!(s(&copy(&x, 1, 0), "status"), "cleared");
+        assert!(!x.cache.join("show/01_INGEST/Day1/RoomA/CAM_0001.mp4").exists());
+        assert!(px.is_file(), "what Wyvern made stays in the cache");
+        let c1 = chain(&x, 1);
+        assert_eq!(c1.first().map(String::as_str), Some("read from the card"), "{c1:?}");
+        assert!(c1.iter().any(|e| e == "cleared from the cache"), "{c1:?}");
+        assert_eq!(c1.last().map(String::as_str), Some("cleared from the cache"), "{c1:?}");
+
+        // and it can be brought back, proved against the card
+        run(&x, "fetch", Some(1), None).unwrap();
+        assert_eq!(s(&copy(&x, 1, 0), "status"), "verified");
+        assert_eq!(std::fs::read(x.cache.join("show/01_INGEST/Day1/RoomA/CAM_0001.mp4")).unwrap(), vec![3u8; 2 << 20]);
+        assert_eq!(chain(&x, 1).last().map(String::as_str), Some("brought back into the cache, matched the card"));
+
+        // a second send sends nothing it has already proved
+        run(&x, "upload", None, Some(2)).unwrap();
+        let out = db::must(&x.ctx.db(), "SELECT * FROM outputs WHERE kind='upload'", &[], "output").unwrap();
+        assert_eq!(out["detail"]["sent"], json!(0), "{out}");
+    }
+
+    #[test]
+    fn proxies_only_leaves_the_originals_here() {
+        let x = set("proxies", "proxies_only", false, "checksum");
+        run(&x, "copy", Some(1), None).unwrap();
+        run(&x, "copy", Some(2), None).unwrap();
+        proxy(&x);
+        run(&x, "upload", None, Some(2)).unwrap();
+        assert!(x.cloud.join("show/01_INGEST/Day1/RoomA/Proxy/CAM_0001.mov").is_file());
+        assert!(x.cloud.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").is_file(), "sound has no proxy: it goes as it is");
+        assert!(!x.cloud.join("show/01_INGEST/Day1/RoomA/CAM_0001.mp4").exists());
+        let out = db::must(&x.ctx.db(), "SELECT * FROM outputs WHERE kind='upload'", &[], "output").unwrap();
+        assert_eq!(out["detail"]["held"][0]["rel"], json!("01_INGEST/Day1/RoomA/CAM_0001.mp4"), "{out}");
+        // not set to clear: nothing leaves the cache however many copies there are
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "verified");
+    }
+
+    #[test]
+    fn clones_of_the_recordings_are_not_sent_again() {
+        let x = set("clones", "proxies_first", false, "checksum");
+        for f in ["07_HANDOFF/Day1/RoomA/CAM_0001.mp4", "08_BACKUP/CAM_0001.mp4", "09_UPDATES/Drive/u.zip", "05_EDIT/Split/piece.mp4", "05_EDIT/sound.wav"] {
+            let p = x.cache.join("show").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f.as_bytes()).unwrap();
+        }
+        run(&x, "upload", None, Some(2)).unwrap();
+        let out = db::must(&x.ctx.db(), "SELECT * FROM outputs WHERE kind='upload'", &[], "output").unwrap();
+        assert_eq!(out["detail"]["passes"], json!([["05_EDIT/sound.wav"], ["05_EDIT/Split/piece.mp4"]]), "{out}");
+    }
+
+    #[test]
+    fn nothing_on_the_remote_is_written_over() {
+        let x = set("over", "all", false, "checksum");
+        let made = x.cache.join("show/notes.txt");
+        std::fs::create_dir_all(made.parent().unwrap()).unwrap();
+        std::fs::write(&made, b"first").unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        std::fs::write(&made, b"second, longer").unwrap();
+        filetime::set_file_mtime(&made, filetime::FileTime::from_unix_time(1765000999, 0)).unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        assert_eq!(std::fs::read(x.cloud.join("show/notes.txt")).unwrap(), b"second, longer");
+        let aside: Vec<_> = walk(&x.cloud.join(".wyvern-replaced"));
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read(&aside[0]).unwrap(), b"first");
+    }
+
+    #[test]
+    fn the_cache_is_not_cleared_unless_copies_are_checked_by_checksum() {
+        let x = set("size", "all", true, "size");
+        run(&x, "copy", Some(2), None).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        let said = clear_if_safe(&x.ctx.db(), 2).unwrap().unwrap_or_default();
+        assert!(said.contains("does not check copies by checksum"), "{said}");
+        assert!(x.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").is_file());
+    }
+
+    #[test]
+    fn the_steps_say_how_far_each_has_got() {
+        let x = set("status", "all", false, "checksum");
+        run(&x, "copy", Some(2), None).unwrap();
+        let r = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(uploads(State(x.ctx.clone()), P(1))).map_err(|_| "the route failed").unwrap();
+        assert_eq!(r.0["steps"][2]["recordings"]["waiting"], json!(1), "{}", r.0);
+        assert_eq!(r.0["steps"][0]["recordings"]["proved"], json!(1), "{}", r.0);
+    }
+
+    fn walk(d: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                out.extend(walk(&e.path()));
+            } else {
+                out.push(e.path());
+            }
+        }
+        out
+    }
+}

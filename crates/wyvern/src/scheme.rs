@@ -22,6 +22,7 @@ pub const TOKENS: &[(&str, &str)] = &[
     ("rec_start", "recording start, HHMMSS"),
     ("original", "original file name with extension"),
     ("stem", "original file name without extension"),
+    ("filed", "the folder the recording is filed in (for what goes beside it, such as a Proxy folder)"),
     ("ext", "extension with its dot"),
     ("source", "offload label (card or recorder name)"),
     ("relpath", "folder the file sat in on the source"),
@@ -238,6 +239,8 @@ pub fn made_from(c: &Connection, asset: &Value, show: &Value) -> Result<HashMap<
     if let Some(d) = asset.get("dest_rel").and_then(|d| d.as_str()).filter(|d| !d.is_empty()) {
         let file = d.rsplit('/').next().unwrap_or(d);
         tok.insert("stem".into(), split_ext(file).0);
+        // the folder it is filed in: where something that goes beside it (a proxy) is put
+        tok.insert("filed".into(), d.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default());
     }
     Ok(tok)
 }

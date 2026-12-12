@@ -44,7 +44,7 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 12] = [
+    let pools: [(&'static [&'static str], usize); 14] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -54,6 +54,10 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         (&["render"], 1),
         // Folders for the editor and the one copy of everything: clones and short patch clips.
         (&["handoff", "backup", "backup_add", "backup_verify"], 1),
+        // After the card: copies on from the cache to a NAS or a second drive, and bringing back what was cleared.
+        (&["onward", "fetch"], 2),
+        // Sending up to cloud services: one at a time a remote, in the background.
+        (&["upload"], 2),
         // Copies out to drives: drives side by side, and one writer to a drive (a second waits its turn).
         (&["push"], 4),
         // An update for a drive that has left: one at a time, it reads what the copies read.
@@ -121,6 +125,9 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "backup_add" => onecopy::add(&ctx, &job),
             "backup_verify" => onecopy::check(&ctx, &job),
             "push" => push::run(&ctx, &job),
+            "onward" => crate::offshoot::onward(&ctx, &job),
+            "fetch" => crate::offshoot::fetch(&ctx, &job),
+            "upload" => crate::offshoot::upload(&ctx, &job),
             "update" => crate::held::run(&ctx, &job),
             "report" => crate::report::run(&ctx, &job),
             "resolve" => resolve::run(&ctx, &job),

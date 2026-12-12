@@ -84,7 +84,7 @@ pub const TABLES: &[Table] = &[
         name: "transcode_presets",
         cols: &[
             "show_id", "name", "type_ids", "args", "ext", "folder_template", "name_template",
-            "auto", "enabled", "colour",
+            "auto", "enabled", "colour", "proxy",
         ],
         by_show: true,
         order: "id",
@@ -375,6 +375,26 @@ ALTER TABLE assets ADD COLUMN replaced_by INTEGER;
 /// speakers as they were when it was filed): a slot's artwork is the other speaker's
 /// after a swap. Pieces already filed are taken to be for the session as it is now,
 /// or as the schedule had it if they were read before it changed on the day.
+/// Version 14: a chain of custody for every recording (each hash taken of it, where
+/// and when, from the card to the last copy), what has been sent up to each remote
+/// location, and presets that make proxies for editing.
+const SCHEMA_14: &str = r#"
+CREATE TABLE custody (
+  id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  at TEXT NOT NULL, event TEXT NOT NULL, step INTEGER, location_id INTEGER, path TEXT,
+  algo TEXT, hash TEXT, ok INTEGER NOT NULL DEFAULT 1, note TEXT DEFAULT '');
+CREATE INDEX custody_asset ON custody(asset_id);
+CREATE TABLE uploads (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  location_id INTEGER NOT NULL, rel TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+  algo TEXT, hash TEXT, status TEXT NOT NULL, at TEXT NOT NULL,
+  UNIQUE(show_id, location_id, rel));
+ALTER TABLE transcode_presets ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0;
+INSERT INTO transcode_presets (show_id, name, args, ext, folder_template, name_template, proxy)
+SELECT s.id, 'Proxy for editing (ProRes Proxy, half size)', '-vf scale=trunc(iw/4)*2:trunc(ih/4)*2 -c:v prores_ks -profile:v 0 -c:a pcm_s16le', 'mov', '{filed}/Proxy', '{stem}', 1
+FROM shows s;
+"#;
+
 const SCHEMA_13: &str = r#"
 ALTER TABLE spaces ADD COLUMN camera_mask TEXT DEFAULT '';
 ALTER TABLE jobs ADD COLUMN said_at TEXT;
@@ -445,6 +465,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 13 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_13} PRAGMA user_version=13; COMMIT;"))?;
+    }
+    if v < 14 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_14} PRAGMA user_version=14; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;
@@ -619,6 +642,13 @@ pub fn seed_show(c: &Connection, show_id: i64) -> Result<()> {
             &[json!(show_id), json!(name), json!(args), json!(ext), json!(tfolder), json!("{stem}")],
         )?;
     }
+    // A proxy goes in a Proxy folder beside the recording it is of, under the same name:
+    // where DaVinci Resolve looks for one, and what a remote editor is sent first.
+    exec(
+        c,
+        "INSERT INTO transcode_presets (show_id, name, args, ext, folder_template, name_template, proxy) VALUES (?,?,?,?,?,?,1)",
+        &[json!(show_id), json!("Proxy for editing (ProRes Proxy, half size)"), json!("-vf scale=trunc(iw/4)*2:trunc(ih/4)*2 -c:v prores_ks -profile:v 0 -c:a pcm_s16le"), json!("mov"), json!("{filed}/Proxy"), json!("{stem}")],
+    )?;
     // Log camera recordings to a finished Rec.709 picture; recordings that already are
     // one pass through it untouched.
     exec(

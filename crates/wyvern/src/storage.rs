@@ -133,7 +133,7 @@ pub fn same_blocks(a: &Path, b: &Path) -> Option<bool> {
 }
 
 /// Read `src` once, hashing it, and write it to `dst` if given.
-fn stream(ctx: &Ctx, job: i64, src: &Path, dst: Option<&Path>, algo: &str, tick: &mut dyn FnMut(u64)) -> Result<String> {
+pub(crate) fn stream(ctx: &Ctx, job: i64, src: &Path, dst: Option<&Path>, algo: &str, tick: &mut dyn FnMut(u64)) -> Result<String> {
     let mut f = File::open(src).map_err(|e| anyhow!("cannot read {}: {e}", src.display()))?;
     // from the disk, not from memory: this is how a copy is proved
     uncached(&f);
@@ -167,14 +167,14 @@ fn stream(ctx: &Ctx, job: i64, src: &Path, dst: Option<&Path>, algo: &str, tick:
     Ok(h.hex())
 }
 
-struct Outcome {
-    status: &'static str,
-    method: &'static str,
-    hash: Option<String>,
+pub(crate) struct Outcome {
+    pub status: &'static str,
+    pub method: &'static str,
+    pub hash: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fs_copy(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, verify: &str, known: &mut Option<String>, mtime: i64, tick: &mut dyn FnMut(u64)) -> Result<Outcome> {
+pub(crate) fn fs_copy(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, verify: &str, known: &mut Option<String>, mtime: i64, tick: &mut dyn FnMut(u64)) -> Result<Outcome> {
     let size = std::fs::metadata(src)?.len();
     let done = |method: &'static str, hash: Option<String>| Outcome {
         status: if method == "none" { "copied" } else { "verified" },
@@ -238,7 +238,7 @@ fn fs_copy(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, verify: &st
     }
 }
 
-fn rclone(args: &[&str]) -> Result<String> {
+pub(crate) fn rclone(args: &[&str]) -> Result<String> {
     let out = crate::tool_cmd("rclone")?.args(args).output()?;
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr);
@@ -359,6 +359,10 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
     let mut known = asset["hash"].as_str().filter(|_| s(&asset, "hash_algo") == algo).map(String::from);
     let mut prev: Option<PathBuf> = None;
     let mut problems = Vec::new();
+    // the hash taken when the card was first read: every copy after is held to it
+    let first_read = known.is_none();
+    // steps that go on without the card: a later copy made from the cache, and anything sent up to a remote
+    let mut later: Vec<(usize, &'static str, Value)> = Vec::new();
 
     for (n, (step, loc)) in steps.iter().enumerate() {
         let n1 = n + 1;
@@ -366,6 +370,12 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
             problems.push(format!("step {n1}: storage location missing or disabled"));
             continue;
         };
+        // after a cache step, everything else is copied on from the cache once the card is safe there
+        let cached = steps.first().map(|(st, _)| st["cache"].as_bool() == Some(true)).unwrap_or(false);
+        if (n > 0 && matches!(root_of(loc), Root::Rclone(_))) || (n > 0 && (cached || step["background"].as_bool() == Some(true))) {
+            later.push((n, if matches!(root_of(loc), Root::Rclone(_)) { "upload" } else { "onward" }, loc.clone()));
+            continue;
+        }
         let name = s(loc, "name");
         let from_prev = n > 0 && step["source"].as_str() != Some("media");
         let src = match (&prev, from_prev) {
@@ -406,6 +416,7 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
                 }
                 (dest.to_string_lossy().to_string(), res)
             }
+            // a remote as the first step: straight from the card, as there is nowhere here to send it from
             Root::Rclone(remote) => {
                 let dest = format!("{remote}/{}/{rel}", s(&show, "folder_name"));
                 tick(0);
@@ -427,7 +438,11 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
         )?;
         if let Some(h) = &known {
             db::exec(&c, "UPDATE assets SET hash=?, hash_algo=? WHERE id=?", &[json!(h), json!(algo), json!(asset_id)])?;
+            if first_read && n == 0 && src == media {
+                crate::offshoot::log(&c, asset_id, "read from the card", None, None, &media.to_string_lossy(), &algo, h, true, "")?;
+            }
         }
+        crate::offshoot::log_copy(&c, asset_id, n, loc, &path, &algo, &res)?;
         if let Err(e) = res {
             if e.to_string() == "cancelled" {
                 db::exec(&c, "UPDATE assets SET status='scanned' WHERE id=?", &[json!(asset_id)])?;
@@ -441,6 +456,16 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
     }
     let c = ctx.db();
     db::exec(&c, "UPDATE assets SET status='copied', error=NULL WHERE id=?", &[json!(asset_id)])?;
+    // what the card job leaves to others: each waits, said, until it is done
+    for (n, kind, loc) in &later {
+        db::exec(&c, "INSERT OR IGNORE INTO asset_copies (asset_id, step, location_id, path, rel, status, at) VALUES (?,?,?,'',?,'waiting',?)",
+                 &[json!(asset_id), json!(n), loc["id"].clone(), json!(rel), json!(db::now())])?;
+        if *kind == "onward" {
+            jobs::enqueue(&c, "onward", i(&show, "id").unwrap_or(0), Some(asset_id), None, Some(*n as i64), &format!("{} → {}", s(&asset, "file_name"), s(loc, "name")))?;
+        } else {
+            jobs::enqueue(&c, "upload", i(&show, "id").unwrap_or(0), None, None, Some(*n as i64), &format!("send up to {}", s(loc, "name")))?;
+        }
+    }
     if s(&asset, "kind") != "other" {
         let show_id = i(&show, "id").unwrap_or(0);
         if i(&show, "auto_inspect") != Some(0) {

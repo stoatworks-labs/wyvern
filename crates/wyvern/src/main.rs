@@ -30,6 +30,7 @@ mod keep;
 mod look;
 mod names;
 mod names_data;
+mod offshoot;
 mod onecopy;
 mod pptx;
 mod probe;
@@ -174,6 +175,7 @@ fn main() -> Result<()> {
 
     jobs::start_workers(ctx.clone());
     decks::start_watcher(ctx.clone());
+    offshoot::start_sender(ctx.clone());
     let app = api::router(ctx.clone());
     rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {

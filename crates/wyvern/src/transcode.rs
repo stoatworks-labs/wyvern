@@ -67,10 +67,10 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             .find(|cp| PathBuf::from(s(cp, "path")).is_file())
             .ok_or_else(|| anyhow!("no copy on mounted storage to transcode from: offload it first"))?;
             let rel = scheme::transcode_rel(&c, &a, &show, &p)?;
-            let out = PathBuf::from(s(&copy, "root")).join(s(&show, "folder_name")).join(rel);
+            // where all Wyvern makes goes (a cache, when the cascade starts with one), else beside the copy read
+            let out = storage::work_root(&c, &show)?.unwrap_or_else(|| PathBuf::from(s(&copy, "root")).join(s(&show, "folder_name"))).join(rel);
             (a, p, PathBuf::from(s(&copy, "path")), out)
         };
-        let _ = storage::root_of;
         set("running", None, None);
         // What the preset wants done about colour, as filters ahead of its own.
         let mut args = split_args(&s(&preset, "args"));

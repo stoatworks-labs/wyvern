@@ -345,10 +345,24 @@ PAGES.import = async () => {
 };
 
 // ------------------------------------------------------------------ storage
+/** A recording's chain of custody: every hash taken of it, where and when, shown when asked. */
+function custodyBox(aid) {
+  const box = h('div', { style: 'margin-top:6px' });
+  const show = guard(async () => {
+    const r = await get(`/api/assets/${aid}/custody`);
+    fill(box, r.chain.length ? h('table', {}, h('thead', {}, h('tr', {}, ['When', 'What', 'Where', 'Hash'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, r.chain.map((e) => h('tr', { class: e.ok ? '' : 'bad' }, h('td', { class: 'mono' }, (e.at || '').replace('T', ' ').slice(0, 19)), h('td', {}, e.event, e.note ? h('div', { class: 'sub' }, e.note) : null),
+        h('td', {}, h('b', {}, e.location || ''), h('div', { class: 'sub mono', style: 'word-break:break-all' }, e.path || '')), h('td', { class: 'mono' }, e.hash ? (e.algo + ' ' + e.hash) : '')))))
+      : h('div', { class: 'dimtext' }, 'Nothing recorded yet: the chain starts when the card is first read.'));
+  });
+  fill(box, h('button', { class: 'small', onclick: show }, 'Chain of custody'));
+  return box;
+}
+
 const KINDS = [['local', 'Local storage'], ['das', 'DAS (direct-attached)'], ['nas', 'NAS (mounted share)'], ['cloud', 'Cloud service (via rclone)'], ['rclone', 'rclone endpoint']];
 const isRemote = (k) => k === 'cloud' || k === 'rclone';
 async function storagePage(show) {
-  const [locs, stds, cascades, st] = await Promise.all([get('/api/t/storage_locations'), get('/api/t/storage_standards'), get('/api/t/cascades'), show ? get(`/api/shows/${show.id}/storage`) : null]);
+  const [locs, stds, cascades, st, up] = await Promise.all([get('/api/t/storage_locations'), get('/api/t/storage_standards'), get('/api/t/cascades'), show ? get(`/api/shows/${show.id}/storage`) : null, show ? get(`/api/shows/${show.id}/uploads`) : {}]);
   const locName = (id) => (locs.find((l) => l.id === id) || {}).name || 'missing location';
   const editLoc = (l) => {
     const f = formDialog(l.id ? 'Edit storage location' : 'New storage location', [
@@ -374,18 +388,38 @@ async function storagePage(show) {
     const name = h('input', { value: c.name || '', placeholder: 'e.g. RAID then NAS then cloud', style: 'width:100%' });
     const box = h('div', { class: 'steps' });
     const draw = () => fill(box, steps.map((st, n) => {
-      const loc = h('select', { class: 'grow', onchange: () => (st.location_id = Number(loc.value)) }, locs.map((l) => h('option', { value: l.id }, `${l.name} (${l.kind})`)));
+      const loc = h('select', { class: 'grow', onchange: () => { st.location_id = Number(loc.value); draw(); } }, locs.map((l) => h('option', { value: l.id }, `${l.name} (${l.kind})`)));
       loc.value = st.location_id;
       const src = h('select', { onchange: () => (st.source = src.value), disabled: n === 0 }, h('option', { value: 'previous' }, 'copy from the step before'), h('option', { value: 'media' }, 'copy from the recording media'));
       src.value = n === 0 ? 'media' : st.source || 'previous';
-      return h('div', { class: 'step' }, h('b', {}, n + 1 + '.'), n === 0 ? 'Write to' : 'then', loc, src,
+      const l = locs.find((x) => x.id === Number(st.location_id)) || {};
+      const tick = (key, words, on = true) => h('label', { style: 'display:flex; gap:8px; align-items:flex-start; width:auto' }, h('input', { type: 'checkbox', style: 'flex:none; width:auto; margin-top:3px', checked: !!st[key], disabled: !on, onchange: (e) => { st[key] = e.target.checked; draw(); } }), h('span', {}, words));
+      const cached = !!(steps[0] || {}).cache;
+      let opts = null;
+      if (n === 0 && !isRemote(l.kind)) {
+        opts = [tick('cache', 'Fast cache: the card is free once this copy is proved; the other steps follow from it in the background'),
+          tick('clear', 'Clear a recording from the cache once the standard\'s copies on the other steps are proved by checksum against the card', !!st.cache)];
+      } else if (n > 0 && isRemote(l.kind)) {
+        const mode = h('select', { onchange: () => (st.mode = mode.value) }, h('option', { value: 'all' }, 'everything, in one go'), h('option', { value: 'proxies_first' }, 'proxies and what has no proxy first, then the originals'), h('option', { value: 'proxies_only' }, 'proxies and what has no proxy only'));
+        mode.value = st.mode || 'all';
+        const bw = h('input', { value: st.bwlimit || '', placeholder: 'no limit', style: 'width:9em', title: 'rclone --bwlimit, e.g. 20M or "08:00,10M 19:00,off"', onchange: () => (st.bwlimit = bw.value) });
+        opts = [h('div', { class: 'row', style: 'gap:6px' }, 'Send', mode, 'at most', bw),
+          tick('made', 'Also send what Wyvern makes (sound, proxies, reports, finished files): not the editor\'s folders or the one copy, which are clones', st.made !== false)];
+        if (st.made === undefined) st.made = true;
+      } else if (n > 0 && !cached) {
+        opts = tick('background', 'In the background, after the card is free');
+      } else if (n > 0) {
+        opts = h('span', { class: 'dimtext' }, 'Copied on from the cache in the background.');
+      }
+      return h('div', {}, h('div', { class: 'step' }, h('b', {}, n + 1 + '.'), n === 0 ? 'Write to' : 'then', loc, src,
         h('button', { class: 'small', disabled: n === 0, onclick: () => { steps.splice(n - 1, 0, steps.splice(n, 1)[0]); draw(); } }, '↑'),
-        h('button', { class: 'small danger', onclick: () => { steps.splice(n, 1); draw(); } }, '✕'));
+        h('button', { class: 'small danger', onclick: () => { steps.splice(n, 1); draw(); } }, '✕')),
+        opts ? h('div', { class: 'sub', style: 'margin:0 0 10px 22px; display:grid; gap:4px' }, opts) : null);
     }), h('button', { disabled: !locs.length, onclick: () => { steps.push({ location_id: locs[0].id, source: 'previous' }); draw(); } }, 'Add step'),
       !locs.length ? h('div', { class: 'dimtext' }, 'Create a storage location first.') : null);
     draw();
     modal(c.id ? 'Edit cascade' : 'New cascade', h('div', {}, h('div', { class: 'form' }, h('label', {}, 'Name'), name), h('h2', {}, 'Steps'), box,
-      h('p', { class: 'dimtext' }, 'Each step makes one copy. "From the step before" reads the copy just made (fast disk to disk, and frees the card reader sooner); "from the recording media" reads the card again, which is independent of the first copy.')),
+      h('p', { class: 'dimtext' }, 'Each step makes one copy. "From the step before" reads the copy just made (fast disk to disk, and frees the card reader sooner); "from the recording media" reads the card again, which is independent of the first copy. A cloud service (Box, Google Drive, Dropbox, OneDrive, Nextcloud, anything rclone reaches) is sent to in the background, and every file there is checked against the remote\'s own hash. Nothing there is written over: what a newer file replaces is kept in .wyvern-replaced.')),
       [c.id ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/cascades/' + c.id); closeModal(); render(); }) }, 'Delete') : null,
         h('button', { onclick: closeModal }, 'Cancel'),
         h('button', { class: 'primary', onclick: guard(async () => { const v = { name: name.value || 'Cascade', steps }; await (c.id ? api('PUT', '/api/t/cascades/' + c.id, v) : api('POST', '/api/t/cascades', v)); closeModal(); render(); }) }, 'Save')]);
@@ -396,7 +430,11 @@ async function storagePage(show) {
     out.push(h('h2', {}, 'This show'), h('div', { class: 'card' },
       h('div', { class: 'form' }, h('label', {}, 'Storage standard'), pick('standard_id', stds, 'Choose…'), h('label', {}, 'Storage cascade'), pick('cascade_id', cascades, 'Choose…')),
       st.warnings.map((w) => h('div', { class: 'note' }, w)),
-      st.steps.length ? h('div', { style: 'margin-top:12px' }, st.steps.map((x, n) => h('div', { class: 'row', style: 'margin:4px 0' }, h('b', {}, n + 1 + '.'), x.location ? x.location.name : 'missing', h('span', { class: 'sub mono' }, x.location ? x.location.path + '/' + show.folder_name : ''), x.available ? badge('available', 'good') : badge('not available', 'bad')))) : null));
+      st.steps.length ? h('div', { style: 'margin-top:12px' }, st.steps.map((x, n) => { const u = (up.steps || []).find((y) => y.step === n) || {}; const r = u.recordings || {}; return h('div', { style: 'margin:4px 0' }, h('div', { class: 'row' }, h('b', {}, n + 1 + '.'), x.location ? x.location.name : 'missing', h('span', { class: 'sub mono' }, x.location ? x.location.path + '/' + show.folder_name : ''), x.available ? badge('available', 'good') : badge('not available', 'bad'),
+        r.n ? h('span', { class: 'sub' }, [`${r.proved} proved`, r.by_size ? `${r.by_size} by size` : '', r.waiting ? `${r.waiting} waiting` : '', r.failed ? `${r.failed} failed` : '', r.cleared ? `${r.cleared} cleared` : ''].filter(Boolean).join(' · ')) : null,
+        u.job ? badge(u.job.status === 'running' ? `sending ${Math.round((u.job.progress || 0) * 100)}%` : 'queued', 'info') : null),
+        u.remote ? h('div', { class: 'sub', style: 'margin-left:22px' }, (u.made && u.made.n ? `${u.made.n} files Wyvern made are there (${bytes(u.made.bytes)}). ` : '') + (u.last ? `Last send ${(u.last.at || '').replace('T', ' ').slice(0, 16)}: ${u.last.error || ((u.last.detail || {}).sent || 0) + ' sent'}` + (((u.last.detail || {}).held || []).length ? `, ${u.last.detail.held.length} held back by the step's choice` : '') : 'Not sent to yet.'), ' ',
+          h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/shows/${show.id}/uploads`); toast('Queued'); render(); }) }, 'Send now')) : null); })) : null));
   }
   out.push(
     h('div', { class: 'row spread' }, h('h2', {}, 'Storage locations'), h('button', { onclick: () => editLoc({ kind: 'local', enabled: 1 }) }, 'Add location')),
@@ -405,7 +443,7 @@ async function storagePage(show) {
     h('div', { class: 'row spread' }, h('h2', {}, 'Storage standards'), h('button', { onclick: () => editStd({ copies: 2, verify: 'checksum', algo: 'xxh64' }) }, 'Add standard')),
     h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Copies', 'Verification', 'Notes'].map((t) => h('th', {}, t)))), h('tbody', {}, stds.map((s) => h('tr', { class: 'click', onclick: () => editStd(s) }, h('td', {}, s.name), h('td', {}, s.copies), h('td', {}, s.verify === 'checksum' ? 'checksum (' + s.algo + ')' : s.verify), h('td', { class: 'dimtext' }, s.notes))))),
     h('div', { class: 'row spread' }, h('h2', {}, 'Storage cascades'), h('button', { onclick: () => editCascade({ steps: [] }) }, 'Add cascade')),
-    cascades.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Steps'].map((t) => h('th', {}, t)))), h('tbody', {}, cascades.map((c) => h('tr', { class: 'click', onclick: () => editCascade(c) }, h('td', {}, c.name), h('td', {}, (c.steps || []).map((s, n) => (n ? (s.source === 'media' ? ' + media → ' : ' → ') : 'media → ') + locName(s.location_id)).join(''))))))
+    cascades.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Steps'].map((t) => h('th', {}, t)))), h('tbody', {}, cascades.map((c) => h('tr', { class: 'click', onclick: () => editCascade(c) }, h('td', {}, c.name), h('td', {}, (c.steps || []).map((s, n) => (n ? (s.source === 'media' ? ' + media → ' : ' → ') : 'media → ') + locName(s.location_id) + (s.cache ? ' (cache' + (s.clear ? ', cleared when safe' : '') + ')' : '') + (s.mode && s.mode !== 'all' ? (s.mode === 'proxies_only' ? ' (proxies only)' : ' (proxies first)') : '')).join(''))))))
       : h('div', { class: 'card' }, 'No cascades yet. A cascade says: write to X, then copy to Y.'));
   return out;
 }
@@ -624,7 +662,10 @@ async function openAsset(aid) {
       ['Container', (a.probe || {}).format || a.kind], ...streams.map((s, n) => ['Stream ' + n, s]), ['Checksum', a.hash ? a.hash_algo + ' ' + a.hash : 'not yet taken']].flatMap(([k, v]) => [h('span', {}, k), h('span', {}, v)])),
     colourSection(a, cat, one, act),
     h('div', { class: 'row spread' }, h('h2', {}, 'Copies'), h('button', { class: 'small', onclick: () => act('copy') }, d.copies.length ? 'Run cascade again' : 'Offload now')),
-    d.copies.length ? h('div', { class: 'pathlist' }, d.copies.map((c) => h('div', {}, badge(c.status + (c.method && c.method !== 'none' ? ' · ' + c.method : ''), c.status === 'verified' ? 'good' : c.status === 'failed' ? 'bad' : 'warn'), ' ', h('b', {}, c.location || ''), h('div', { class: 'sub mono' }, c.path), c.error ? h('div', { class: 'note bad' }, c.error) : null)))
+    d.copies.length ? [h('div', { class: 'pathlist' }, d.copies.map((c) => h('div', {}, badge(c.status + (c.method && c.method !== 'none' ? ' · ' + c.method : ''), c.status === 'verified' ? 'good' : c.status === 'failed' ? 'bad' : c.status === 'cleared' ? 'info' : 'warn'), ' ', h('b', {}, c.location || ''),
+        c.status === 'cleared' ? [' ', h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/assets/${aid}/fetch`); toast('Queued'); render(); }) }, 'Bring back')] : null,
+        h('div', { class: 'sub mono' }, c.status === 'waiting' ? 'waiting for the card to be safe in the cache' : c.path), c.status === 'cleared' ? h('div', { class: 'sub' }, 'Cleared from the cache once the other copies were proved against the card.') : null, c.error ? h('div', { class: 'note bad' }, c.error) : null))),
+      custodyBox(aid)]
       : h('div', { class: 'dimtext' }, a.status === 'duplicate' ? 'A duplicate of a recording already in the show; not copied.' : a.status === 'replaced' ? 'The file at its source was replaced under the same name. This is the earlier one: it is kept, and left out of the work.' : 'Still only on the source.'),
     h('div', { class: 'row spread' }, h('h2', {}, 'Inspection'), h('div', { class: 'row' }, verdictBadge(a), a.kind !== 'other' ? h('button', { class: 'small', onclick: () => act('inspect') }, a.verdict ? 'Inspect again' : 'Inspect') : null)),
     sm.error ? h('div', { class: 'note bad' }, sm.error) : null,

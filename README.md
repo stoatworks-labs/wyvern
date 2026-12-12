@@ -113,6 +113,57 @@ LUT without starting the server; `wyvern lut --list` names the colour spaces.
 6. **Transcode** — ffmpeg presets, run on demand or automatically after offload, always
    from a copy on storage. A preset can also say what is done about colour.
 
+## Cache, cloud services and the chain of custody
+
+A cascade can start with fast local storage used as a **cache**, Offshoot style. The card
+is copied there, read back, and is free to go. Every other step follows from the cache in
+the background:
+
+- A later drive or NAS gets an *onward* copy, one job a recording, read from the cache
+  and held to the hash taken when the card was first read.
+- A **cloud service** (Box, Google Drive, Dropbox, OneDrive, Nextcloud, S3: anything
+  `rclone` reaches; add it with `rclone config`, then as a "Cloud service" location
+  named `remote:path`) is sent to by one upload job a step. A cloud step is never the
+  card job's business, so a slow connection never holds a card. Each step chooses what
+  goes, in what order:
+  - *everything, in one go*;
+  - *proxies and what has no proxy first, then the originals*: sound, stills, reports
+    and proxies reach an editor elsewhere within minutes, the camera originals after;
+  - *proxies and what has no proxy only*, as Blackmagic Cloud does: the originals stay
+    here.
+
+  Also sent, unless the step says not, is what Wyvern makes: sound, proxies, split
+  pieces, reports. The editor's folders, the one copy and drive updates are not sent,
+  because they are clones of the recordings. A send can be limited in speed with
+  rclone's `--bwlimit` (e.g. `20M`, or `08:00,10M 19:00,off`). Every five minutes each
+  remote is sent what it lacks.
+- Every file sent is listed on the remote with the remote's own hash (SHA-1, MD5,
+  QuickXorHash, Dropbox's: whatever it keeps). The same hash is taken here and the two
+  are compared. A remote that keeps no hash is checked by size and said to be.
+- **Nothing on a remote is written over.** What a newer file replaces is moved to
+  `.wyvern-replaced/<show>/<time>/` beside the show's folder there.
+- **Proxies** come from the preset *Proxy for editing (ProRes Proxy, half size)*. It
+  writes into a `Proxy` folder beside each recording, under the recording's own name,
+  which is where DaVinci Resolve looks for one. Run it on recordings, or set it to run
+  by itself.
+
+**Chain of custody.** Every hash taken of a recording is kept: when it was read from the
+card, each copy read back, each remote's match, a clearing, a bringing back. Each entry
+says where and when, and whether it matched. A recording's page shows it under *Chain of
+custody*.
+
+**Clearing the cache** is off unless the cache step says so. Even then a recording's
+cached copy is removed only when:
+
+- the show's standard checks by checksum;
+- there is a hash from the card;
+- the other steps hold as many proved copies as the standard asks, each tied to the
+  card's hash.
+
+The cache itself does not count towards that number. A cleared copy can be brought back
+(*Bring back*, on the recording) from any proved copy, the NAS or the cloud, and is
+proved against the card's hash again.
+
 ## Colour
 
 **Investigation.** The colour space of a recording is taken, in this order, from what was
@@ -1095,6 +1146,7 @@ crates/wyvern/src
   db.rs         schema, generic row access            (shared core)
   csvimport.rs  schedule CSV: mapping and import      (shared core)
   storage.rs    cascade copies, hashing, rclone, refiling
+  offshoot.rs   cache, onward copies, cloud uploads, chain of custody
   scheme.rs     folder / file-name templates
   jobs.rs       persistent work queue and workers
   api.rs        HTTP API, embedded UI
@@ -1283,7 +1335,13 @@ stands at 127 passing.
 - A deck is not re-filed when its session's time or speakers change, only when it is
   matched again. Removing a deck or source removes it from Wyvern, not from storage.
 - Edits made on a show machine reached over rclone cannot be detected.
-- Cloud / rclone copies and job cancellation are written but have not been exercised.
+- Cloud services have been exercised against rclone `:local:` remotes only, not a real
+  Box, Google Drive, Dropbox, OneDrive or Nextcloud account. Job cancellation has not
+  been exercised.
+- A cache is cleared as soon as a recording is safe elsewhere: there is no "keep it a
+  while" or "clear only when the cache is filling" yet.
+- A remote's hash is compared with the same hash taken here of the copy that matched the
+  card. That copy is checked for its size before, not hashed again with the card's hash.
 - Only tested on macOS.
 - Recording times are read in this computer's time zone, not a per-show one.
 - Speakers are stored as names on the session, not as their own records.

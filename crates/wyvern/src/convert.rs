@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 
+#[derive(Debug)]
 pub struct Plan {
     /// The filter chain, for -vf.
     pub vf: String,
@@ -257,7 +258,13 @@ pub fn plan(ctx: &Ctx, asset: &Value, path: &Path, spec: &Value) -> Result<Optio
     let col = source_of(asset, path)?;
     let mut me = asset.clone();
     me["colour"] = col.clone();
-    let imported = if s(spec, "transform") == "lut" {
+    let imported = if s(spec, "transform") == "maker" {
+        // the maker's LUT for the look this recording's camera showed, if the recording is log and the library has it
+        match crate::look::of(&me) {
+            Some((space, monitor)) => crate::look::in_library(&ctx.db(), &luts_dir(ctx), &space, &monitor)?.map(|(file, name, _)| (file, name)),
+            None => None,
+        }
+    } else if s(spec, "transform") == "lut" {
         let id = i(spec, "lut_id").ok_or_else(|| anyhow!("the preset does not say which LUT to use"))?;
         let row = db::one(&ctx.db(), "SELECT * FROM luts WHERE id=?", &[json!(id)])?.ok_or_else(|| anyhow!("the preset's LUT has been removed"))?;
         if !luts_dir(ctx).join(s(&row, "file_name")).is_file() {
@@ -285,6 +292,8 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
     let mut skipped = String::new();
     // a finished picture that an ACES preset lets through: the space it is in
     let mut through: Option<&'static colour::Space> = None;
+    // a preset that matches the live mix, on a log recording that names no look to match
+    let mut no_look = false;
     let lut = match s(spec, "transform").as_str() {
         "aces" => {
             let auto = matches!(s(spec, "from").as_str(), "" | "auto");
@@ -300,6 +309,30 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
                 Lut::None
             } else {
                 Lut::Aces(fs, to)
+            }
+        }
+        // A log camera recorded beside a live mix: the look its camera put on its output, from the maker's own LUT
+        // for it. The LUT takes code values and gives a picture, as an editor uses it.
+        "maker" => {
+            let monitor = s(&col["camera"], "monitor_lut");
+            match (colour::space(space), imported) {
+                (Some(fs), _) if fs.display => {
+                    skipped = format!("already {}: colour left as it is", fs.name);
+                    through = Some(fs);
+                    Lut::None
+                }
+                (_, Some((file, name))) if !monitor.is_empty() => Lut::File(file, name, true, false),
+                (_, _) if !monitor.is_empty() => bail!(
+                    "this {} recording went out of its camera through the monitor LUT \"{}\", and the maker's LUT for that look{} is not in the LUT library: add it on the Colour page, or use a preset that transforms through ACES",
+                    colour::label(space),
+                    crate::look::shown(&monitor),
+                    crate::look::wanted(space, &monitor).map(|w| format!(" ({w})")).unwrap_or_default()
+                ),
+                (Some(fs), _) => {
+                    no_look = true;
+                    Lut::Aces(fs, "aces_rec709".into())
+                }
+                (None, _) => bail!("a {} recording names no monitor LUT and cannot be transformed through ACES here: set its colour space by hand if that is wrong", colour::label(space)),
             }
         }
         "lut" => {
@@ -318,7 +351,8 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
     let lut_used = !matches!(lut, Lut::None);
     // A trim added to every channel just ahead of the LUT, as a fraction of the scale the
     // LUT works on: an exposure trim on a log picture.
-    let offset = if lut_used { spec["offset"].as_f64().unwrap_or(0.0).clamp(-0.5, 0.5) } else { 0.0 };
+    let maker = s(spec, "transform") == "maker";
+    let offset = if !lut_used || no_look { 0.0 } else { spec["offset"].as_f64().unwrap_or(if maker { crate::look::OFFSET } else { 0.0 }).clamp(-0.5, 0.5) };
     let trim = if offset.abs() >= 1e-6 { format!(", after an offset of {offset:+.3}") } else { String::new() };
 
     // what the result is to be
@@ -398,7 +432,7 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
                     f.push(format!("lut1d=file={finish}:interp=linear"));
                 }
                 cwd = Some(dir.to_path_buf());
-                said.push(format!("{} → {}{trim}", from.name, colour::target_name(to)));
+                said.push(format!("{} → {}{trim}{}", from.name, colour::target_name(to), if no_look { " (the recording names no monitor LUT, so there is no maker's LUT to choose: the neutral rendering)" } else { "" }));
             }
             Lut::File(file, name, _, _) => {
                 f.push(format!("lut3d=file={file}:interp=tetrahedral"));
@@ -409,7 +443,11 @@ pub fn build(col: &Value, space: &str, spec: &Value, dir: &Path, imported: Optio
                     (false, true) => ", which is given a picture and gives code values",
                     (false, false) => "",
                 };
-                said.push(format!("{} through the LUT \"{name}\"{how}{trim}", colour::label(space)));
+                said.push(if maker {
+                    format!("{} through the maker's LUT for the look its camera showed (\"{name}\"), read at data levels{trim}", colour::label(space))
+                } else {
+                    format!("{} through the LUT \"{name}\"{how}{trim}", colour::label(space))
+                });
             }
             Lut::None => {}
         }

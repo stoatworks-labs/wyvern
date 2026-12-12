@@ -328,6 +328,111 @@ fn a_library_lut_sees_the_levels_it_was_made_for() {
     assert!(plan.vf.ends_with("setparams=range=tv:colorspace=bt709"), "{}", plan.vf);
     // a preset that names no LUT is refused, not run without one
     assert!(build(&col("yuv422p10le", "bt709", "limited"), "rec709", &json!({"transform": "lut"}), &dir, None).is_err());
+
+    // A preset that matches the live mix. A log recording whose camera named its monitor LUT gets the maker's LUT
+    // for that look: code values in, a picture out, the usual offset ahead of it, and nothing for a person to set.
+    let mut log = col("yuv422p10le", "bt709", "limited");
+    log["camera"] = json!({"gamma": "s-log3", "monitor_lut": "SonyProf2:LC-709typA"});
+    let spec = json!({"transform": "maker", "pix": "yuv422p10le", "matrix": "bt709", "range": "limited"});
+    let plan = build(&log, "slog3_sgamut3cine", &spec, &dir, lut()).unwrap().unwrap();
+    let got = through("yuv422p10le", &src, &plan.vf, "yuv422p10le", plan.cwd.as_deref());
+    let want: Vec<[f64; 3]> = src.iter().map(|v| ycc(rgb_of(*v, "bt709", false).map(|x| ((64.0 + 876.0 * x) / 1023.0 - 0.02) / 2.0), "bt709", false)).collect();
+    let e = worst(&got, &want);
+    assert!(e <= 2.0, "the maker's LUT: {e:.2} codes of 1023 out\n{}\ngot {got:?}\nwant {want:?}", plan.vf);
+    assert!(plan.note.contains("through the maker's LUT for the look its camera showed (\"Half\"), read at data levels, after an offset of -0.020"), "{}", plan.note);
+    // the offset is the preset's to change, to none as well
+    let none = build(&log, "slog3_sgamut3cine", &json!({"transform": "maker", "offset": 0, "pix": "yuv422p10le"}), &dir, lut()).unwrap().unwrap();
+    assert!(!none.note.contains("offset") && none.vf.contains("lut3d=file=half.cube"), "{}", none.note);
+    // the LUT is not in the library: refused, with the file to look for
+    let err = build(&log, "slog3_sgamut3cine", &spec, &dir, None).unwrap_err().to_string();
+    assert!(err.contains("monitor LUT \"LC-709typA\"") && err.contains("SLog3SGamut3.CineToLC-709TypeA.cube") && err.contains("LUT library"), "{err}");
+    // a recording that is Rec.709 already passes through, whatever its camera had on its output
+    let mut plain = col("yuv422p10le", "bt709", "limited");
+    plain["camera"] = log["camera"].clone();
+    let through_it = build(&plain, "rec709", &spec, &dir, lut()).unwrap().unwrap();
+    assert!(!through_it.vf.contains("lut3d") && through_it.note.contains("already Rec.709: colour left as it is"), "{} | {}", through_it.vf, through_it.note);
+    // a log recording that names no look: the neutral rendering, with no offset, and said
+    let neutral = build(&col("yuv422p10le", "bt709", "limited"), "slog3_sgamut3cine", &spec, &dir, None).unwrap().unwrap();
+    assert!(neutral.vf.contains("lut3d=file=gen/slog3_sgamut3cine__aces_rec709") && neutral.note.contains("names no monitor LUT") && !neutral.note.contains("offset"), "{} | {}", neutral.vf, neutral.note);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// By hand, on real recordings: `WYVERN_LOOK_REAL` names a JSON file
+/// {clip, lut, pgm, box: [x, y, w, h], crop: [x, y, w, h], pairs: [[seconds into the clip, seconds into the programme], ...]}.
+/// A log camera clip as it is, through ACES and through the preset that matches the live
+/// mix, each against the camera as the programme recording shows it (`box` there, `crop`
+/// of the camera's frame): how far apart the two spreads of values lie, in percent of
+/// full scale. Pixel by pixel cannot tell one LUT from another; the spreads can.
+#[test]
+#[ignore]
+fn real_look() {
+    let Ok(conf) = std::env::var("WYVERN_LOOK_REAL") else { return };
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(conf).unwrap()).unwrap();
+    let (clip, pgm, lut) = (PathBuf::from(s(&v, "clip")), PathBuf::from(s(&v, "pgm")), PathBuf::from(s(&v, "lut")));
+    let cam = colourscan::camera_of(&clip);
+    println!("the camera says {}", cam.clone().unwrap_or(Value::Null));
+    let c = colourscan::describe(&crate::probe::ffprobe(&clip).unwrap(), cam).unwrap();
+    let (space, monitor) = (s(&c, "space"), s(&c["camera"], "monitor_lut"));
+    println!("{}: {} ({}); the maker's LUT wanted: {:?}", clip.file_name().unwrap().to_string_lossy(), s(&c, "label"), s(&c, "space_why"), crate::look::wanted(&space, &monitor));
+    let lut_name = lut.file_name().unwrap().to_string_lossy().to_string();
+    assert!(crate::look::fits(&lut_name, &space, &monitor), "{lut_name} is not the maker's LUT for {monitor} on {space}");
+    let dir = std::env::temp_dir().join(format!("wyvern-look-real-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&lut, dir.join("1.cube")).unwrap();
+    let n = |k: &str, j: usize| v[k][j].as_i64().unwrap();
+    let (bx, cr) = (format!("crop={}:{}:{}:{}", n("box", 2), n("box", 3), n("box", 0), n("box", 1)), format!("crop={}:{}:{}:{}", n("crop", 2), n("crop", 3), n("crop", 0), n("crop", 1)));
+    const SIZE: &str = "scale=200:154:flags=area";
+    let grab = |path: &Path, t: f64, vf: &str, cwd: Option<&Path>| -> Vec<u8> {
+        let mut cmd = crate::tool_cmd("ffmpeg").unwrap();
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        let out = cmd.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"]).arg(path).args(["-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]).output().unwrap();
+        assert!(out.status.success() && out.stdout.len() == 200 * 154 * 3, "{vf}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let same = json!({"pix": "yuv422p10le", "matrix": "bt709", "range": "limited"});
+    let with = |more: Value| {
+        let mut spec = same.clone();
+        for (k, x) in more.as_object().unwrap() {
+            spec[k] = x.clone();
+        }
+        spec
+    };
+    let maker = Some(("1.cube".to_string(), lut_name.clone()));
+    let ways: Vec<(&str, Option<Plan>)> = vec![
+        ("as it is", None),
+        ("through ACES", build(&c, &space, &with(json!({"transform": "aces", "to": "aces_rec709"})), &dir, None).unwrap()),
+        ("the maker's LUT, no offset", build(&c, &space, &with(json!({"transform": "maker", "offset": 0})), &dir, maker.clone()).unwrap()),
+        ("the maker's LUT, read at video levels", build(&c, &space, &with(json!({"transform": "lut", "levels": "video", "offset": -0.02})), &dir, maker.clone()).unwrap()),
+        ("the preset that matches the live mix", build(&c, &space, &with(json!({"transform": "maker"})), &dir, maker.clone()).unwrap()),
+    ];
+    println!("{}", ways.last().unwrap().1.as_ref().unwrap().note);
+    let pairs: Vec<(f64, f64)> = v["pairs"].as_array().unwrap().iter().map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
+    // the camera as the programme shows it, and the spread of each channel over every frame taken
+    let spread = |frames: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        (0..3).map(|ch| {
+            let mut all: Vec<u8> = frames.iter().flat_map(|f| f.iter().skip(ch).step_by(3).copied()).collect();
+            all.sort_unstable();
+            all
+        }).collect()
+    };
+    let want = spread(&pairs.iter().map(|(_, t)| grab(&pgm, *t, &format!("{bx},{SIZE}"), None)).collect::<Vec<_>>());
+    let mean = |x: &[u8]| x.iter().map(|b| *b as f64).sum::<f64>() / x.len() as f64 / 2.55;
+    println!("{:<40} R {:5.1}  G {:5.1}  B {:5.1}  (mean, percent of full scale)", "the camera in the programme", mean(&want[0]), mean(&want[1]), mean(&want[2]));
+    let mut apart = Vec::new();
+    for (name, plan) in &ways {
+        let vf = match plan {
+            Some(p) => format!("{},{cr},{SIZE}", p.vf),
+            None => format!("{cr},{SIZE}"),
+        };
+        let got = spread(&pairs.iter().map(|(t, _)| grab(&clip, *t, &vf, plan.as_ref().and_then(|p| p.cwd.as_deref()))).collect::<Vec<_>>());
+        let d: Vec<f64> = (0..3).map(|ch| got[ch].iter().zip(&want[ch]).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / got[ch].len() as f64 / 2.55).collect();
+        println!("{name:<40} R {:5.1}  G {:5.1}  B {:5.1}  | spreads apart by R {:.1}  G {:.1}  B {:.1}: {:.1} percent of full scale", mean(&got[0]), mean(&got[1]), mean(&got[2]), d[0], d[1], d[2], (d[0] + d[1] + d[2]) / 3.0);
+        apart.push((d[0] + d[1] + d[2]) / 3.0);
+    }
+    // the preset is the nearest of them
+    assert!(apart[4] < apart[0] && apart[4] < apart[1] && apart[4] <= apart[2] + 0.5 && apart[4] < apart[3], "{apart:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

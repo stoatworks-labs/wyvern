@@ -413,7 +413,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     };
     let res = (|| -> Result<(PathBuf, Value)> {
         // everything the database knows, then the database is let go
-        let (show, session, mut tl, dir, todo, built, space, event, before, changed, sound_said) = {
+        let (show, session, mut tl, dir, todo, built, space, event, before, changed, sound_said, looks) = {
             let c = ctx.db();
             let row = db::must(&c, "SELECT * FROM outputs WHERE id=?", &[json!(out_id)], "output")?;
             let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[row["session_id"].clone()], "session")?;
@@ -431,7 +431,16 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                     sound_said.extend(crate::camsound::words(&o["detail"]).into_iter().map(|w| format!("{}: {w}", m.name)));
                 }
             }
-            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"), before, changed, sound_said)
+            // a log camera clip whose camera showed another look: the maker's LUT for it, where the library has it
+            let mut looks: Vec<(String, String, String, Option<(PathBuf, String)>)> = Vec::new();
+            for m in tl.media.iter().filter(|m| m.folder == "2 CAMERA") {
+                let Some(a) = db::one(&c, "SELECT * FROM assets WHERE id IS ?", &[json!(m.asset_id)])? else { continue };
+                if let Some((sp, monitor)) = crate::look::of(&a) {
+                    let lut = crate::look::in_library(&c, &crate::convert::luts_dir(ctx), &sp, &monitor)?.map(|(file, name, _)| (crate::convert::luts_dir(ctx).join(file), format!("{name}.cube")));
+                    looks.push((m.name.clone(), sp, monitor, lut));
+                }
+            }
+            (show.clone(), session, tl, dir, todo, built, space, s(&show, "name"), before, changed, sound_said, looks)
         };
         set("running", None, None, None);
         if tl.tracks.iter().all(|t| t.clips.is_empty()) {
@@ -547,11 +556,20 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                     let _ = place(b, &dir.join("7 FINISHED").join(name));
                 }
             }
+            for (_, _, _, lut) in &looks {
+                if let Some((file, name)) = lut {
+                    let _ = place(file, &dir.join("2 CAMERA").join(safe(name)));
+                }
+            }
         } else {
             extra.push("The recordings are not in this folder: the timelines point at them where they are.".into());
         }
         if !tl.tracks.iter().any(|t| t.name == "Camera") {
             extra.push("There is no camera recording for this session.".into());
+        }
+        for (clip, sp, monitor, lut) in &looks {
+            let beside = lut.as_ref().filter(|_| s(&opt, "media") != "none").map(|(_, name)| safe(name));
+            extra.push(crate::look::words(clip, sp, monitor, beside.as_deref()));
         }
         // the timeline, in each form
         // a timeline or a note that comes out differently from the one already here does not write over it

@@ -529,6 +529,9 @@ pub fn collect(c: &Connection, show_id: i64, o: &Opts) -> Result<Report> {
                 if !s(&g, "note").is_empty() {
                     facts.push(("Note".into(), s(&g, "note")));
                 }
+                if g["superseded_by"].is_i64() {
+                    facts.push(("Superseded".into(), format!("a later piece took its place{}; this one is kept", Some(s(&g, "superseded_at")).filter(|t| t.len() >= 10).map(|t| format!(" on {}", &t[..10])).unwrap_or_default())));
+                }
                 let there = file.is_file();
                 items.push(Item {
                     what: "graphic",

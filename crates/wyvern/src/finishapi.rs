@@ -24,6 +24,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/graphics", get(graphics_list))
         .route("/api/shows/{id}/graphics/scan", post(graphics_scan))
         .route("/api/graphics/{id}", axum::routing::put(graphics_set))
+        .route("/api/graphics/{id}/again", post(graphics_again))
         .route("/api/graphics/{id}/image", get(graphics_image))
         .route("/api/shows/{id}/layouts", get(layouts_list))
         .route("/api/shows/{id}/layouts/start", post(layout_start))
@@ -391,12 +392,29 @@ async fn graphics_list(State(c): S, Path(id): Path<i64>) -> R {
     Ok(Json(json!({"graphics": rows, "roles": graphics::ROLES.iter().map(|r| json!([r.0, r.1])).collect::<Vec<_>>()})))
 }
 
-/// Read a folder of artwork into the show.
+/// Read a folder of artwork into the show, or a pack of it that came as one .zip file.
 async fn graphics_scan(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
-    let folder = PathBuf::from(s(&body, "path"));
+    let given = PathBuf::from(s(&body, "path").trim());
     let role = Some(s(&body, "role")).filter(|r| !r.is_empty());
-    let res = tokio::task::spawn_blocking(move || graphics::scan(&c.db(), id, &folder, role.as_deref())).await??;
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let zipped = given.is_file() && given.extension().map(|e| e.to_string_lossy().to_lowercase() == "zip").unwrap_or(false);
+        if given.is_file() && !zipped {
+            anyhow::bail!("{} is not a folder or a .zip file", given.display());
+        }
+        let folder = if zipped { graphics::unpacked(&given, &c.data_dir.join("packs").join(id.to_string()))? } else { given.clone() };
+        let mut res = graphics::scan(&c.db(), id, &folder, role.as_deref())?;
+        if zipped {
+            res["unpacked_to"] = json!(folder.to_string_lossy());
+        }
+        Ok(res)
+    })
+    .await??;
     Ok(Json(res))
+}
+
+/// Put a piece of artwork that another took the place of back into use.
+async fn graphics_again(State(c): S, Path(id): Path<i64>) -> R {
+    Ok(Json(graphics::again(&c.db(), id)?))
 }
 
 /// Set a piece of artwork's role, space or session by hand: it then keeps them when its

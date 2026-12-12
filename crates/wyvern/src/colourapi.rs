@@ -21,6 +21,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/colour/lut", get(make_lut))
         .route("/api/shows/{id}/colour", get(show_colour))
         .route("/api/luts/upload", post(lut_upload))
+        .route("/api/luts/take", post(lut_take))
         .route("/api/luts/{id}/file", get(lut_file))
 }
 
@@ -114,7 +115,7 @@ async fn show_colour(State(c): S, Path(show_id): Path<i64>) -> R {
     groups.sort_by_key(|g| -i(g, "count").unwrap_or(0));
     Ok(Json(json!({
         "recordings": rows.len(), "unknown": unknown, "measured": measured, "by_hand": by_hand,
-        "groups": groups, "findings": findings,
+        "groups": groups, "findings": findings, "looks": crate::look::groups(&conn, &convert::luts_dir(&c), &rows)?,
     })))
 }
 
@@ -126,9 +127,25 @@ async fn lut_upload(State(c): S, Query(q): Query<HashMap<String, String>>, body:
         return Err(anyhow!("{base} is not a .cube file: only .cube 3D LUTs can be used").into());
     }
     let text = String::from_utf8(body.to_vec()).map_err(|_| anyhow!("{base} is not a text file, so it is not a .cube LUT"))?;
+    Ok(Json(add_lut(&c, &base, text)?))
+}
+
+/// Take a .cube file that is on this machine into the library: a copy, the file itself
+/// is left where it is. The body names it: {"path": ...}.
+async fn lut_take(State(c): S, Json(body): Json<Value>) -> R {
+    let path = std::path::PathBuf::from(s(&body, "path"));
+    let base = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    if !base.to_lowercase().ends_with(".cube") {
+        return Err(anyhow!("{base} is not a .cube file: only .cube 3D LUTs can be used").into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| anyhow!("{} could not be read ({e})", path.display()))?;
+    Ok(Json(add_lut(&c, &base, text)?))
+}
+
+fn add_lut(c: &Ctx, base: &str, text: String) -> anyhow::Result<Value> {
     let (size, title) = colour::cube_info(&text).map_err(|e| anyhow!("{base}: {e}"))?;
     let name = base[..base.len() - 5].to_string();
-    let dir = convert::luts_dir(&c);
+    let dir = convert::luts_dir(c);
     std::fs::create_dir_all(&dir)?;
     let conn = c.db();
     let id = db::insert(
@@ -143,7 +160,7 @@ async fn lut_upload(State(c): S, Query(q): Query<HashMap<String, String>>, body:
         return Err(e.into());
     }
     db::exec(&conn, "UPDATE luts SET file_name=? WHERE id=?", &[json!(file), json!(id)])?;
-    Ok(Json(db::must(&conn, "SELECT * FROM luts WHERE id=?", &[json!(id)], "LUT")?))
+    db::must(&conn, "SELECT * FROM luts WHERE id=?", &[json!(id)], "LUT")
 }
 
 async fn lut_file(State(c): S, Path(id): Path<i64>) -> Result<Response, E> {

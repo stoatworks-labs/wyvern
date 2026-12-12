@@ -349,6 +349,14 @@ ALTER TABLE sessions ADD COLUMN changed_at TEXT;
 ALTER TABLE sessions ADD COLUMN change_note TEXT DEFAULT '';
 "#;
 
+/// Version 11: artwork is known by what is in it, and a piece that a later one has taken
+/// the place of stays, marked.
+const SCHEMA_11: &str = r#"
+ALTER TABLE graphics ADD COLUMN hash TEXT;
+ALTER TABLE graphics ADD COLUMN superseded_by INTEGER;
+ALTER TABLE graphics ADD COLUMN superseded_at TEXT;
+"#;
+
 const SCHEMA_9: &str = r#"
 ALTER TABLE assets ADD COLUMN fixed TEXT;
 ALTER TABLE assets ADD COLUMN ruled TEXT;
@@ -396,6 +404,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 10 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_10} PRAGMA user_version=10; COMMIT;"))?;
+    }
+    if v < 11 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_11} PRAGMA user_version=11; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

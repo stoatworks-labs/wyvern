@@ -196,9 +196,27 @@ fn coding_word(label: &[u8]) -> Option<&'static str> {
 /// The camera settings in one "camera unit" set of an MXF file's frame data, if this
 /// is the start of one. `None` also when the set runs past the end of `buf`.
 fn camera_unit(buf: &[u8]) -> Option<serde_json::Map<String, Value>> {
-    // SMPTE RDD 18: a local set with two-byte tags and two-byte lengths
     const KEY: [u8; 14] = [0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0c, 0x02, 0x01, 0x01, 0x02, 0x01];
-    if buf.len() < 20 || buf[..14] != KEY {
+    let mut out = serde_json::Map::new();
+    for (tag, v) in local_set(buf, &KEY)? {
+        let word = match tag {
+            0x3210 => curve_word(v).map(|w| ("gamma", w)),
+            0x3219 => primaries_word(v).map(|w| ("gamut", w)),
+            0x321a => coding_word(v).map(|w| ("matrix", w)),
+            _ => None,
+        };
+        if let Some((k, w)) = word {
+            out.insert(k.into(), json!(w));
+        }
+    }
+    Some(out)
+}
+
+/// The items of a set in an MXF file's frame data whose key starts with `key`, if `buf`
+/// is the start of one: SMPTE RDD 18, a local set with two-byte tags and two-byte
+/// lengths. `None` also when the set runs past the end of `buf`.
+fn local_set<'a>(buf: &'a [u8], key: &[u8; 14]) -> Option<Vec<(u16, &'a [u8])>> {
+    if buf.len() < 20 || buf[..14] != key[..] {
         return None;
     }
     let (len, mut at) = match buf[16] {
@@ -212,25 +230,30 @@ fn camera_unit(buf: &[u8]) -> Option<serde_json::Map<String, Value>> {
         }
     };
     let end = at.checked_add(len).filter(|e| *e <= buf.len())?;
-    let mut out = serde_json::Map::new();
+    let mut out = Vec::new();
     while at + 4 <= end {
         let (tag, n) = (u16::from_be_bytes([buf[at], buf[at + 1]]), u16::from_be_bytes([buf[at + 2], buf[at + 3]]) as usize);
         at += 4;
         if at + n > end {
             break;
         }
-        let word = match tag {
-            0x3210 => curve_word(&buf[at..at + n]).map(|w| ("gamma", w)),
-            0x3219 => primaries_word(&buf[at..at + n]).map(|w| ("gamut", w)),
-            0x321a => coding_word(&buf[at..at + n]).map(|w| ("matrix", w)),
-            _ => None,
-        };
-        if let Some((k, w)) = word {
-            out.insert(k.into(), json!(w));
-        }
+        out.push((tag, &buf[at..at + n]));
         at += n;
     }
     Some(out)
+}
+
+/// The name of the monitor LUT in Sony's own set of a frame's data, if `buf` is the
+/// start of one: what the camera put on its output while it recorded
+/// ("SonyProf2:LC-709typA"). It is written whatever the camera recorded, so it means a
+/// look that the file lacks only when the recording is log.
+fn monitor_lut(buf: &[u8]) -> Option<String> {
+    const KEY: [u8; 14] = [0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0c, 0x02, 0x01, 0x01, 0x7f, 0x01];
+    let set = local_set(buf, &KEY)?;
+    let (_, v) = set.iter().find(|(tag, _)| *tag == 0xe109)?;
+    let end = v.iter().position(|b| *b == 0).unwrap_or(v.len());
+    let text = std::str::from_utf8(&v[..end]).ok()?.trim();
+    (text.len() >= 3 && text.len() <= 64 && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')).then(|| text.to_string())
 }
 
 /// What the camera wrote about its colour in the frames of an MXF file. Sony's
@@ -265,6 +288,23 @@ pub fn camera_inside(media: &Path) -> Option<Value> {
             at += p;
             if let Some(mut m) = camera_unit(&buf[at..]).filter(|m| m.contains_key("gamma")) {
                 m.insert("from".into(), json!(format!("each frame of {}", media.file_name().unwrap_or_default().to_string_lossy())));
+                // Sony's own set follows the camera's in the same frame: a little more of the file, if this is its end
+                const AHEAD: usize = 16 << 10;
+                if buf.len() - at < AHEAD {
+                    let mut more = vec![0u8; AHEAD];
+                    let n = file.read(&mut more).unwrap_or(0);
+                    buf.extend_from_slice(&more[..n]);
+                }
+                let end = (at + AHEAD).min(buf.len());
+                let mut p = at + 4;
+                while let Some(q) = buf[p..end].windows(4).position(|w| w == [0x06, 0x0e, 0x2b, 0x34]) {
+                    p += q;
+                    if let Some(name) = monitor_lut(&buf[p..]) {
+                        m.insert("monitor_lut".into(), json!(name));
+                        break;
+                    }
+                    p += 4;
+                }
                 return Some(Value::Object(m));
             }
             at += 4;
@@ -303,8 +343,10 @@ fn says_colour(c: &Option<Value>) -> bool {
 /// its own frames. `None` unless one of them names a gamma or a gamut.
 pub fn camera_of(media: &Path) -> Option<Value> {
     let side = camera_beside(media);
-    // the sidecar is quick to read; the frames are looked at only for what it leaves out
-    let all = if side.as_ref().map(|c| c.get("gamma").is_some()).unwrap_or(false) { side } else { merge_camera(side, camera_inside(media)) };
+    // the sidecar is quick to read; the frames are looked at only for what it leaves out: the gamma, and for a
+    // log picture the look the camera put on its output
+    let plain = side.as_ref().and_then(|c| space_from_words(&s(c, "gamma"), &s(c, "gamut"))).and_then(|(sp, _)| colour::space(sp)).map(|x| x.display).unwrap_or(false);
+    let all = if side.as_ref().map(|c| c.get("gamma").is_some()).unwrap_or(false) && plain { side } else { merge_camera(side, camera_inside(media)) };
     all.filter(|c| says_colour(&Some(c.clone())))
 }
 
@@ -711,6 +753,14 @@ fn findings(c: &Value, content: &str, deep_percent: f64) -> Vec<Value> {
     let mut out = Vec::new();
     let f = &c["flags"];
     let (model, bits, height) = (s(c, "model"), i(c, "bits").unwrap_or(8), i(c, "height").unwrap_or(0));
+    // a log recording whose camera showed the room another picture
+    let monitor = s(&c["camera"], "monitor_lut");
+    if !monitor.is_empty() && colour::space(&s(c, "space")).map(|x| !x.display).unwrap_or(false) {
+        find(&mut out, "colour_look", "medium", format!(
+            "recorded in {} while the camera's output went through its monitor LUT \"{}\": anything fed from that output (a live mix, a programme recording) has that look, and this file is flat. To match them give it the maker's LUT for that look{} with an offset of {:+.2}, not the neutral ACES rendering: a transcode preset set to \"Match the live mix\" does it",
+            s(c, "label"), crate::look::shown(&monitor), crate::look::wanted(&s(c, "space"), &monitor).map(|w| format!(" ({w})")).unwrap_or_default(), crate::look::OFFSET
+        ));
+    }
     let (fm, ft, fp) = (s(f, "matrix"), s(f, "transfer"), s(f, "primaries"));
     let hd = height >= 720;
 
@@ -968,6 +1018,25 @@ mod tests {
         std::fs::write(dir.join("CLIP0001M01.XML"), r#"<NonRealTimeMeta><Device manufacturer="Sony" modelName="PXW-FX9"/><Item name="CaptureGammaEquation" value="s-cinetone"/></NonRealTimeMeta>"#).unwrap();
         let cam = camera_of(&dir.join("CLIP0001.MXF")).unwrap();
         assert_eq!((s(&cam, "gamma"), s(&cam, "from")), ("s-cinetone".into(), "CLIP0001M01.XML".into()));
+        // Sony's own set, a little after the camera's, names the monitor LUT: read with the gamma, and for a log
+        // picture read even when the sidecar names the gamma (an FX9's does)
+        let mut look = vec![0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0c, 0x02, 0x01, 0x01, 0x7f, 0x01, 0x00, 0x00, 44];
+        look.extend([0xe0, 0x00, 0x00, 0x10]);
+        look.extend([0x96u8; 16]);
+        look.extend([0xe1, 0x09, 0x00, 0x14]);
+        look.extend(b"SonyProf2:LC-709typA");
+        assert_eq!(monitor_lut(&look).as_deref(), Some("SonyProf2:LC-709typA"));
+        assert_eq!(monitor_lut(&look[..look.len() - 2]), None);
+        let mut with_look = data[..data.len() - 5000].to_vec();
+        with_look.extend(vec![0u8; 40]);
+        with_look.extend(&look);
+        with_look.extend(vec![0u8; 300]);
+        std::fs::write(dir.join("LOOK0001.MXF"), &with_look).unwrap();
+        let cam = camera_of(&dir.join("LOOK0001.MXF")).unwrap();
+        assert_eq!((s(&cam, "gamma"), s(&cam, "monitor_lut")), ("s-log3".into(), "SonyProf2:LC-709typA".into()));
+        std::fs::write(dir.join("LOOK0001M01.XML"), r#"<NonRealTimeMeta><Device manufacturer="Sony" modelName="PXW-FX9"/><Item name="CaptureGammaEquation" value="s-log3-cine"/><Item name="CaptureColorPrimaries" value="s-gamut3-cine"/></NonRealTimeMeta>"#).unwrap();
+        let cam = camera_of(&dir.join("LOOK0001.MXF")).unwrap();
+        assert_eq!((s(&cam, "gamma"), s(&cam, "from"), s(&cam, "monitor_lut")), ("s-log3-cine".into(), "LOOK0001M01.XML".into(), "SonyProf2:LC-709typA".into()));
         // a file with no frame data says nothing, and neither does a sidecar with only a model in it
         std::fs::write(dir.join("PLAIN.MXF"), vec![0u8; 70_000]).unwrap();
         std::fs::write(dir.join("PLAINM01.XML"), r#"<NonRealTimeMeta><Device manufacturer="Sony" modelName="PXW-FS7"/></NonRealTimeMeta>"#).unwrap();
@@ -980,6 +1049,13 @@ mod tests {
         let c = describe(&raw, Some(json!({"gamma": "s-log3", "from": "each frame of CLIP0001.MXF"}))).unwrap();
         assert_eq!((s(&c, "space"), s(&c, "space_source")), ("slog3_sgamut3cine".into(), "camera".into()));
         assert_eq!(s(&c, "space_why"), "the camera wrote \"s-log3\" in each frame of CLIP0001.MXF, and no gamut: S-Gamut3.Cine is assumed");
+        // with the look its camera showed, that is a finding; the same look on a Rec.709 recording is in the picture already
+        let mut c = describe(&raw, Some(json!({"gamma": "s-log3", "from": "each frame of CLIP0001.MXF", "monitor_lut": "SonyProf2:LC-709typA"}))).unwrap();
+        let found = findings(&c, "camera", 1.0);
+        assert_eq!(found.iter().map(|f| s(f, "check")).collect::<Vec<_>>(), ["colour_look"]);
+        assert!(s(&found[0], "note").contains("monitor LUT \"LC-709typA\"") && s(&found[0], "note").contains("SLog3SGamut3.CineToLC-709TypeA.cube") && s(&found[0], "note").contains("offset of -0.02"), "{}", found[0]);
+        c = describe(&raw, Some(json!({"gamma": "rec709", "from": "each frame of CLIP0001.MXF", "monitor_lut": "SonyProf2:LC-709typA"}))).unwrap();
+        assert!(findings(&c, "camera", 1.0).is_empty());
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
     let sessions = db::q(c, "SELECT * FROM sessions WHERE show_id=? ORDER BY date, start_time, space_id, id", &[json!(show_id)])?;
     let events = db::q(c, "SELECT e.id, e.asset_id, e.check_id, e.start, e.end, e.confidence, e.detail, e.snapshot FROM events e JOIN assets a ON a.id=e.asset_id WHERE a.show_id=? ORDER BY e.asset_id, e.start", &[json!(show_id)])?;
     let outputs = db::q(c, "SELECT * FROM outputs WHERE show_id=? ORDER BY id", &[json!(show_id)])?;
-    let art = db::q(c, "SELECT id, role, space_id, session_id, name FROM graphics WHERE show_id=? ORDER BY id", &[json!(show_id)])?;
+    let art = db::q(c, "SELECT id, role, space_id, session_id, name FROM graphics WHERE show_id=? AND superseded_by IS NULL ORDER BY id", &[json!(show_id)])?;
     let layouts = db::q(c, "SELECT id, name FROM layouts WHERE show_id=? AND enabled=1 ORDER BY id", &[json!(show_id)])?;
     let any = |content: &str| recs.iter().any(|r| r.content == content);
     let (any_cam, any_slides, any_art) = (any("camera"), any("slides"), art.iter().any(|g| matches!(s(g, "role").as_str(), "overlay" | "card")));

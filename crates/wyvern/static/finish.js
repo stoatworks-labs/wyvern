@@ -166,7 +166,28 @@ PAGES.graphics = async () => {
   const G = S.gfx = S.gfx || { role: '', q: '' };
   const roleName = (k) => ((roles.find((x) => x[0] === k) || [])[1] || k).split(':')[0];
   const read = () => pickFolder('', (path) => formDialog('Read ' + path, [{ key: 'role', label: 'These are', type: 'select', options: [['', 'Tell each one from its folder and name'], ...roles.map(([k, l]) => [k, l])] }], {},
-    async (v) => { const q = await api('POST', `/api/shows/${id}/graphics/scan`, { path, role: v.role }); toast(`${q.found} found, ${q.added} new`); }));
+    async (v) => said(await api('POST', `/api/shows/${id}/graphics/scan`, { path, role: v.role }))));
+  // what a read found: said in a line, and set out when something took the place of something else
+  const said = (q) => {
+    const passed = q.passed || [];
+    toast(`${q.found} found: ${q.added} new, ${(q.changed || []).length} changed, ${(q.same || 0) + (q.updated || 0)} held already${passed.length ? `, ${passed.length} replaced earlier` : ''}`);
+    if (!(q.changed || []).length && !passed.length) return;
+    setTimeout(() => modal('What changed', h('div', {},
+      !(q.changed || []).length ? null : [h('p', {}, `${q.changed.length} piece${q.changed.length > 1 ? 's take' : ' takes'} the place of one the show already held. Nothing was removed: the ones before are still in the list, marked as superseded, and their files are where they were or beside the new ones as OLD.`),
+      h('table', {}, h('thead', {}, h('tr', {}, ['New', 'It is', 'For', 'Takes the place of'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, q.changed.map((ch) => { const se = S.sessions.find((x) => x.id === ch.session_id); return h('tr', {}, h('td', {}, h('b', {}, ch.name)), h('td', {}, roleName(ch.role)),
+          h('td', {}, se ? se.title : ch.space_id ? spaceName(ch.space_id) : 'the whole show'),
+          h('td', {}, ch.note ? ch.note : [(ch.replaces || []).join(', '), ch.kept_as ? h('div', { class: 'sub' }, `kept as “${ch.kept_as}”`) : null])); })))],
+      (q.again || []).length ? [h('h3', {}, 'Made with the artwork before'),
+        h('p', { class: 'sub' }, 'These were made before the change and still carry the earlier artwork. Make them again (Deliverables, Hand-off): what is in an editor\'s folder now is kept beside what is made.'),
+        h('ul', {}, q.again.map((a) => h('li', {}, h('b', {}, a.title), ': ', a.made.join(' and '))))] : null,
+      passed.length ? [h('h3', {}, 'Replaced earlier, and left that way'),
+        h('p', { class: 'sub' }, 'These are the same, byte for byte, as pieces that later ones took the place of, so they are not taken for new: reading an older folder does not undo what came after it. To use one again, tick "and the superseded" over the list, open the piece and choose "Use this one again".'),
+        h('ul', {}, passed.map((p) => h('li', {}, h('b', {}, p.name), p.by ? (p.by === p.name ? ': in its place is one of the same name, read later' : `: in its place is ${p.by}`) : '')))] : null)), 50);
+  };
+  const readPack = () => formDialog('Read a pack that came as a .zip', [{ key: 'path', label: 'The .zip file', placeholder: '/Users/me/Downloads/Graphics.zip', help: 'Its whole path on this computer. It is unpacked into Wyvern\'s own folder (on a Mac with ditto, which copes with accented names) and read from there; the .zip is left as it is.' },
+    { key: 'role', label: 'These are', type: 'select', options: [['', 'Tell each one from its folder and name'], ...roles.map(([k, l]) => [k, l])] }], { path: '', role: '' },
+  async (v) => { if (!v.path.trim()) throw new Error('Say where the .zip file is.'); said(await api('POST', `/api/shows/${id}/graphics/scan`, { path: v.path, role: v.role })); });
   const boxes = (g) => guard(async () => { const b = await api('POST', `/api/shows/${id}/finish/boxes`, { path: g.path }); await api('PUT', `/api/shows/${id}/finish`, { frame: b.frame, windows: b.windows }); closeModal(); toast(b.windows.length + ' boxes taken: see Set-up'); render(); })();
   const edit = (g) => {
     const f = formDialog(g.name, [
@@ -175,23 +196,31 @@ PAGES.graphics = async () => {
       { key: 'session_id', label: 'For the session', type: 'select', numeric: true, options: [['', 'every session'], ...S.sessions.map((x) => [x.id, sessionLabel(x)])] }],
     g, (v) => api('PUT', '/api/graphics/' + g.id, v),
     [g.role === 'overlay' ? h('button', { onclick: () => boxes(g) }, 'Take the boxes from it') : null,
+      g.superseded_by != null ? h('button', { onclick: guard(async () => { const r = await api('POST', `/api/graphics/${g.id}/again`); closeModal();
+        toast(r.replaces.length ? `In use again, in place of ${r.replaces.join(', ')}. Make again anything made with that one.` : 'In use again'); render(); }) }, 'Use this one again') : null,
       h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/graphics/' + g.id); closeModal(); render(); }) }, 'Forget it')]);
     f.grid.prepend(h('img', { src: `/api/graphics/${g.id}/image`, class: 'artbig' }), h('div', { class: 'help mono' }, g.path));
   };
   const q = G.q.toLowerCase();
-  const shown = gs.filter((g) => (!G.role || g.role === G.role) && (!q || [g.name, spaceName(g.space_id), g.note].join(' ').toLowerCase().includes(q)));
+  const old = gs.filter((g) => g.superseded_by != null), now = gs.filter((g) => g.superseded_by == null);
+  // two pieces of one name are told apart by where they lie
+  const seen = new Set(), twice = new Set();
+  gs.forEach((g) => (seen.has(g.name) ? twice : seen).add(g.name));
+  const shown = gs.filter((g) => (G.old || g.superseded_by == null) && (!G.role || g.role === G.role) && (!q || [g.name, spaceName(g.space_id), g.note].join(' ').toLowerCase().includes(q)));
   const sess = (sid) => S.sessions.find((x) => x.id === sid);
   const search = h('input', { placeholder: 'Search', value: G.q, oninput: () => { G.q = search.value; render(); } });
   return [
-    head('Graphics', 'The artwork that goes over, under and around the pictures, and the holding slides that stand between sessions. Read a folder of it: each file is given a role from its folder and name, a space where a folder names one, and a session where its name does or where it is numbered in the day\'s running order.',
-      h('button', { class: 'primary', onclick: read }, 'Read a folder…')),
-    h('div', { class: 'tiles' }, [['', gs.length, 'pieces of artwork'], ...roles.filter(([k]) => gs.some((g) => g.role === k)).map(([k]) => [k, gs.filter((g) => g.role === k).length, roleName(k).toLowerCase() + 's'])]
+    head('Graphics', 'The artwork that goes over, under and around the pictures, and the holding slides that stand between sessions. Read a folder of it, or the .zip it came as: each file is given a role from its folder and name, a space where a folder names one, and a session where its name does or where it is numbered in the day\'s running order.',
+      h('button', { onclick: readPack }, 'Read a .zip…'), h('button', { class: 'primary', onclick: read }, 'Read a folder…')),
+    h('div', { class: 'tiles' }, [['', now.length, 'pieces of artwork'], ...roles.filter(([k]) => now.some((g) => g.role === k)).map(([k]) => [k, now.filter((g) => g.role === k).length, roleName(k).toLowerCase() + 's'])]
       .map(([k, n, l]) => h('div', { class: 'tile click' + (G.role === k ? ' on' : ''), onclick: () => { G.role = k; render(); } }, h('b', {}, n), h('span', {}, l)))),
-    gs.length ? [h('div', { class: 'row' }, search, h('span', { class: 'dimtext' }, `${shown.length} shown`)),
+    gs.length ? [h('div', { class: 'row' }, search, h('span', { class: 'dimtext' }, `${shown.length} shown`),
+      old.length ? h('label', { class: 'sub' }, h('input', { type: 'checkbox', checked: !!G.old, onchange: (e) => { G.old = e.target.checked; render(); } }), ` and the ${old.length} superseded (kept, no longer used)`) : null),
       h('table', {}, h('thead', {}, h('tr', {}, ['', 'Artwork', 'It is', 'For', 'Size', 'How it was placed'].map((t) => h('th', {}, t)))),
         h('tbody', {}, shown.slice(0, 400).map((g) => { const se = sess(g.session_id); return h('tr', { class: 'click', onclick: () => edit(g) },
           h('td', {}, h('img', { src: `/api/graphics/${g.id}/image`, class: 'artthumb', loading: 'lazy' })),
-          h('td', {}, h('b', {}, g.name)), h('td', {}, roleName(g.role)),
+          h('td', {}, h('b', {}, g.name), g.superseded_by != null ? [' ', badge('superseded', 'warn'), h('div', { class: 'sub' }, `${(gs.find((x) => x.id === g.superseded_by) || {}).name || 'a later piece'} took its place${g.superseded_at ? ' on ' + g.superseded_at.slice(0, 10) : ''}; kept as ${baseName(g.path)}`)] : null,
+            twice.has(g.name) ? h('div', { class: 'sub mono' }, 'in ' + g.path.split(/[\\/]/).slice(-4, -1).join('/')) : null), h('td', {}, roleName(g.role)),
           h('td', {}, se ? [h('div', {}, se.title), h('div', { class: 'sub' }, [se.date, (se.start_time || '').slice(0, 5), spaceName(se.space_id), se.speakers].filter(Boolean).join(' · '))] : g.space_id ? spaceName(g.space_id) : h('span', { class: 'dimtext' }, 'the whole show')),
           h('td', { class: 'mono' }, g.width ? `${g.width}×${g.height}` : '', g.duration ? h('div', { class: 'sub' }, dur(g.duration)) : null),
           h('td', { class: 'sub' }, g.note)); })))]

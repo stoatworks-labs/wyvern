@@ -230,6 +230,15 @@ async fn t_delete(State(c): S, Path((table, id)): Path<(String, i64)>) -> R {
     if let Some(why) = blocked {
         return Err(anyhow!(why).into());
     }
+    if table == "graphics" {
+        // What this piece took the place of is in use again; if this piece was itself replaced, they are replaced by
+        // whatever replaced it.
+        let next = row.as_ref().map(|r| r["superseded_by"].clone()).filter(|n| n.is_i64());
+        match next {
+            Some(n) => db::exec(&conn, "UPDATE graphics SET superseded_by=? WHERE superseded_by=?", &[n, json!(id)])?,
+            None => db::exec(&conn, "UPDATE graphics SET superseded_by=NULL, superseded_at=NULL WHERE superseded_by=?", &[json!(id)])?,
+        };
+    }
     if table == "luts" {
         let users = crate::colourapi::lut_users(&conn, id)?;
         if !users.is_empty() {

@@ -108,6 +108,8 @@ the file's flags, and otherwise assumed to be ordinary video. The frame data mat
 because a Sony MXF's header says Rec.709 whatever the camera was set to, and a PXW-FS7's
 sidecar says nothing about colour: its S-Log3 clips are only labelled in their frames.
 Where a camera names S-Log3 and no gamut, S-Gamut3.Cine is assumed and said to be.
+A Sony camera's frame data also names the monitor LUT on its output ("LC-709typA",
+say); it is read when the recording is log.
 Matrix and range come from the flags, or from the picture size when there are none. Up to 24 frames spread through the recording are then measured in the file's
 own pixel format, and these checks (group *Colour* on the Checks page) look at the result:
 
@@ -117,6 +119,7 @@ own pixel format, and these checks (group *Colour* on the Checks page) look at t
 | Colour flags look wrong | the flags contradict each other or the picture, such as an HD file flagged BT.601 |
 | Colour differs from the rest | a recording is not in the format and colour space most recordings of its type in the show are |
 | Looks like log, not flagged | a camera recording is flat and thin with nothing to say it is log. A hint, not a measurement |
+| Log, with another look on the camera's output | a camera recorded a log curve while its output went through a monitor LUT, so anything fed from that output (a live mix, a programme recording) has a look this file does not |
 | Fewer bits than the file has | a 10-bit file's samples all sit on 8-bit steps. Only found when the recorder kept the picture exactly; a lossy codec smears the evidence |
 | Colour not stated | the file has no colour flags at all. Off by default |
 
@@ -138,6 +141,20 @@ Log3G10, F-Log, F-Log2, Apple Log, ACEScct and ACEScc. A transform is applied as
   code values. A camera maker's log LUT as an editor uses it (Sony's S-Log3 LUTs supplied
   with DaVinci Resolve, for one) expects code values and gives a picture; the same LUT
   made for a LUT box gives code values back;
+- a preset set to *Match the live mix* is for a log camera that was recorded beside a
+  live mix. The camera's output, and so the mix, carried the camera's monitor LUT; the
+  neutral ACES rendering does not look like that, and the maker's own LUT for that look
+  does. For each log recording whose camera names its monitor LUT the preset applies
+  the maker's LUT of that name from the LUT library (`SLog3SGamut3.CineToLC-709TypeA`
+  for S-Log3 / S-Gamut3.Cine shown through LC-709 type A), read at data levels, after
+  an offset of -0.02. Recordings that are already Rec.709 pass through; a log recording
+  whose camera names no look goes through ACES, and the note says so. Wyvern does not
+  carry the makers' LUTs: the Colour page lists each look the show's cameras used, says
+  whether its LUT is in the library, and where it finds the file on this computer (in
+  DaVinci Resolve's own LUT folders) takes it in at a click. A preset run without the
+  LUT fails and names the file it wants. An editor's folder carries the LUT beside a
+  log camera clip, with a line in its notes: the LUT, the offset, and that the clip is
+  read at data levels;
 - either kind of preset can add an offset to red, green and blue just before the LUT:
   an exposure trim on a log picture, as the Offset control of a grading program is;
 - the Colour page and `wyvern lut` write `.cube` files to take to a monitor, a LUT box or
@@ -164,6 +181,19 @@ into the result. What was done is noted against each transcode.
   on average, 3.7 at worst. Matrix, range and bit-depth conversions were within 2.8
   codes of 1023. The colour investigation was run on real Sony PXW-FX9 clips and on
   files made with deliberately wrong flags and levels.
+
+- **The look a camera showed.** On the reference job's S-Log3 clip from a PXW-FS7
+  (read where it lies; `cargo test -- --ignored real_look`) the camera's picture was
+  compared with the same camera inside that room's programme recording, at eight
+  moments five minutes apart, placed by sound. Mean red, green and blue stood apart by
+  7.9 percent of full scale as recorded, 9.4 through ACES, 3.2 through the maker's LUT
+  alone, 4.7 through it read at video levels and 1.7 through the preset (the job's own
+  figures: 6 to 7 down to 2.4 to 3.2). On the scratch copy of the job the clip was
+  offloaded, its monitor LUT read ("SonyProf2:LC-709typA", in the first frame, about
+  4 MB into the file), the finding raised, the preset refused for want of the LUT by
+  name, the LUT taken from Resolve's folder, the transcode made and looked at beside
+  the programme, and the session's editor's folder made with the LUT beside the clip
+  and the line in its notes.
 
 Three things ffmpeg (8.1) does had to be worked around, and are tested for:
 
@@ -261,7 +291,22 @@ what is made goes beside them, in the show folder.
    folder of it: each file is given a role from its folder and name (overlay, title
    card, background, header, footer, holding slide), a space where a folder names one,
    and a session where its name names a speaker or where it is numbered in the day's
-   running order. Where a name and a number disagree the name wins, and says so.
+   running order. Where a name and a number disagree the name wins, and says so. A
+   role comes from the nearest folder that names exactly one: a top folder called
+   "Overlays, Speaker Cards, Break Slides" says nothing. A pack that came as a `.zip`
+   is read as it is (unpacked into Wyvern's own folder: on a Mac with `ditto`, which
+   copes with accented names).
+
+   **A pack sent again** is compared by what is in each file, not by its name. A file
+   the show already holds, under any name, is left. One that differs takes the place of
+   what it replaces (the piece of its name, and the piece of its role for its session):
+   that one stays in the list marked *superseded*, its file kept where it was, or
+   beside the new one as `name OLD` where the two share a name. What was made with the
+   earlier artwork is listed, to be made again. A file that is the same as a piece
+   already replaced is not taken for new: reading an older folder does not undo what
+   came after it, and the page says which pieces those were. A replaced piece is put
+   back into use by hand (*Use this one again*), and forgetting a piece gives back what
+   it replaced.
 5. **Talks** — where each talk really starts and ends, from the programme's sound: the
    level of every second, and the main block of continuous sound around the session's
    slot, with pauses bridged. Break music is kept out by the holding slides: while the
@@ -394,7 +439,16 @@ originals only read.
   with a true peak of -1.3 to -1.5 dBFS and a loudness range of 5 to 8 LU.
 - **Graphics**: the job's 91 overlays and 91 title cards were each placed on a session,
   166 by speaker name and running-order number together and 16 by number alone; its
-  four holding slides were told apart from them.
+  four holding slides were told apart from them. The pack the client sent again (a
+  `.zip` of 164 files) was read into the scratch job set back to how it stood before:
+  137 files were held already, 24 took the place of earlier ones (12 overlays and 12
+  title cards, each the pair the job's own log of that pack lists), one was new and two
+  lectern pictures were "other". The log's 25th change is a card changed under an
+  unchanged name: that case is in the unit test, and was run here the other way round
+  (the older card read from the job's kept folder, the pack read again and left as it
+  was, the newer card put back from the page). The twelve older cards, read after the
+  pack, were left replaced. A session's editor's folder made again carried the new
+  overlay, and its timelines name it.
 - **Talks**: all 43 programme recordings of the first day, 39 sessions in the job's own
   list. 36 came out the same to the second with the same edges, one within two seconds;
   the other two are the sessions the job had set by hand, where the sound alone gives
@@ -831,6 +885,7 @@ crates/wyvern/src
   colour.rs     colour spaces, ACES transforms, LUTs
   colourscan.rs what colour a recording is in, and its levels
   convert.rs    the ffmpeg chain for a preset's colour settings
+  look.rs       the look a log camera's output carried, and the maker's LUT for it
   colourapi.rs  HTTP API for colour and the LUT library
   transcode.rs  ffmpeg presets
   finish.rs     finishing settings, boxes, what has been made   (finishing)
@@ -838,7 +893,7 @@ crates/wyvern/src
   sync.rs       placing a recording by its sound
   soundfix.rs   dropout repair, voice track
   camsound.rs   a programme recording's sound taken from its camera: too quiet, dead, a break
-  graphics.rs   artwork: roles, and which session each piece is for
+  graphics.rs   artwork: roles, which session each piece is for, a pack sent again
   talks.rs      where each talk starts and ends
   render.rs     layouts, and building a session from its parts
   board.rs      what there is for each session: the Deliverables table
@@ -962,9 +1017,17 @@ crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
   clips; S-Log2, the other S-Log3 label, HLG, PQ and the S-Gamut labels are from the
   published lists. Other makers' recordings are known by their flags or tags, or set by
   hand.
-- Colour: the ACES output transform is a neutral rendering, not a camera's own look. A
-  log camera recorded beside a live mix that carried the camera's monitor LUT matches
-  that mix far better through the maker's LUT (with an offset) than through ACES.
+- Colour: the ACES output transform is a neutral rendering, not a camera's own look;
+  *Match the live mix* is for that. The monitor LUT is read from Sony MXF frame data
+  only, and one name has been seen in a real file ("SonyProf2:LC-709typA", from a
+  PXW-FS7): Sony's other looks are matched to their LUT names by the same rule,
+  untried. The offset of -0.02 is what one job found for one camera; a preset can set
+  another. Wyvern carries no maker's LUTs: the file has to be on the computer, or be
+  brought to it.
+- Graphics: which of two pieces is the newer is decided by the order they are read in,
+  not by dates in the files. Unpacking a `.zip` anywhere but on a Mac uses a built-in
+  reader that has not been run.
+- Captions and a who-speaks-when list are not made: Wyvern has no transcriber.
 - Colour: only the colour space can be set by hand. A recording with a wrong range or
   matrix flag is reported, and still converted as flagged.
 - Colour: a LUT that gives code values, into a video-range result, clips anything it

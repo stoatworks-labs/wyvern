@@ -560,7 +560,7 @@ function colourSection(a, cat, one, act) {
     c.model === 'rgb' ? null : ['Matrix', `${MATRIX[c.matrix] || c.matrix} (${c.matrix_why})`],
     ['Range', `${c.range === 'full' ? 'full' : 'video'} (${c.range_why})`],
     ['Flags', flags],
-    cam ? ['Camera', [cam.make, cam.model, cam.gamma && 'gamma ' + cam.gamma, cam.gamut && 'gamut ' + cam.gamut].filter(Boolean).join(' · ') + (cam.from ? ` (${cam.from})` : '')] : null,
+    cam ? ['Camera', [cam.make, cam.model, cam.gamma && 'gamma ' + cam.gamma, cam.gamut && 'gamut ' + cam.gamut, cam.monitor_lut && 'monitor LUT ' + cam.monitor_lut.split(':').pop()].filter(Boolean).join(' · ') + (cam.from ? ` (${cam.from})` : '')] : null,
     c.hdr ? ['HDR', Object.entries(c.hdr).map(([k, v]) => k.replace(/_/g, ' ') + ' ' + v).join(' · ')] : null,
     l ? ['Levels', h('div', {}, `${c.model === 'yuv' ? 'luma' : 'RGB'} ${l.y.min}–${l.y.max} of 1023; middle 98% ${l.y.p01}–${l.y.p99}, median ${l.y.p50}`,
       c.model === 'yuv' ? h('div', { class: 'sub' }, `chroma ${l.c.min}–${l.c.max}; ${pct(l.below_black)} below video black, ${pct(l.above_white)} above video white`) : null,
@@ -697,6 +697,12 @@ PAGES.colour = async () => {
     h('p', { class: 'dimtext' }, 'A colour space set by hand overrides what was found, for transforms and for the "differs from the rest" check. Levels are measured from up to 24 frames spread through each recording, in the file\'s own pixel format.'),
     c.findings.length ? [h('h2', {}, 'Findings'), h('table', {}, h('thead', {}, h('tr', {}, ['Recording', 'Check', 'What was found'].map((t) => h('th', {}, t)))),
       h('tbody', {}, c.findings.map((f) => h('tr', { class: 'click', onclick: () => openAsset(f.asset_id) }, h('td', {}, f.file_name), h('td', {}, checkName[f.check] || f.check, ' ', badge(f.conf, f.conf === 'low' ? '' : 'warn')), h('td', {}, f.note)))))] : null,
+    (c.looks || []).length ? [h('h2', {}, 'Log recordings and the look their cameras showed'),
+      h('table', {}, h('thead', {}, h('tr', {}, ['Recorded in', 'Monitor LUT on the camera\'s output', 'Recordings', 'The maker\'s LUT for that look', ''].map((t) => h('th', {}, t)))),
+        h('tbody', {}, c.looks.map((k) => h('tr', {}, h('td', {}, k.label), h('td', {}, h('b', {}, k.shown), h('div', { class: 'sub' }, k.monitor)), h('td', {}, String(k.count)),
+          h('td', {}, k.lut ? [badge('in the library', 'ok'), ' ', k.lut.name] : [badge('not in the library', 'warn'), ' ', k.wanted || 'the maker\'s own LUT for this look', k.here ? h('div', { class: 'sub' }, 'On this computer: ' + k.here) : h('div', { class: 'sub' }, 'Not found on this computer. Add the .cube file to the LUT library below.')]),
+          h('td', {}, !k.lut && k.here ? h('button', { class: 'small', onclick: guard(async () => { const l = await api('POST', '/api/luts/take', { path: k.here }); toast(`${l.name} is in the LUT library`); await render(); }) }, 'Take it into the library') : null))))),
+      h('p', { class: 'dimtext' }, 'A camera set to a log curve records a flat picture and puts another on its output: anything fed from that output, a live mix or a programme recording, has the monitor LUT\'s look. The neutral way out of log (through ACES) does not give that look; the maker\'s own LUT for it does, with an offset of −0.02 ahead of it. A transcode preset set to "Match the live mix" applies it to each such recording, and an editor\'s folder carries the LUT beside the camera clip with a note. The monitor LUT\'s name is read from the frames of Sony MXF files.')] : null,
     h('h2', {}, 'A LUT through ACES'),
     h('div', { class: 'card' }, h('div', { class: 'form' },
       h('label', {}, 'From'), pickOf('from', cat.spaces.map((s) => [s.id, `${s.group}: ${s.name}`])),
@@ -754,6 +760,7 @@ PAGES.transcode = async () => {
     if (!c) return '';
     const out = [];
     if (c.transform === 'aces') out.push(`${!c.from || c.from === 'auto' ? 'each recording\'s own space' : nameOf(cat.spaces, c.from) || c.from} → ${nameOf(cat.targets, c.to) || nameOf(cat.spaces, c.to) || c.to}`);
+    if (c.transform === 'maker') out.push('each log camera through the maker\'s LUT for the look it showed' + (c.offset == null ? ', offset −0.02' : ''));
     if (c.transform === 'lut') {
       const dataIn = c.levels === 'data', dataOut = c.levels_out ? c.levels_out === 'data' : dataIn;
       out.push(`LUT "${nameOf(luts, c.lut_id) || 'missing'}"` + (dataIn && dataOut ? ' at data levels' : dataIn ? ', code values in, picture out' : dataOut ? ', picture in, code values out' : ''));
@@ -769,22 +776,22 @@ PAGES.transcode = async () => {
     const c0 = p.colour || {};
     const pickC = (opts, v) => fieldInput({ type: 'select', options: opts }, v == null ? '' : v);
     const C = {
-      transform: pickC([['', 'Leave it as it is'], ['aces', 'Transform through ACES'], ['lut', 'Apply a LUT from the library']], c0.transform === 'none' ? '' : c0.transform),
+      transform: pickC([['', 'Leave it as it is'], ['aces', 'Transform through ACES'], ['maker', 'Match the live mix: the maker\'s LUT for the look each camera showed'], ['lut', 'Apply a LUT from the library']], c0.transform === 'none' ? '' : c0.transform),
       from: pickC([['auto', 'Whatever each recording is in'], ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name}`])], c0.from || 'auto'),
       to: pickC([...cat.targets.map((t) => [t.id, t.name]), ...cat.spaces.map((s) => [s.id, `${s.group}: ${s.name} (no tone mapping)`])], c0.to || 'aces_rec709'),
       lut_id: pickC(luts.length ? luts.map((l) => [l.id, l.name]) : [['', 'No LUTs in the library yet: add them on the Colour page']], c0.lut_id),
       levels: pickC([['video', 'A picture with black at 0 and white at 1: video levels opened out, as editors and ffmpeg do'], ['data', 'The code values as they are in the file (data levels)']], c0.levels || 'video'),
       levels_out: pickC([['', 'The same as it expects'], ['video', 'A picture with black at 0 and white at 1'], ['data', 'Code values, with video levels in them']], c0.levels_out || ''),
-      offset: fieldInput({ type: 'number', placeholder: '0' }, c0.offset || ''),
+      offset: fieldInput({ type: 'number', placeholder: '0' }, c0.offset != null ? c0.offset : c0.transform === 'maker' ? -0.02 : ''),
       tag: pickC(cat.tags.map((t) => [t.id, t.name]), c0.tag || ''),
       pix: pickC([['', 'As the recording, or as the ffmpeg options say'], ...cat.pix.map((x) => [x.id, `${x.name} (${x.id})`])], c0.pix),
       matrix: pickC([['', 'Automatic: the target\'s, else the recording\'s'], ...cat.matrices.map((m) => [m.id, m.name])], c0.matrix),
       range: pickC([['', 'As the recording'], ...cat.ranges.map((r) => [r.id, r.name])], c0.range),
     };
-    const rowsOf = { aces: ['from', 'to', 'offset'], lut: ['lut_id', 'levels', 'levels_out', 'offset', 'tag'] };
+    const rowsOf = { aces: ['from', 'to', 'offset'], maker: ['offset', 'tag'], lut: ['lut_id', 'levels', 'levels_out', 'offset', 'tag'] };
     const LABEL = { transform: 'Colour', from: 'From', to: 'To', lut_id: 'LUT', levels: 'The LUT expects', levels_out: 'The LUT gives', offset: 'Offset first', tag: 'Flag the result as', pix: 'Pixel format', matrix: 'YUV matrix', range: 'Range' };
     const HELP = {
-      transform: 'Done ahead of any filters in the options above. Audio-only presets (-vn) are left alone.',
+      transform: 'Done ahead of any filters in the options above. Audio-only presets (-vn) are left alone. "Match the live mix" is for a log camera recorded beside a mix that took the camera\'s output: each such recording gets the maker\'s LUT for the monitor LUT its camera names (it has to be in the LUT library: see the Colour page), read at data levels; recordings that are already Rec.709 pass through untouched.',
       from: 'Recordings that are already Rec.709 or sRGB pass through untouched when this is left to each recording.',
       levels_out: 'A camera maker\'s log LUT as an editor uses it (Sony\'s S-Log3 LUTs supplied with Resolve, for one) expects code values and gives a picture. The same LUT made for a LUT box gives code values back.',
       offset: 'Added to red, green and blue just before the LUT or transform, as a fraction of its input scale: an exposure trim on a log picture. −0.02 darkens a little; on S-Log3 code values 0.077 is one stop. Leave empty for none.',
@@ -793,13 +800,14 @@ PAGES.transcode = async () => {
     const cells = {};
     const colourRows = ['transform', 'from', 'to', 'lut_id', 'levels', 'levels_out', 'offset', 'tag', 'pix', 'matrix', 'range'].flatMap((k) => (cells[k] = [h('label', {}, LABEL[k]), C[k], HELP[k] ? h('div', { class: 'help' }, HELP[k]) : null].filter(Boolean)));
     const show = () => { for (const k of new Set(Object.values(rowsOf).flat())) for (const el of cells[k]) el.hidden = !(rowsOf[C.transform.value] || []).includes(k); };
-    C.transform.onchange = show;
+    C.transform.onchange = () => { if (C.transform.value === 'maker' && C.offset.value === '') C.offset.value = -0.02; show(); };
     const readColour = () => {
       const t = C.transform.value, out = { transform: t || 'none' };
       if (t === 'aces') Object.assign(out, { from: C.from.value, to: C.to.value });
       if (t === 'lut') Object.assign(out, { lut_id: C.lut_id.value === '' ? null : Number(C.lut_id.value), levels: C.levels.value, tag: C.tag.value });
       if (t === 'lut' && C.levels_out.value) out.levels_out = C.levels_out.value;
-      if (t && Number(C.offset.value)) out.offset = Number(C.offset.value);
+      if (t && (Number(C.offset.value) || (t === 'maker' && C.offset.value !== ''))) out.offset = Number(C.offset.value);
+      if (t === 'maker' && C.tag.value) out.tag = C.tag.value;
       for (const k of ['pix', 'matrix', 'range']) if (C[k].value) out[k] = C[k].value;
       return Object.keys(out).length === 1 && !t ? null : out;
     };

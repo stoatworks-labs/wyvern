@@ -22,13 +22,14 @@ system tray. Two strands of work sit on one shared core:
 
 Everything is in one SQLite file (`wyvern.db`) in the data folder.
 
-**Status: 0.1.0.** Early. The recording and finishing strands have been run end to end
-on one real two-day conference; see *Known gaps* for what has not been tried. MIT
+**Status: 0.2.0.** Early. The recording and finishing strands have been run end to end
+on one real two-day conference, and the cache and cloud steps against a real Nextcloud
+and a real SMB share; see *Known gaps* for what has not been tried. MIT
 licence (see `LICENSE`).
 
 ## Install
 
-Download `wyvern-0.1.0-macos-universal.tar.gz` from the release page, unpack it and
+Download `wyvern-0.2.0-macos-universal.tar.gz` from the release page, unpack it and
 run `wyvern`. The binary is not signed or notarised, so macOS stops it the first time:
 either right-click it in the Finder and choose Open, or clear the download mark with
 `xattr -d com.apple.quarantine wyvern`. It needs `ffmpeg` and `ffprobe` (below).

@@ -139,6 +139,12 @@ LUT without starting the server; `wyvern lut --list` names the colour spaces.
 
 1. **Storage** — add locations (local, DAS, NAS mount, cloud or rclone remote), pick a
    standard (how many copies, verified how) and a cascade (write to X, then copy to Y).
+   For footage that is already where it is kept (a job brought in before Wyvern, or a
+   drive that is the archive), a location *where the footage already is* is a folder on
+   the same disk: what goes there is cloned (APFS, or a Linux disk with reflinks), which
+   takes no room and leaves the originals as they are. Each clone is still read through
+   for its hash, and is recorded as made by cloning: it is not a second copy, and the
+   cache is never cleared on the strength of one.
 2. **Offload** — point at a card or folder. Every file is read with ffprobe, sorted, and
    copied through the cascade. Copies are written to a temporary name, hashed while
    being written (xxHash64 or SHA-256), renamed, then read back and compared. The source

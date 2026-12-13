@@ -174,7 +174,7 @@ pub(crate) struct Outcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fs_copy(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, verify: &str, known: &mut Option<String>, mtime: i64, tick: &mut dyn FnMut(u64)) -> Result<Outcome> {
+pub(crate) fn fs_copy(ctx: &Ctx, job: i64, loc: &Value, src: &Path, dest: &Path, algo: &str, verify: &str, known: &mut Option<String>, mtime: i64, tick: &mut dyn FnMut(u64)) -> Result<Outcome> {
     let size = std::fs::metadata(src)?.len();
     let done = |method: &'static str, hash: Option<String>| Outcome {
         status: if method == "none" { "copied" } else { "verified" },
@@ -202,6 +202,26 @@ pub(crate) fn fs_copy(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, 
     let dir = dest.parent().ok_or_else(|| anyhow!("bad destination"))?;
     std::fs::create_dir_all(dir).map_err(|e| anyhow!("cannot create {}: {e}", dir.display()))?;
     let tmp = dir.join(format!(".{}.wyvern-part", dest.file_name().unwrap_or_default().to_string_lossy()));
+    // A location kept where the footage already is: a clone on the source's own disk,
+    // which takes no room. It is not a second copy, and is recorded as made by cloning,
+    // which proves nothing about another disk. Every byte is still read for its hash.
+    if clones(loc) && same_disk(src, dir) && clone(src, &tmp) {
+        let h = match stream(ctx, job, &tmp, None, algo, tick) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        if known.as_ref().is_some_and(|k| *k != h) {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("{} no longer matches the checksum taken when it was first read", src.display());
+        }
+        *known = Some(h.clone());
+        let _ = filetime::set_file_mtime(&tmp, filetime::FileTime::from_unix_time(mtime, 0));
+        std::fs::rename(&tmp, dest)?;
+        return Ok(done("clone", Some(h)));
+    }
     let copied = stream(ctx, job, src, Some(&tmp), algo, tick);
     let h = match copied {
         Ok(h) => h,
@@ -408,7 +428,7 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
                     let way = make_way(&ctx.db(), &asset, &dest);
                     match way {
                         Err(e) => Err(anyhow!("the file this one replaced could not be set aside at {}: {e}", dest.display())),
-                        Ok(_) => fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick),
+                        Ok(_) => fs_copy(ctx, job.id, loc, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick),
                     }
                 };
                 if res.is_ok() {
@@ -555,6 +575,37 @@ pub fn hash_file(path: &Path, algo: &str) -> Result<String> {
     Ok(h.hex())
 }
 
+/// A location of the kind kept where the footage already is, which clones what is on
+/// its own disk rather than copy it.
+pub fn clones(loc: &Value) -> bool {
+    s(loc, "kind") == "inplace"
+}
+
+/// Whether two places are on one disk, where a clone can be made.
+fn same_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// A clone of `src` at `dst` (APFS, or reflinks on Linux), or false where the disk
+/// cannot make one: nothing is then copied in full here.
+fn clone(src: &Path, dst: &Path) -> bool {
+    let flag = if cfg!(target_os = "macos") { "-c" } else { "--reflink=always" };
+    let ok = cfg!(unix) && std::process::Command::new("cp").arg(flag).arg(src).arg(dst).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false) && dst.is_file();
+    if !ok {
+        let _ = std::fs::remove_file(dst);
+    }
+    ok
+}
+
 /// Copy one file to `dest` on a filesystem and read it back; errors if it differs.
 pub fn copy_verified(src: &Path, dest: &Path) -> Result<String> {
     if let Some(d) = dest.parent() {
@@ -626,6 +677,43 @@ pub fn work_root(c: &rusqlite::Connection, show: &Value) -> Result<Option<PathBu
 mod tests {
     use super::*;
     use std::sync::{mpsc, Arc};
+
+    /// Storage on the source's own disk gets a clone, read through for its hash, and says
+    /// so; a file that has changed since its card was read is still refused.
+    #[test]
+    fn storage_on_the_sources_disk_gets_a_clone() {
+        let dir = std::env::temp_dir().join(format!("wyvern-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (card, store) = (dir.join("card"), dir.join("store"));
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let clip = card.join("A001.mxf");
+        std::fs::write(&clip, (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        let ctx = Ctx { db: std::sync::Mutex::new(db::open(&dir.join("t.db")).unwrap()), data_dir: dir.clone(), cancels: std::sync::Mutex::new(Default::default()) };
+        let want = hash_file(&clip, "xxh64").unwrap();
+        let dest = store.join("show/A001.mxf");
+        let mut known = Some(want.clone());
+        let o = fs_copy(&ctx, 0, &json!({"kind": "inplace"}), &clip, &dest, "xxh64", "checksum", &mut known, 1765000000, &mut |_| {}).unwrap();
+        // a disk that cannot clone (not APFS, no reflinks) copies as before
+        let cloned = o.method == "clone";
+        if !cloned {
+            assert_eq!(o.method, "checksum");
+        }
+        assert_eq!((o.status, o.hash.as_deref()), ("verified", Some(want.as_str())));
+        assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&clip).unwrap());
+        assert!(std::fs::read_dir(store.join("show")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".wyvern-part")));
+        // the card's checksum no longer matches: refused, nothing left behind
+        let mut wrong = Some("0000000000000000".to_string());
+        assert!(fs_copy(&ctx, 0, &json!({"kind": "inplace"}), &clip, &store.join("show/B.mxf"), "xxh64", "checksum", &mut wrong, 0, &mut |_| {}).is_err());
+        assert!(!store.join("show/B.mxf").exists() && !store.join("show/.B.mxf.wyvern-part").exists());
+        if cfg!(target_os = "macos") {
+            assert!(cloned, "APFS clones");
+        }
+        // any other kind of location is a copy of its own, on whatever disk
+        let o = fs_copy(&ctx, 0, &json!({"kind": "local"}), &clip, &store.join("show/C.mxf"), "xxh64", "checksum", &mut known, 0, &mut |_| {}).unwrap();
+        assert_eq!(o.method, "checksum");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A recording copied into the show's storage the way the copy job does it, saying how far it has gone as it
     /// goes. Saying so takes the database, so the copy must not be holding it: on the reference job's footage it

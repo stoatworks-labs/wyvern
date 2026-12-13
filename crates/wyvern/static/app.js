@@ -367,7 +367,7 @@ function custodyBox(aid) {
   return box;
 }
 
-const KINDS = [['local', 'Local storage'], ['das', 'DAS (direct-attached)'], ['nas', 'NAS (mounted share)'], ['cloud', 'Cloud service (via rclone)'], ['rclone', 'rclone endpoint']];
+const KINDS = [['local', 'Local storage'], ['das', 'DAS (direct-attached)'], ['nas', 'NAS (mounted share)'], ['cloud', 'Cloud service (via rclone)'], ['rclone', 'rclone endpoint'], ['inplace', 'Where the footage already is (clones, takes no room)']];
 const isRemote = (k) => k === 'cloud' || k === 'rclone';
 async function storagePage(show) {
   const [locs, stds, cascades, st, up] = await Promise.all([get('/api/t/storage_locations'), get('/api/t/storage_standards'), get('/api/t/cascades'), show ? get(`/api/shows/${show.id}/storage`) : null, show ? get(`/api/shows/${show.id}/uploads`) : {}]);
@@ -376,7 +376,7 @@ async function storagePage(show) {
     const f = formDialog(l.id ? 'Edit storage location' : 'New storage location', [
       { key: 'name', label: 'Name', help: 'e.g. "RAID A", "Office NAS", "B2 archive".' },
       { key: 'kind', label: 'Kind', type: 'select', options: KINDS },
-      { key: 'path', label: 'Path or remote', help: 'A folder for local, DAS and NAS storage. For cloud and rclone, a remote and path as rclone writes it: remote:bucket/folder.' + (S.meta.remotes.length ? ' Remotes configured here: ' + S.meta.remotes.join(' ') : S.meta.tools.rclone ? ' No rclone remotes are configured on this machine yet.' : ' rclone is not installed.') },
+      { key: 'path', label: 'Path or remote', help: 'A folder for local, DAS and NAS storage. Where the footage already is: a folder on the same disk as the recordings, which clones them there rather than copying (APFS, or a Linux disk with reflinks); a clone takes no room, and is not a second copy. For cloud and rclone, a remote and path as rclone writes it: remote:bucket/folder.' + (S.meta.remotes.length ? ' Remotes configured here: ' + S.meta.remotes.join(' ') : S.meta.tools.rclone ? ' No rclone remotes are configured on this machine yet.' : ' rclone is not installed.') },
       { key: 'enabled', label: 'In use', type: 'check' },
       { key: 'notes', label: 'Notes', type: 'textarea' },
     ], l, (v) => l.id ? api('PUT', '/api/t/storage_locations/' + l.id, v) : api('POST', '/api/t/storage_locations', v),

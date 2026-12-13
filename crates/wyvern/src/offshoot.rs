@@ -127,7 +127,7 @@ pub fn onward(ctx: &Ctx, job: &Job) -> Result<()> {
             jobs::progress(ctx, job.id, moved as f64 / (size * 2) as f64, &label);
         }
     };
-    let res = storage::fs_copy(ctx, job.id, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick);
+    let res = storage::fs_copy(ctx, job.id, &loc, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick);
     let c = ctx.db();
     let path = dest.to_string_lossy().to_string();
     let (status, method, hash, err) = match &res {

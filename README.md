@@ -642,6 +642,12 @@ originals only read.
   as clips of the event. Clips that start partway into a 50p or 29.97p file, at the
   timeline's 25p frames, came in without a warning too. Imported a second time into the
   same library, the project came in beside the first as "… 1".
+  The Premiere XML of a session was imported into Premiere Pro 2027 (27.0.1, File >
+  Import, into a new project): it came in without a warning as a 25p sequence starting at
+  11:14:55:00, each recording at its own rate (50p, 29.97p, 25p, 48 kHz) and linked;
+  the programme on V1 and A1/A2 switched on, the cameras, slides and the desk's WAV (from
+  5 s into the file) in place and switched off, every clip at its frame, and the marker
+  on the black.
 - **Final Cut Pro, kept up to date**: the link was run against Final Cut Pro 12.3 on the
   same made-up show, reading what each library held from the library itself. Turned on,
   it sent the show's 11 recordings to a library that was not there yet: Final Cut made
@@ -1420,8 +1426,9 @@ stands at 127 passing.
   since Resolve was shown it is said when Resolve is pointed at the storage, and given
   a new name only in an editor's folder.
 - Final Cut Pro and Premiere Pro: the FCPXML has been imported into Final Cut Pro 12.3
-  for one session of made-up recordings, not for a real show's; the Premiere XML has
-  not been opened in Premiere (it was not on the machine). Both carry tracks, clips,
+  and the Premiere XML into Premiere Pro 2027, each for one session of made-up
+  recordings, not for a real show's. Premiere is handed a file: nothing keeps a Premiere
+  project up to date as the job goes on. Both carry tracks, clips,
   switched-off tracks and markers; neither carries grades, levels or the output
   layouts.
 - Final Cut Pro, kept up to date: run on one Mac, against made-up recordings. It only

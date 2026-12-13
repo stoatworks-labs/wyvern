@@ -29,13 +29,21 @@ licence (see `LICENSE`).
 
 ## Install
 
-Download `wyvern-0.2.0-macos-universal.tar.gz` from the release page, unpack it and
-run `wyvern`. The binary is not signed or notarised, so macOS stops it the first time:
-either right-click it in the Finder and choose Open, or clear the download mark with
-`xattr -d com.apple.quarantine wyvern`. It needs `ffmpeg` and `ffprobe` (below).
+**macOS** (Apple silicon and Intel): download `Wyvern-0.3.0-macos.dmg` from the release
+page, open it and drag Wyvern to Applications. It runs in the menu bar, with no Dock
+icon. The app is not signed with a Developer ID or notarised, so macOS stops it the
+first time: right-click it in Applications and choose Open (or clear the download mark
+with `xattr -dr com.apple.quarantine /Applications/Wyvern.app`). It needs `ffmpeg` and
+`ffprobe` (below). For a terminal, or headless on a Mac, the same program is in
+`wyvern-0.3.0-macos-universal.tar.gz`.
 
-Other systems: build from source as below. Wyvern is written to run on Linux and
-Windows too, but has only been run on macOS.
+**Headless, on a server**: `wyvern-0.3.0-docker.tar.gz` is the source with its
+`Dockerfile` and `compose.yaml`: unpack it, change `compose.yaml` to your paths, and
+`docker compose up -d` (see [Headless, in a container](#headless-in-a-container)).
+
+**Windows**: Wyvern builds for Windows, and `packaging/windows/build.sh` makes an
+installer, but it has never been run on Windows, so there is none on the release page
+yet. **Linux** (with a desktop): build from source as below.
 
 ## Run
 
@@ -1360,6 +1368,10 @@ crates/wyvern/src
 crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
                        corrections and reports), and resolve_link.py
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
+packaging
+  macos/build.sh     Wyvern.app (universal) in a disk image, and the bare binary
+  macos/icon.py      the app icon, drawn from the tray's
+  windows/build.sh   wyvern.exe, cross-built with cargo-xwin, in an NSIS installer
 ```
 
 ## The dry run before 0.1.0

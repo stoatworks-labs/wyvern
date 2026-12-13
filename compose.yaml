@@ -1,0 +1,38 @@
+# Wyvern, headless, in a container: docker compose up -d, then open
+# http://<this host>:47600 and give the password in wyvern_password.txt (any user name).
+#
+# Paths on the left are this host's; change them to yours. Wyvern sees them as the
+# paths on the right, and those are the paths to use in its Storage page.
+services:
+  wyvern:
+    build: .
+    image: wyvern:latest
+    restart: unless-stopped
+    ports:
+      - "47600:47600"
+    environment:
+      WYVERN_PASSWORD_FILE: /run/secrets/wyvern_password
+      TZ: Europe/London
+    secrets:
+      - wyvern_password
+    # The user the files are written as. 1000:1000 is the image's own; on Unraid,
+    # for one, shares are owned by 99:100.
+    # user: "99:100"
+    volumes:
+      # the database, snapshots and reports
+      - ./data:/data
+      # where card readers and drives are mounted on this host: each folder in it is
+      # offered as a source to offload. rslave lets a card put in after the start show up.
+      - type: bind
+        source: /media
+        target: /media
+        bind:
+          propagation: rslave
+      # storage the cascade copies to: a NAS share, a RAID, a second drive
+      - /mnt/storage:/storage
+      # rclone's own config, for cloud steps (rclone.conf in this folder)
+      - ./rclone:/config/rclone
+
+secrets:
+  wyvern_password:
+    file: ./wyvern_password.txt

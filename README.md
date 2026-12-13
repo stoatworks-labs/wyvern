@@ -62,14 +62,49 @@ cargo run --release
 
 Opens `http://127.0.0.1:47600/` and puts an icon in the menu bar (Open / Quit).
 
-| Flag | |
-| --- | --- |
-| `--bind HOST:PORT` | address to serve on (default `127.0.0.1:47600`) |
-| `--data-dir DIR` | where the database and inspection snapshots live (default: the OS app-data folder, `wyvern/`) |
-| `--headless` | no tray icon; run until interrupted |
-| `--no-open` | do not open the browser at start |
+| Flag | Environment | |
+| --- | --- | --- |
+| `--bind HOST:PORT` | `WYVERN_BIND` | address to serve on (default `127.0.0.1:47600`) |
+| `--data-dir DIR` | `WYVERN_DATA_DIR` | where the database and inspection snapshots live (default: the OS app-data folder, `wyvern/`) |
+| `--headless` | `WYVERN_HEADLESS=1` | no tray icon and no browser opened; run until stopped (Ctrl-C or SIGTERM) |
+| `--no-open` | | do not open the browser at start |
+| `--media-root DIR` (repeatable) | `WYVERN_MEDIA_ROOTS` (`:`-separated) | folders whose folders are the drives and cards offered to offload from; the folder picker starts in the first. Default `/Volumes` on a Mac, `/media`, `/mnt` and `/run/media` elsewhere |
+| `--password-file FILE` | `WYVERN_PASSWORD`, `WYVERN_PASSWORD_FILE` | the UI's password |
+| `--no-auth` | `WYVERN_NO_AUTH=1` | serve beyond this machine with no password |
 
-There is no login: keep it bound to localhost unless the network is trusted.
+A flag wins over the environment. On `127.0.0.1` nothing else can reach the UI, and it
+asks for nothing. Bound to anything else, it asks for the password (HTTP Basic: the
+browser asks once, with any user name) everywhere but `/healthz`, and it will not start
+without one unless `--no-auth` says the network in front of it does the checking. A
+change is only taken from Wyvern's own page, so another site cannot post to it with a
+password the browser has kept. It is plain HTTP: across anything but a network you
+trust, put it behind a proxy that does TLS.
+
+`wyvern health [HOST:PORT]` asks a running Wyvern whether it is up (exit 0 if so), for
+a container's health check.
+
+### Headless, in a container
+
+The repository builds an image with no tray: the server, the browser UI, `ffmpeg`,
+`ffprobe` and `rclone` on Debian, as user 1000. LibreOffice (deck to PDF) is large and
+is added only with `--build-arg LIBREOFFICE=1`.
+
+```bash
+docker build -t wyvern .
+echo 'a long password' > wyvern_password.txt
+docker compose up -d
+```
+
+[`compose.yaml`](compose.yaml) is the example to change: the password as a secret, the
+database in `./data`, the host's `/media` (where card readers mount) as the media root,
+a storage share at `/storage`, and rclone's config in `./rclone`. Paths in Wyvern are
+the container's, so a storage location is `/storage/...`. A card put in after the
+container started shows up only if its mount propagates (`rslave` in the example).
+
+Built and checked so far: the headless binary builds for Linux on x86_64 and arm64,
+and on a Mac it was run headless on the network, asking for the password, answering
+`/healthz`, refusing a change posted from another site and stopping on SIGTERM. The
+image itself has not been built or run yet.
 
 `WYVERN_STATIC=crates/wyvern/static` serves the UI from disk instead of the copy compiled
 into the binary, for UI work without rebuilding.
@@ -1283,6 +1318,11 @@ stands at 127 passing.
 
 ## Known gaps
 
+- Headless and in a container: the Linux build compiles (x86_64 and arm64) but has not
+  been run on Linux, and the image has not been built or run. The password is one,
+  shared, with no users or roles, over plain HTTP unless a proxy adds TLS. The warnings
+  that a copy is running on battery or over a slow USB link ask the Mac (`pmset`,
+  `ioreg`) and are simply absent elsewhere.
 - Reports: the PDF needs Chrome, Chromium, Edge or Brave on the computer; without one
   the report is still made and its page prints from any browser. A PowerPoint, Keynote
   or OpenDocument deck is shown by its first slide only (make a PDF of it for more), and

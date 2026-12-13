@@ -1,6 +1,14 @@
 'use strict';
 // Wyvern UI. No framework: h() builds DOM, pages re-render from fetched state.
 
+// Opened as http://user:password@host/ (a headless Wyvern asks for a password), a
+// browser will not fetch a path relative to that address. The origin never carries
+// the password, and the browser already has it for the site.
+{
+  const fetchAt = window.fetch.bind(window);
+  window.fetch = (url, opts) => fetchAt(typeof url === 'string' && url.startsWith('/') ? location.origin + url : url, opts);
+}
+
 const $ = (id) => document.getElementById(id);
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);

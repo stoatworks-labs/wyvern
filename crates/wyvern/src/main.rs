@@ -3,6 +3,7 @@
 //! strand is `probe`, `sort`, `storage`, `inspect` and `transcode`; the presentation
 //! strand is `decks`, `pptx`, `deckcheck`, `fonts` and `deckmedia`. `jobs` drives both.
 
+mod access;
 mod api;
 mod board;
 mod camsound;
@@ -98,10 +99,57 @@ struct Args {
     data_dir: Option<PathBuf>,
     headless: bool,
     open: bool,
+    password: Option<String>,
+    no_auth: bool,
+    media_roots: Vec<PathBuf>,
+}
+
+const HELP: &str = "\
+  --bind HOST:PORT        address to serve the UI on (default 127.0.0.1:47600)
+  --data-dir DIR          where the database and snapshots live
+  --headless              no tray icon and no browser opened; run until stopped
+  --no-open               do not open the browser at start
+  --media-root DIR        a folder whose folders are drives and cards to offload
+                          from (repeat it for more; default /Volumes on a Mac,
+                          /media, /mnt and /run/media elsewhere)
+  --password-file FILE    the UI's password, read from a file
+  --no-auth               serve beyond this machine with no password
+
+Every option can be set in the environment instead, which a container wants:
+  WYVERN_BIND, WYVERN_DATA_DIR, WYVERN_HEADLESS=1, WYVERN_MEDIA_ROOTS (separated
+  by ':'), WYVERN_PASSWORD or WYVERN_PASSWORD_FILE, WYVERN_NO_AUTH=1.
+A flag wins over the environment.
+
+Served on anything but this machine (127.0.0.1, ::1), Wyvern asks for the password
+and refuses to start without one unless --no-auth is given.";
+
+fn env_on(key: &str) -> bool {
+    std::env::var(key).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(false)
+}
+
+fn read_password(file: &std::path::Path) -> Result<String> {
+    let s = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("cannot read the password file {}: {e}", file.display()))?;
+    // a secrets file usually ends in a newline that is not part of the password
+    Ok(s.trim_end_matches(['\n', '\r']).to_string())
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { bind: "127.0.0.1:47600".into(), data_dir: None, headless: false, open: true };
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let mut a = Args {
+        bind: env("WYVERN_BIND").unwrap_or_else(|| "127.0.0.1:47600".into()),
+        data_dir: env("WYVERN_DATA_DIR").map(PathBuf::from),
+        headless: env_on("WYVERN_HEADLESS"),
+        open: true,
+        password: env("WYVERN_PASSWORD"),
+        no_auth: env_on("WYVERN_NO_AUTH"),
+        media_roots: env("WYVERN_MEDIA_ROOTS").map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect()).unwrap_or_default(),
+    };
+    if a.password.is_none() {
+        if let Some(f) = env("WYVERN_PASSWORD_FILE") {
+            a.password = Some(read_password(std::path::Path::new(&f))?);
+        }
+    }
+    let mut roots_from_flags = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -109,15 +157,24 @@ fn parse_args() -> Result<Args> {
             "--data-dir" => a.data_dir = it.next().map(PathBuf::from),
             "--headless" => a.headless = true,
             "--no-open" => a.open = false,
+            "--no-auth" => a.no_auth = true,
+            "--media-root" => roots_from_flags.push(it.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("--media-root needs a folder"))?),
+            "--password-file" => {
+                let f = it.next().ok_or_else(|| anyhow::anyhow!("--password-file needs a file"))?;
+                a.password = Some(read_password(std::path::Path::new(&f))?);
+            }
             "-h" | "--help" => {
-                println!(
-                    "wyvern {}\n\n  --bind HOST:PORT   address to serve the UI on (default 127.0.0.1:47600)\n  --data-dir DIR     where the database and snapshots live\n  --headless         no tray icon; run until interrupted\n  --no-open          do not open the browser at start",
-                    env!("CARGO_PKG_VERSION")
-                );
+                println!("wyvern {}\n\n{HELP}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            other => anyhow::bail!("unknown argument {other}"),
+            other => anyhow::bail!("unknown argument {other}\n\n{HELP}"),
         }
+    }
+    if !roots_from_flags.is_empty() {
+        a.media_roots = roots_from_flags;
+    }
+    if a.headless {
+        a.open = false;
     }
     Ok(a)
 }
@@ -149,10 +206,34 @@ fn lut_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `wyvern health [HOST:PORT]`: ask a running Wyvern whether it is up, for a container's
+/// health check (the image carries no curl). Exits non-zero if it does not answer.
+fn health_command(at: Option<&str>) -> Result<()> {
+    use std::io::{Read, Write};
+    let bind = at.map(String::from).or_else(|| std::env::var("WYVERN_BIND").ok()).unwrap_or_else(|| "127.0.0.1:47600".into());
+    // a server bound to every address is asked on this machine's own
+    let addr = bind.replace("0.0.0.0", "127.0.0.1").replace("[::]", "[::1]");
+    let sock: std::net::SocketAddr = addr.parse().map_err(|e| anyhow::anyhow!("{addr}: {e}"))?;
+    let mut s = std::net::TcpStream::connect_timeout(&sock, std::time::Duration::from_secs(3))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    write!(s, "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
+    let mut reply = String::new();
+    s.read_to_string(&mut reply)?;
+    if reply.starts_with("HTTP/1.1 200") {
+        println!("ok");
+        Ok(())
+    } else {
+        anyhow::bail!("unhealthy: {}", reply.lines().next().unwrap_or("no answer"))
+    }
+}
+
 fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|a| a == "lut").unwrap_or(false) {
         return lut_command(&argv[1..]);
+    }
+    if argv.first().map(|a| a == "health").unwrap_or(false) {
+        return health_command(argv.get(1).map(String::as_str));
     }
     let args = parse_args()?;
     let data_dir = args
@@ -169,14 +250,18 @@ fn main() -> Result<()> {
         .block_on(tokio::net::TcpListener::bind(&args.bind))
         .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", args.bind))?;
     let local = listener.local_addr()?;
+    let access = access::Access::new(args.password.clone());
+    access::check_bind(&local, &access, args.no_auth)?;
+    api::set_media_roots(args.media_roots.clone());
     let url = format!("http://{local}/");
     println!("wyvern {} listening on {url}", env!("CARGO_PKG_VERSION"));
     println!("data: {}", ctx.data_dir.display());
+    println!("access: {}", if access.has_password() { "password" } else if local.ip().is_loopback() { "this machine only" } else { "open (--no-auth)" });
 
     jobs::start_workers(ctx.clone());
     decks::start_watcher(ctx.clone());
     offshoot::start_sender(ctx.clone());
-    let app = api::router(ctx.clone());
+    let app = api::router(ctx.clone()).layer(axum::middleware::from_fn_with_state(access, access::guard));
     rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             eprintln!("server stopped: {e}");
@@ -191,8 +276,20 @@ fn main() -> Result<()> {
         tray::run(url); // never returns
     }
     let _ = args.headless;
+    // Ctrl-C, or the SIGTERM a container is stopped with. Work that was running is
+    // queued again when Wyvern next starts.
     rt.block_on(async {
+        #[cfg(unix)]
+        {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     });
+    println!("stopping");
     Ok(())
 }

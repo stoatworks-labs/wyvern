@@ -44,6 +44,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/finish.js", get(file("finish.js", include_str!("../static/finish.js"), "text/javascript; charset=utf-8")))
         .route("/manage.js", get(file("manage.js", include_str!("../static/manage.js"), "text/javascript; charset=utf-8")))
         .route("/style.css", get(file("style.css", include_str!("../static/style.css"), "text/css; charset=utf-8")))
+        .route("/healthz", get(|| async { Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})) }))
         .route("/api/meta", get(meta))
         .route("/api/fs", get(browse))
         .route("/api/checks", get(|| async { Json(inspect::catalogue()) }))
@@ -80,10 +81,25 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
 
 // ---------------------------------------------------------------- environment
 
+static MEDIA_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// Folders whose folders are the drives and cards to offload from: --media-root or
+/// WYVERN_MEDIA_ROOTS, for a container that has its card readers mounted somewhere of
+/// its own. Empty means the system's usual places.
+pub fn set_media_roots(roots: Vec<PathBuf>) {
+    let _ = MEDIA_ROOTS.set(roots);
+}
+
+fn media_roots() -> Vec<PathBuf> {
+    match MEDIA_ROOTS.get() {
+        Some(r) if !r.is_empty() => r.clone(),
+        _ => (if cfg!(target_os = "macos") { &["/Volumes"][..] } else { &["/media", "/mnt", "/run/media"][..] }).iter().map(PathBuf::from).collect(),
+    }
+}
+
 fn volumes() -> Vec<Value> {
     let mut out = Vec::new();
-    let roots: &[&str] = if cfg!(target_os = "macos") { &["/Volumes"] } else { &["/media", "/mnt", "/run/media"] };
-    for r in roots {
+    for r in media_roots() {
         if let Ok(rd) = std::fs::read_dir(r) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -121,7 +137,10 @@ async fn meta() -> R {
 
 /// Folders under a path, for the folder picker.
 async fn browse(Query(q): Query<HashMap<String, String>>) -> R {
-    let path = q.get("path").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(dirs::home_dir).unwrap_or_else(|| "/".into());
+    // With media roots set (a container), the picker starts at the first of them rather
+    // than at a home folder that holds nothing of the show's.
+    let start = MEDIA_ROOTS.get().and_then(|r| r.first().cloned()).or_else(dirs::home_dir);
+    let path = q.get("path").filter(|p| !p.is_empty()).map(PathBuf::from).or(start).unwrap_or_else(|| "/".into());
     let mut dirs_ = Vec::new();
     let mut files = 0;
     for e in std::fs::read_dir(&path).map_err(|e| anyhow!("cannot open {}: {e}", path.display()))?.flatten() {

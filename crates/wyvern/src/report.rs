@@ -856,7 +856,7 @@ pub fn pictures(ctx: &Ctx, job: i64, pic: &Pic, n: usize) -> Vec<Thumb> {
                         let stem = dir.join(format!("{key}-p{p}"));
                         let out = stem.with_extension("jpg");
                         if !out.is_file() {
-                            let mut cmd = Command::new(&tool);
+                            let mut cmd = crate::cmd(&tool);
                             cmd.args(["-jpeg", "-singlefile", "-scale-to-x", &WIDTH.to_string(), "-scale-to-y", "-1", "-f", &p.to_string(), "-l", &p.to_string()]).arg(pdf).arg(&stem);
                             if !run_limited(ctx, job, &mut cmd, 60) {
                                 return None;
@@ -894,7 +894,7 @@ pub fn pictures(ctx: &Ctx, job: i64, pic: &Pic, n: usize) -> Vec<Thumb> {
             if !have && cfg!(target_os = "macos") && Path::new("/usr/bin/qlmanage").is_file() {
                 let tmp = dir.join(format!("{key}-ql"));
                 let _ = std::fs::create_dir_all(&tmp);
-                let mut cmd = Command::new("/usr/bin/qlmanage");
+                let mut cmd = crate::cmd("/usr/bin/qlmanage");
                 cmd.args(["-t", "-s", "960", "-o"]).arg(&tmp).arg(file);
                 if run_limited(ctx, job, &mut cmd, 20) {
                     if let Some(png) = std::fs::read_dir(&tmp).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().map(|e| e == "png").unwrap_or(false))) {
@@ -1238,7 +1238,7 @@ pub fn print_pdf(ctx: &Ctx, job: i64, with: &Path, page: &Path, pdf: &Path) -> R
     let profile = ctx.data_dir.join("browser-profile");
     std::fs::create_dir_all(&profile)?;
     let _ = crate::keep::aside(pdf);
-    let mut cmd = Command::new(with);
+    let mut cmd = crate::cmd(with);
     cmd.args(["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--no-pdf-header-footer"])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--print-to-pdf={}", pdf.display()))

@@ -168,7 +168,7 @@ fn send(file: &Path) -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("Final Cut Pro runs on a Mac: the update is written for one to open (File > Import > XML)");
     }
-    let out = std::process::Command::new("open").args(["-g", "-b", BUNDLE]).arg(file).output()?;
+    let out = crate::cmd("open").args(["-g", "-b", BUNDLE]).arg(file).output()?;
     if !out.status.success() {
         bail!("Final Cut Pro could not be asked to open it: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -369,7 +369,7 @@ mod tests {
         let (Some(dtd), Some(lint)) = (dtd, crate::tool("xmllint")) else { return };
         let file = std::env::temp_dir().join(format!("wyvern-finalcut-{}.fcpxml", std::process::id()));
         std::fs::write(&file, x).unwrap();
-        let out = std::process::Command::new(lint).arg("--noout").arg("--dtdvalid").arg(&dtd).arg(&file).output().unwrap();
+        let out = crate::cmd(lint).arg("--noout").arg("--dtdvalid").arg(&dtd).arg(&file).output().unwrap();
         let _ = std::fs::remove_file(&file);
         assert!(out.status.success(), "{}\n{x}", String::from_utf8_lossy(&out.stderr));
     }

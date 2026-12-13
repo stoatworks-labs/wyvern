@@ -93,9 +93,24 @@ pub fn tool(name: &str) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.is_file())
 }
 
+/// A command to run another program. On Windows Wyvern is a windowed program, and each
+/// console program it starts (ffprobe, ffmpeg, rclone…) would otherwise flash a console
+/// window of its own; this keeps them hidden. Every program Wyvern runs goes through here.
+pub fn cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 pub fn tool_cmd(name: &str) -> Result<std::process::Command> {
     let p = tool(name).ok_or_else(|| anyhow::anyhow!("{name} is not installed (not found on PATH)"))?;
-    let mut c = std::process::Command::new(p);
+    let mut c = cmd(p);
     c.stdin(std::process::Stdio::null());
     Ok(c)
 }

@@ -347,7 +347,7 @@ pub fn convert(ctx: &Ctx, job: &Job) -> Result<()> {
             let fill = |a: &str| a.replace("{in}", &l.file.to_string_lossy()).replace("{outdir}", &dir.to_string_lossy()).replace("{out}", &pdf.to_string_lossy());
             let args: Vec<String> = transcode::split_args(&s(&which, "command")).iter().map(|a| fill(a)).collect();
             let prog = if args[0].contains('/') { PathBuf::from(&args[0]) } else { crate::tool(&args[0]).unwrap_or_else(|| PathBuf::from(&args[0])) };
-            let out = std::process::Command::new(prog).args(&args[1..]).stdin(std::process::Stdio::null()).output()?;
+            let out = crate::cmd(prog).args(&args[1..]).stdin(std::process::Stdio::null()).output()?;
             if out.status.success() && pdf.is_file() {
                 Ok("command")
             } else {
@@ -356,7 +356,7 @@ pub fn convert(ctx: &Ctx, job: &Job) -> Result<()> {
             }
         }
         "soffice" => {
-            let out = std::process::Command::new(soffice().unwrap()).args(["--headless", "--convert-to", "pdf", "--outdir"]).arg(&dir).arg(&l.file).stdin(std::process::Stdio::null()).output()?;
+            let out = crate::cmd(soffice().unwrap()).args(["--headless", "--convert-to", "pdf", "--outdir"]).arg(&dir).arg(&l.file).stdin(std::process::Stdio::null()).output()?;
             if out.status.success() && pdf.is_file() {
                 Ok("libreoffice")
             } else {

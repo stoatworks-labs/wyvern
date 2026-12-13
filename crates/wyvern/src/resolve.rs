@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,7 @@ impl Drop for Turn {
 
 fn alive(pid: u32) -> bool {
     if cfg!(unix) {
-        Command::new("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+        crate::cmd("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     } else {
         true
     }
@@ -97,7 +97,7 @@ pub fn resolve_age() -> Option<u64> {
     if !cfg!(unix) {
         return None;
     }
-    let out = Command::new("ps").args(["-axo", "etime=,comm="]).output().ok()?;
+    let out = crate::cmd("ps").args(["-axo", "etime=,comm="]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
         let l = l.trim();
         let (age, comm) = l.split_once(char::is_whitespace)?;
@@ -141,7 +141,7 @@ fn warm(ctx: &Ctx, job: i64) -> Result<()> {
 /// Running on its battery: sleep or low power stops a long run, and a cloud project
 /// that loses its connection hangs Resolve.
 pub fn on_battery() -> bool {
-    cfg!(target_os = "macos") && Command::new("pmset").args(["-g", "batt"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power")).unwrap_or(false)
+    cfg!(target_os = "macos") && crate::cmd("pmset").args(["-g", "batt"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power")).unwrap_or(false)
 }
 
 /// The Python to run the link with, and what it must be told.
@@ -209,7 +209,7 @@ pub fn ask(py: &Python, work: &Path, tag: &str, req: &Value, limit: Duration, pa
     }
     let file = work.join(format!("request-{tag}.json"));
     std::fs::write(&file, serde_json::to_vec_pretty(req)?)?;
-    let mut cmd = Command::new(&py.program);
+    let mut cmd = crate::cmd(&py.program);
     cmd.arg(&script).arg(&file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Text is UTF-8 whatever locale Wyvern was started in: a Python started by a program does not get the mode one
     // started from a shell may, and Resolve's library changes the locale under it.

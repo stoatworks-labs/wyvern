@@ -1072,7 +1072,7 @@ mod tests {
     /// The cloud step made a remote that keeps no hash: an encrypted remote over the
     /// scratch folder, as an SMB share is to rclone.
     fn hashless(x: &Set, read_back: bool) {
-        let pass = String::from_utf8(std::process::Command::new("rclone").args(["obscure", "wyvern-test"]).output().unwrap().stdout).unwrap();
+        let pass = String::from_utf8(crate::cmd("rclone").args(["obscure", "wyvern-test"]).output().unwrap().stdout).unwrap();
         let c = x.ctx.db();
         c.execute("UPDATE storage_locations SET path=? WHERE id=3", [format!(":crypt,remote='{}',password={}:", x.cloud.display(), pass.trim())]).unwrap();
         c.execute("UPDATE cascades SET steps=json_set(steps, '$[2].read_back', json(?)) WHERE id=1", [if read_back { "true" } else { "false" }]).unwrap();
@@ -1088,7 +1088,7 @@ mod tests {
         let cp = copy(&x, 2, 2);
         assert_eq!(s(&cp, "status"), "verified", "{cp}");
         assert_eq!(s(&cp, "method"), "checksum:sha1-read-back", "{cp}");
-        let sha = String::from_utf8(std::process::Command::new("rclone").args(["hashsum", "sha1"]).arg(x.dir.join("card/DESK_0001.wav")).output().unwrap().stdout).unwrap();
+        let sha = String::from_utf8(crate::cmd("rclone").args(["hashsum", "sha1"]).arg(x.dir.join("card/DESK_0001.wav")).output().unwrap().stdout).unwrap();
         assert_eq!(s(&cp, "hash"), format!("sha1:{}", sha.split_whitespace().next().unwrap()));
         assert!(chain(&x, 2).iter().any(|e| e == "sent up, read back, and its sha1 matched the copy that matched the card"), "{:?}", chain(&x, 2));
         assert_eq!(s(&copy(&x, 2, 0), "status"), "cleared", "read back counts as checked by checksum");

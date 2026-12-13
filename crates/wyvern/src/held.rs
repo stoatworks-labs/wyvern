@@ -602,7 +602,7 @@ mod tests {
         drop(z);
         // on the drive: merged into the folders that are there, the times kept, nothing else touched
         if cfg!(target_os = "macos") {
-            let ok = std::process::Command::new("ditto").args(["-x", "-k"]).arg(&zip).arg(dir.join("drive")).status().unwrap();
+            let ok = crate::cmd("ditto").args(["-x", "-k"]).arg(&zip).arg(dir.join("drive")).status().unwrap();
             assert!(ok.success());
             let on = |rel: &str| drive.join(&composed).join(rel);
             assert_eq!(std::fs::read(on("NOTES.txt")).unwrap(), b"again");

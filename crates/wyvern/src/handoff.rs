@@ -15,7 +15,6 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Put a copy of `src` at `dst`: a clone where the disk can make one, else a copy.
 /// A file of the same size already there is left; one of another size is set aside
@@ -30,7 +29,7 @@ pub fn place(src: &Path, dst: &Path) -> Result<&'static str> {
     }
     crate::keep::aside(dst)?;
     let flag = if cfg!(target_os = "macos") { "-c" } else { "--reflink=auto" };
-    if Command::new("cp").arg(flag).arg(src).arg(dst).status().map(|st| st.success()).unwrap_or(false) && dst.is_file() {
+    if crate::cmd("cp").arg(flag).arg(src).arg(dst).status().map(|st| st.success()).unwrap_or(false) && dst.is_file() {
         return Ok("placed");
     }
     std::fs::copy(src, dst)?;

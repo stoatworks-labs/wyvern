@@ -103,7 +103,7 @@ pub(crate) fn is_text(name: &str) -> bool {
 
 fn alive(pid: u32) -> bool {
     if cfg!(unix) {
-        Command::new("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+        crate::cmd("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     } else {
         true
     }
@@ -195,7 +195,7 @@ pub fn busy(dir: &Path) -> Option<Vec<(String, usize)>> {
     let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let (plain, real) = (dir.to_string_lossy().to_string(), root.to_string_lossy().to_string());
     // -b: never wait on a disk that has stopped answering; -w: no warnings; fields: process, command, name
-    let mut child = Command::new("lsof").args(["-b", "-w", "-F", "pcn"]).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn().ok()?;
+    let mut child = crate::cmd("lsof").args(["-b", "-w", "-F", "pcn"]).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -661,7 +661,7 @@ pub fn power() -> Option<Value> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let out = std::process::Command::new("pmset").args(["-g", "batt"]).output().ok()?;
+    let out = crate::cmd("pmset").args(["-g", "batt"]).output().ok()?;
     battery(&String::from_utf8_lossy(&out.stdout)).map(|(on, percent)| json!({"battery": on, "percent": percent}))
 }
 
@@ -732,9 +732,9 @@ pub fn link_of(path: &Path) -> Option<Value> {
         return None;
     }
     let at = path.ancestors().find(|p| p.exists())?;
-    let df = run_briefly(Command::new("df").arg("-P").arg(at), Duration::from_secs(8))?;
+    let df = run_briefly(crate::cmd("df").arg("-P").arg(at), Duration::from_secs(8))?;
     let dev = df.lines().last()?.split_whitespace().next()?.strip_prefix("/dev/")?.to_string();
-    let reg = run_briefly(Command::new("ioreg").args(["-r", "-c", "IOUSBHostDevice", "-l", "-w0"]), Duration::from_secs(8))?;
+    let reg = run_briefly(crate::cmd("ioreg").args(["-r", "-c", "IOUSBHostDevice", "-l", "-w0"]), Duration::from_secs(8))?;
     let (_, device, bps) = usb_links(&reg).into_iter().find(|x| x.0 == dev)?;
     Some(json!({"device": device, "bps": bps, "words": link_words(&device, bps)}))
 }
@@ -756,7 +756,7 @@ pub fn link_words(device: &str, bps: u64) -> Option<String> {
 /// Room left on the drive that holds `path`, in bytes, as `df` gives it; None where it
 /// cannot be told.
 pub fn free_bytes(path: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df").arg("-k").arg(path).output().ok()?;
+    let out = crate::cmd("df").arg("-k").arg(path).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().nth(1)?;
     // Filesystem 1024-blocks Used Available ...: the name of the filesystem can hold spaces, the numbers cannot
@@ -1173,7 +1173,7 @@ mod tests {
         }).unwrap();
         assert!(said.is_empty(), "{said:?}");
         // another program holds a file open there for a few seconds
-        let mut other = Command::new("tail").arg("-f").arg(dir.join("drive/in use/big.mov")).stdout(Stdio::null()).spawn().unwrap();
+        let mut other = crate::cmd("tail").arg("-f").arg(dir.join("drive/in use/big.mov")).stdout(Stdio::null()).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(600));
         let who = busy(&dir.join("drive")).unwrap();
         assert_eq!(who, vec![("tail".to_string(), 1)]);

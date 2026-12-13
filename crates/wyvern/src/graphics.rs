@@ -193,7 +193,7 @@ pub fn unpacked(pack: &Path, base: &Path) -> Result<PathBuf> {
     let stem = scheme::clean(&pack.file_stem().unwrap_or_default().to_string_lossy());
     let dest = (1..1000).map(|n| base.join(if n == 1 { stem.clone() } else { format!("{stem} {n}") })).find(|d| !d.exists()).ok_or_else(|| anyhow!("no free folder to unpack into"))?;
     std::fs::create_dir_all(&dest)?;
-    let by_ditto = cfg!(target_os = "macos") && std::process::Command::new("ditto").args(["-x", "-k"]).arg(pack).arg(&dest).status().map(|st| st.success()).unwrap_or(false);
+    let by_ditto = cfg!(target_os = "macos") && crate::cmd("ditto").args(["-x", "-k"]).arg(pack).arg(&dest).status().map(|st| st.success()).unwrap_or(false);
     if !by_ditto {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(pack)?).map_err(|e| anyhow!("{} could not be read as a .zip ({e})", pack.display()))?;
         for k in 0..zip.len() {

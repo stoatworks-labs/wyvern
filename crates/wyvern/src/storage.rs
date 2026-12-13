@@ -599,7 +599,7 @@ fn same_disk(a: &Path, b: &Path) -> bool {
 /// cannot make one: nothing is then copied in full here.
 fn clone(src: &Path, dst: &Path) -> bool {
     let flag = if cfg!(target_os = "macos") { "-c" } else { "--reflink=always" };
-    let ok = cfg!(unix) && std::process::Command::new("cp").arg(flag).arg(src).arg(dst).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false) && dst.is_file();
+    let ok = cfg!(unix) && crate::cmd("cp").arg(flag).arg(src).arg(dst).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false) && dst.is_file();
     if !ok {
         let _ = std::fs::remove_file(dst);
     }

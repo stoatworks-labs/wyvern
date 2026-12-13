@@ -29,13 +29,27 @@ on one real two-day conference, and the cache and cloud steps against a real Nex
 and a real SMB share; see *Known gaps* for what has not been tried. MIT
 licence (see `LICENSE`).
 
+<!-- downloads:start -->
+
+## Download
+
+**[v0.3.1](https://github.com/stoatworks-labs/wyvern/releases/tag/v0.3.1)**: prebuilt for macOS and Windows, and as source for a server.
+
+| Build | Download | Size |
+| --- | --- | --- |
+| macOS, universal · .dmg disk image | [`Wyvern-0.3.1-macos.dmg`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.3.1/Wyvern-0.3.1-macos.dmg) | 10.5 MB |
+| macOS, universal · .tar.gz archive | [`wyvern-0.3.1-macos-universal.tar.gz`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.3.1/wyvern-0.3.1-macos-universal.tar.gz) | 10.0 MB |
+| Windows x64 · .exe installer | [`Wyvern-0.3.1-windows-setup.exe`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.3.1/Wyvern-0.3.1-windows-setup.exe) | 3.7 MB |
+| Windows x64 · .zip archive | [`wyvern-0.3.1-windows-x86_64.zip`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.3.1/wyvern-0.3.1-windows-x86_64.zip) | 4.7 MB |
+| Server · source with Dockerfile and compose.yaml | [`wyvern-0.3.1-docker.tar.gz`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.3.1/wyvern-0.3.1-docker.tar.gz) | 1.0 MB |
+
+<!-- downloads:end -->
+
 ## Install
 
 **macOS** (Apple silicon and Intel): download `Wyvern-0.3.1-macos.dmg` from the release
 page, open it and drag Wyvern to Applications. It runs in the menu bar, with no Dock
-icon. The app is not signed with a Developer ID or notarised, so macOS stops it the
-first time: right-click it in Applications and choose Open (or clear the download mark
-with `xattr -dr com.apple.quarantine /Applications/Wyvern.app`). It needs `ffmpeg` and
+icon. It is signed with a Developer ID and notarised by Apple. It needs `ffmpeg` and
 `ffprobe` (below). For a terminal, or headless on a Mac, the same program is in
 `wyvern-0.3.1-macos-universal.tar.gz`.
 
@@ -49,7 +63,9 @@ menu and, if you leave it ticked, to sign-in. Wyvern then runs in the tray, with
 window of its own. The installer is not signed, so Windows SmartScreen may warn the
 first time: *More info › Run anyway*. It needs `ffmpeg` and `ffprobe` on the PATH
 (`winget install Gyan.FFmpeg`). Uninstalling (Settings › Apps) leaves Wyvern's data in
-`%APPDATA%\wyvern`.
+`%APPDATA%\wyvern`. The same program is in `wyvern-0.3.1-windows-x86_64.zip` as a folder with
+no installer, which is what [Stoatworks Burrow](https://github.com/stoatworks-labs/burrow)
+installs.
 
 **Linux** (with a desktop): build from source as below.
 
@@ -1383,7 +1399,8 @@ crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
                        corrections and reports), and resolve_link.py
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 packaging
-  macos/build.sh     Wyvern.app (universal) in a disk image, and the bare binary
+  macos/build.sh     Wyvern.app (universal) in a disk image, and the bare binary;
+                     signed and notarised where this Mac is set up to sign
   branding/          the logo as vectors (wyvern-logo.svg, wyvern-mark.svg), and
                      make.py, which makes the icons from them: run it after changing
                      either. Large icons use the mark's lines; small ones (16-32 px,
@@ -1391,6 +1408,7 @@ packaging
                      run together
   macos/icon.py      the app icon: the mark in white on navy
   windows/build.sh   wyvern.exe, cross-built with cargo-xwin, in an NSIS installer
+                     and in a zip (the folder Burrow installs)
 ```
 
 ## The dry run before 0.1.0

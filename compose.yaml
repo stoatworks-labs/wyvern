@@ -22,14 +22,20 @@ services:
       # the database, snapshots and reports
       - ./data:/data
       # where card readers and drives are mounted on this host: each folder in it is
-      # offered as a source to offload. rslave lets a card put in after the start show up.
+      # offered as a source to offload. rslave lets a card put in after the start show
+      # up, and needs the host folder to be a shared mount: on Unraid that is
+      # /mnt/disks (Unassigned Devices); on most Linux, /media is. A folder that is
+      # not (anything on Unraid's root filesystem, /tmp) is refused at start; bind it
+      # plainly instead ("- /that/folder:/media") and cards put in later will not show.
       - type: bind
-        source: /media
+        source: /mnt/disks
         target: /media
         bind:
           propagation: rslave
-      # storage the cascade copies to: a NAS share, a RAID, a second drive
-      - /mnt/storage:/storage
+      # storage the cascade copies to: a NAS share, a RAID, a second drive. A storage
+      # location's folder must already exist: Wyvern will not make the top of one, so
+      # an unmounted drive is never written onto the disk underneath it.
+      - /mnt/user/shows:/storage
       # rclone's own config, for cloud steps (rclone.conf in this folder)
       - ./rclone:/config/rclone
 

@@ -95,16 +95,31 @@ echo 'a long password' > wyvern_password.txt
 docker compose up -d
 ```
 
-[`compose.yaml`](compose.yaml) is the example to change: the password as a secret, the
-database in `./data`, the host's `/media` (where card readers mount) as the media root,
-a storage share at `/storage`, and rclone's config in `./rclone`. Paths in Wyvern are
-the container's, so a storage location is `/storage/...`. A card put in after the
-container started shows up only if its mount propagates (`rslave` in the example).
+[`compose.yaml`](compose.yaml) is the example to change, written for Unraid: the
+password as a secret, the database in `./data`, `/mnt/disks` (where Unassigned Devices
+mounts card readers) as the media root, a share at `/storage`, and rclone's config in
+`./rclone`. Paths in Wyvern are the container's, so a storage location is
+`/storage/...`, and its folder must exist before the first copy. A card put in after
+the container started shows up only if its mount propagates (`rslave`), which needs the
+host folder to be a shared mount; Docker refuses one that is not, at start.
 
-Built and checked so far: the headless binary builds for Linux on x86_64 and arm64,
-and on a Mac it was run headless on the network, asking for the password, answering
-`/healthz`, refusing a change posted from another site and stopping on SIGTERM. The
-image itself has not been built or run yet.
+**How it was checked**, on an Unraid 7.3.2 server (Docker 29.5, x86_64): the image built
+there from the repository, and ran from a compose file like the example as user 99:100
+with the password as a secret. Driven from another computer across the LAN:
+
+- `/healthz` answered without the password; everything else asked for it, refused a
+  wrong one, and refused a change posted as if from another site.
+- `ffmpeg`, `ffprobe` and `rclone` were found in the image, and the card in the media
+  root was offered.
+- A show with a schedule; a card of four camera clips and two sound files offloaded
+  through a cache that clears, a "NAS" folder and a `:local:` rclone remote read back:
+  all six filed to their sessions, proved on both, cleared from the cache; the black put
+  in one clip found, and its frames served.
+- Every file written was owned by 99:100. `docker stop` ended it cleanly (exit 0, not
+  killed), and after a restart the show was all there.
+
+The first try failed as it should: the storage folders did not exist yet, and every copy
+said so rather than writing anywhere else.
 
 `WYVERN_STATIC=crates/wyvern/static` serves the UI from disk instead of the copy compiled
 into the binary, for UI work without rebuilding.
@@ -1318,8 +1333,9 @@ stands at 127 passing.
 
 ## Known gaps
 
-- Headless and in a container: the Linux build compiles (x86_64 and arm64) but has not
-  been run on Linux, and the image has not been built or run. The password is one,
+- Headless and in a container: run on one Unraid server (x86_64), not yet on arm64 or
+  another Linux, and with a card in a folder rather than a card reader put in while it
+  ran (mount propagation). The password is one,
   shared, with no users or roles, over plain HTTP unless a proxy adds TLS. The warnings
   that a copy is running on battery or over a slow USB link ask the Mac (`pmset`,
   `ioreg`) and are simply absent elsewhere.

@@ -175,8 +175,10 @@ safe recording goes:
   recordings go first, and only until there is that much free again. A filling cache is
   cleared whatever the hours, because a full cache stops the next card.
 
-Left empty, a recording goes as soon as it is safe. Kept recordings are looked at again
-every five minutes. A cleared copy can be brought back
+Left empty, a recording goes as soon as it is safe. Nothing is cleared while other work
+on the show that may be reading the cache (an inspection, a transcode, a render) is
+waiting or running; the cache is looked at again as each piece of it ends. Kept
+recordings are looked at again every five minutes. A cleared copy can be brought back
 (*Bring back*, on the recording) from any proved copy, the NAS or the cloud, and is
 proved against the card's hash again.
 

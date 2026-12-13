@@ -151,6 +151,10 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "UPDATE jobs SET status=?, message=?, progress=CASE WHEN ?='done' THEN 1 ELSE progress END, finished_at=? WHERE id=?",
             &[json!(status), json!(msg), json!(status), json!(db::now()), json!(job.id)],
         );
+        // work that may have been reading from a cache has ended: what it held back may go
+        if !crate::offshoot::NOT_READING.contains(&job.kind.as_str()) {
+            let _ = crate::offshoot::clear_all(&ctx.db(), job.show_id);
+        }
     }
 }
 

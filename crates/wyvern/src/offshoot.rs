@@ -157,6 +157,19 @@ fn clearing_cache(c: &rusqlite::Connection, show: &Value) -> Result<Option<(usiz
         .map(|(k, (st, _))| (k, st)))
 }
 
+/// Work that never reads a recording's cache copy: reading the card, the copies on from
+/// the cache and up to the cloud (which hold their own place), decks.
+pub const NOT_READING: &[&str] = &["scan", "copy", "onward", "upload", "fetch", "intake", "deck_inspect", "deck_optimise", "deck_web", "deck_convert", "deck_deliver"];
+
+/// Other work on the show that may be reading from the cache (an inspection, a
+/// transcode, a render): while any is queued or running, nothing is cleared from under
+/// it. The job runner looks at the cache again when such work ends.
+fn busy(c: &rusqlite::Connection, show_id: i64) -> Result<Option<String>> {
+    let list = NOT_READING.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",");
+    Ok(db::one(c, &format!("SELECT kind FROM jobs WHERE show_id=? AND status IN ('queued','running') AND kind NOT IN ({list}) ORDER BY id LIMIT 1"), &[json!(show_id)])?
+        .map(|r| s(&r, "kind")))
+}
+
 fn num(step: &Value, key: &str) -> f64 {
     step_opt(step, key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0.0).max(0.0)
 }
@@ -242,6 +255,9 @@ pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<S
         Ok(x) => x,
         Err(why) => return Ok(why),
     };
+    if let Some(kind) = busy(c, i(&show, "id").unwrap_or(0))? {
+        return Ok(Some(format!("safe, and kept in the cache until the {kind} work on this show is done")));
+    }
     let keep = num(&step, "keep_h");
     if keep > 0.0 {
         let age = hours_since(&s(&x.cached, "at"));
@@ -259,6 +275,9 @@ pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<S
 pub fn clear_all(c: &rusqlite::Connection, show_id: i64) -> Result<usize> {
     let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[json!(show_id)], "show")?;
     let Some((k, step)) = clearing_cache(c, &show)? else { return Ok(0) };
+    if busy(c, show_id)?.is_some() {
+        return Ok(0);
+    }
     let (keep, floor) = (num(&step, "keep_h"), num(&step, "free_gb"));
     let mut ready = Vec::new();
     for r in db::q(c, "SELECT a.* FROM asset_copies k JOIN assets a ON a.id=k.asset_id WHERE a.show_id=? AND k.step=? AND k.status='verified' ORDER BY k.at, a.id", &[json!(show_id), json!(k)])? {
@@ -1173,5 +1192,23 @@ mod tests {
         assert!(s(&cp, "error").contains("no longer matches the card's xxh64"), "{cp}");
         assert_eq!(s(&copy(&x, 2, 0), "status"), "verified", "nothing is cleared on the word of a bad copy");
         assert!(cached.is_file());
+    }
+
+    #[test]
+    fn nothing_is_cleared_from_under_work_that_reads_the_cache() {
+        let x = set("busy", "all", true, "checksum");
+        run(&x, "copy", Some(2), None).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        // an inspection of the recording is waiting to read the cache copy
+        let inspect = jobs::enqueue(&x.ctx.db(), "inspect", 1, Some(2), None, None, "inspect").unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        assert_eq!(s(&copy(&x, 2, 2), "status"), "verified");
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "verified", "safe, but the inspection has not read it yet");
+        let said = clear_if_safe(&x.ctx.db(), 2).unwrap().unwrap_or_default();
+        assert!(said.contains("until the inspect work on this show is done"), "{said}");
+        // the inspection ends: the next look clears it
+        x.ctx.db().execute("UPDATE jobs SET status='done' WHERE id=?", [inspect]).unwrap();
+        assert_eq!(clear_all(&x.ctx.db(), 1).unwrap(), 1);
+        assert!(!x.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").exists());
     }
 }

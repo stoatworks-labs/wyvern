@@ -139,7 +139,9 @@ the background:
   remote is sent what it lacks.
 - Every file sent is listed on the remote with the remote's own hash (SHA-1, MD5,
   QuickXorHash, Dropbox's: whatever it keeps). The same hash is taken here and the two
-  are compared. A remote that keeps no hash (an SMB share, an encrypted remote) has
+  are compared. Before that, a recording's copy here is hashed again from the disk with
+  the card's own hash: a copy that has gone bad since it was proved does not prove
+  anything on the remote. A remote that keeps no hash (an SMB share, an encrypted remote) has
   every file read back after it is sent and hashed here (SHA-1), as a copy to a drive
   is. That is a second transfer. A step can turn it off, and its copies are then
   checked by size, said to be, and not counted towards clearing a cache.
@@ -163,7 +165,17 @@ cached copy is removed only when:
 - the other steps hold as many proved copies as the standard asks, each tied to the
   card's hash.
 
-The cache itself does not count towards that number. A cleared copy can be brought back
+The cache itself does not count towards that number. The cache step can also say when a
+safe recording goes:
+
+- *kept for some hours* after it was put in the cache, so the day's footage is still on
+  fast storage for a while;
+- *only when the cache is filling*: fewer than so many GB free on it. The oldest safe
+  recordings go first, and only until there is that much free again. A filling cache is
+  cleared whatever the hours, because a full cache stops the next card.
+
+Left empty, a recording goes as soon as it is safe. Kept recordings are looked at again
+every five minutes. A cleared copy can be brought back
 (*Bring back*, on the recording) from any proved copy, the NAS or the cloud, and is
 proved against the card's hash again.
 
@@ -1338,13 +1350,12 @@ stands at 127 passing.
 - A deck is not re-filed when its session's time or speakers change, only when it is
   matched again. Removing a deck or source removes it from Wyvern, not from storage.
 - Edits made on a show machine reached over rclone cannot be detected.
-- Cloud services have been exercised against rclone `:local:` remotes only, not a real
-  Box, Google Drive, Dropbox, OneDrive or Nextcloud account. Job cancellation has not
-  been exercised.
-- A cache is cleared as soon as a recording is safe elsewhere: there is no "keep it a
-  while" or "clear only when the cache is filling" yet.
-- A remote's hash is compared with the same hash taken here of the copy that matched the
-  card. That copy is checked for its size before, not hashed again with the card's hash.
+- Cloud services have been run against a real Nextcloud (WebDAV, SHA-1 kept) and a real
+  SMB share on a NAS (no hash kept, so read back), each with a synthetic card: sent in
+  order, proved, the cache cleared, a recording brought back and matched. Not yet against
+  Box, Google Drive, Dropbox or OneDrive. Job cancellation has not been exercised.
+- Clearing a cache when it is filling is decided on the free space `df` gives for the
+  cache's drive; where that cannot be told, nothing is cleared for room.
 - Only tested on macOS.
 - Recording times are read in this computer's time zone, not a per-show one.
 - Speakers are stored as names on the session, not as their own records.

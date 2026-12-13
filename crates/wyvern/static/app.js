@@ -399,15 +399,22 @@ async function storagePage(show) {
       if (n === 0 && !isRemote(l.kind)) {
         opts = [tick('cache', 'Fast cache: the card is free once this copy is proved; the other steps follow from it in the background'),
           tick('clear', 'Clear a recording from the cache once the standard\'s copies on the other steps are proved by checksum against the card', !!st.cache)];
+        if (st.cache && st.clear) {
+          const field = (key, place) => h('input', { type: 'number', min: 0, step: 'any', value: st[key] || '', placeholder: place, style: 'width:6em', onchange: (e) => { const v = Number(e.target.value); if (v > 0) st[key] = v; else delete st[key]; } });
+          const line = (...kids) => h('div', { style: 'display:flex; gap:6px; align-items:center; margin-left:24px' }, ...kids);
+          opts.push(line('Keep it', field('keep_h', '0'), 'hours after it is cached'),
+            line('Clear only when fewer than', field('free_gb', 'any'), 'GB are free on it'),
+            h('div', { class: 'sub', style: 'margin-left:24px' }, 'Left empty, a recording goes as soon as it is safe. With a GB figure the oldest safe recordings go first, only while the cache is that full, and the hours are not waited for.'));
+        }
       } else if (n > 0 && isRemote(l.kind)) {
+        if (st.made === undefined) st.made = true;
+        if (st.read_back === undefined) st.read_back = true;
         const mode = h('select', { onchange: () => (st.mode = mode.value) }, h('option', { value: 'all' }, 'everything, in one go'), h('option', { value: 'proxies_first' }, 'proxies and what has no proxy first, then the originals'), h('option', { value: 'proxies_only' }, 'proxies and what has no proxy only'));
         mode.value = st.mode || 'all';
         const bw = h('input', { value: st.bwlimit || '', placeholder: 'no limit', style: 'width:9em', title: 'rclone --bwlimit, e.g. 20M or "08:00,10M 19:00,off"', onchange: () => (st.bwlimit = bw.value) });
         opts = [h('div', { class: 'row', style: 'gap:6px' }, 'Send', mode, 'at most', bw),
           tick('made', 'Also send what Wyvern makes (sound, proxies, reports, finished files): not the editor\'s folders or the one copy, which are clones', st.made !== false),
           tick('read_back', 'Where the service keeps no hash (an SMB share, an encrypted remote), read every file back and check it: a second transfer, and without it copies there are checked by size and do not count towards clearing the cache')];
-        if (st.made === undefined) st.made = true;
-        if (st.read_back === undefined) st.read_back = true;
       } else if (n > 0 && !cached) {
         opts = tick('background', 'In the background, after the card is free');
       } else if (n > 0) {
@@ -445,7 +452,7 @@ async function storagePage(show) {
     h('div', { class: 'row spread' }, h('h2', {}, 'Storage standards'), h('button', { onclick: () => editStd({ copies: 2, verify: 'checksum', algo: 'xxh64' }) }, 'Add standard')),
     h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Copies', 'Verification', 'Notes'].map((t) => h('th', {}, t)))), h('tbody', {}, stds.map((s) => h('tr', { class: 'click', onclick: () => editStd(s) }, h('td', {}, s.name), h('td', {}, s.copies), h('td', {}, s.verify === 'checksum' ? 'checksum (' + s.algo + ')' : s.verify), h('td', { class: 'dimtext' }, s.notes))))),
     h('div', { class: 'row spread' }, h('h2', {}, 'Storage cascades'), h('button', { onclick: () => editCascade({ steps: [] }) }, 'Add cascade')),
-    cascades.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Steps'].map((t) => h('th', {}, t)))), h('tbody', {}, cascades.map((c) => h('tr', { class: 'click', onclick: () => editCascade(c) }, h('td', {}, c.name), h('td', {}, (c.steps || []).map((s, n) => (n ? (s.source === 'media' ? ' + media → ' : ' → ') : 'media → ') + locName(s.location_id) + (s.cache ? ' (cache' + (s.clear ? ', cleared when safe' : '') + ')' : '') + (s.mode && s.mode !== 'all' ? (s.mode === 'proxies_only' ? ' (proxies only)' : ' (proxies first)') : '')).join(''))))))
+    cascades.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Steps'].map((t) => h('th', {}, t)))), h('tbody', {}, cascades.map((c) => h('tr', { class: 'click', onclick: () => editCascade(c) }, h('td', {}, c.name), h('td', {}, (c.steps || []).map((s, n) => (n ? (s.source === 'media' ? ' + media → ' : ' → ') : 'media → ') + locName(s.location_id) + (s.cache ? ' (cache' + (s.clear ? ', cleared when safe' + (s.free_gb ? ` and under ${s.free_gb} GB free` : s.keep_h ? ` after ${s.keep_h} h` : '') : '') + ')' : '') + (s.mode && s.mode !== 'all' ? (s.mode === 'proxies_only' ? ' (proxies only)' : ' (proxies first)') : '')).join(''))))))
       : h('div', { class: 'card' }, 'No cascades yet. A cascade says: write to X, then copy to Y.'));
   return out;
 }

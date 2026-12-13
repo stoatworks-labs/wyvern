@@ -11,15 +11,17 @@
 //!   proxies and whatever has no proxy first and the originals after, or the proxies and
 //!   whatever has no proxy only (as Blackmagic Cloud does). Each file is then listed on the
 //!   remote with the remote's own hash and compared with the same hash taken here of the
-//!   cache copy. Nothing on the remote is written over: what a newer file replaces is moved
-//!   aside to `.wyvern-replaced` beside the show's folder there.
+//!   cache copy, once that copy has been hashed again and still matches the card.
+//!   Nothing on the remote is written over: what a newer file replaces is moved aside to
+//!   `.wyvern-replaced` beside the show's folder there.
 //! - Every hash taken of a recording, where and when, and whether it matched, is kept as
 //!   its chain of custody.
 //! - A cache step can be set to clear a recording once it is safe elsewhere: as many
 //!   copies on the other steps as the show's standard asks, every one checked by checksum
 //!   against the card's hash. Only then, and only when that is turned on, is the cached
-//!   file removed. *Bring back* copies it in again from a copy that is proved, and proves
-//!   it against the card's hash.
+//!   file removed: at once, or after it has been kept some hours, or only while the cache
+//!   is filling (oldest first). *Bring back* copies it in again from a copy that is
+//!   proved, and proves it against the card's hash.
 
 use crate::db::{self, i, s};
 use crate::jobs::{self, Job};
@@ -145,27 +147,41 @@ pub fn onward(ctx: &Ctx, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// Whether a recording's cache copy may go, and if so it goes: the cache step must be set
-/// to clear, the standard must check by checksum, and the other steps must hold as many
-/// proved copies as the standard asks, each tied to the card's hash. What was decided is
-/// said either way.
-pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<String>> {
-    let asset = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
-    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[asset["show_id"].clone()], "show")?;
-    let steps = storage::cascade_steps(c, &show)?;
-    let Some(k) = steps.iter().position(|(st, loc)| flag(st, "cache") && flag(st, "clear") && loc.as_ref().map(|l| matches!(storage::root_of(l), Root::Fs(_))).unwrap_or(false)) else {
-        return Ok(None);
-    };
-    let standard = standard_of(c, &show)?;
+/// The cache step of a show's cascade, when it is set to clear: its place in the cascade
+/// and its options.
+fn clearing_cache(c: &rusqlite::Connection, show: &Value) -> Result<Option<(usize, Value)>> {
+    Ok(storage::cascade_steps(c, show)?
+        .into_iter()
+        .enumerate()
+        .find(|(_, (st, loc))| flag(st, "cache") && flag(st, "clear") && loc.as_ref().map(|l| matches!(storage::root_of(l), Root::Fs(_))).unwrap_or(false))
+        .map(|(k, (st, _))| (k, st)))
+}
+
+fn num(step: &Value, key: &str) -> f64 {
+    step_opt(step, key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0.0).max(0.0)
+}
+
+/// A recording whose cache copy could go: safe on enough other steps.
+struct Safe {
+    k: usize,
+    cached: Value,
+    good: Vec<String>,
+}
+
+/// Whether a recording is safe elsewhere: the standard must check by checksum, and the
+/// other steps must hold as many proved copies as the standard asks, each tied to the
+/// card's hash. `Err` carries why it cannot be, where that is worth saying.
+fn safe(c: &rusqlite::Connection, asset: &Value, show: &Value, k: usize) -> Result<std::result::Result<Safe, Option<String>>> {
+    let standard = standard_of(c, show)?;
     if s(&standard, "verify") != "checksum" {
-        return Ok(Some("the cache is not cleared: the show's standard does not check copies by checksum".into()));
+        return Ok(Err(Some("the cache is not cleared: the show's standard does not check copies by checksum".into())));
     }
-    let card = s(&asset, "hash");
-    if card.is_empty() || s(&asset, "hash_algo") != s(&standard, "algo") {
-        return Ok(Some("the cache is not cleared: there is no hash from the card to hold the copies to".into()));
+    let card = s(asset, "hash");
+    if card.is_empty() || s(asset, "hash_algo") != s(&standard, "algo") {
+        return Ok(Err(Some("the cache is not cleared: there is no hash from the card to hold the copies to".into())));
     }
-    let copies = db::q(c, "SELECT * FROM asset_copies WHERE asset_id=? ORDER BY step", &[json!(asset_id)])?;
-    let Some(cached) = copies.iter().find(|r| i(r, "step") == Some(k as i64) && s(r, "status") == "verified") else { return Ok(None) };
+    let copies = db::q(c, "SELECT * FROM asset_copies WHERE asset_id=? ORDER BY step", &[asset["id"].clone()])?;
+    let Some(cached) = copies.iter().find(|r| i(r, "step") == Some(k as i64) && s(r, "status") == "verified") else { return Ok(Err(None)) };
     // a copy counts if it was read back and matched the card's hash (a filesystem step), or
     // the remote's own hash matched the same hash taken here of a copy that matched the card's
     let mut good = Vec::new();
@@ -177,30 +193,108 @@ pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<S
             good.push(s(r, "path"));
         }
     }
-    let want = i(&standard, "copies").unwrap_or(1).max(1) as usize;
-    if good.len() < want {
-        return Ok(None);
+    if good.len() < i(&standard, "copies").unwrap_or(1).max(1) as usize {
+        return Ok(Err(None));
     }
-    let path = PathBuf::from(s(cached, "path"));
+    Ok(Ok(Safe { k, cached: cached.clone(), good }))
+}
+
+/// Hours since a time Wyvern wrote (`db::now`).
+fn hours_since(at: &str) -> f64 {
+    chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%S")
+        .map(|t| (chrono::Local::now().naive_local() - t).num_seconds() as f64 / 3600.0)
+        .unwrap_or(f64::MAX)
+}
+
+/// The cache copy removed, and why said in the recording's chain of custody.
+fn remove(c: &rusqlite::Connection, asset: &Value, x: &Safe, why: &str) -> Result<String> {
+    let path = PathBuf::from(s(&x.cached, "path"));
     if path.is_file() {
         std::fs::remove_file(&path).map_err(|e| anyhow!("the cache copy {} could not be cleared: {e}", path.display()))?;
     }
-    db::exec(c, "UPDATE asset_copies SET status='cleared', at=? WHERE asset_id=? AND step=?", &[json!(db::now()), json!(asset_id), json!(k)])?;
-    let note = format!("safe on {} other step{}: {}", good.len(), if good.len() == 1 { "" } else { "s" }, good.join("; "));
-    log(c, asset_id, "cleared from the cache", Some(k), i(cached, "location_id"), &path.to_string_lossy(), &s(&asset, "hash_algo"), &card, true, &note)?;
-    Ok(Some(note))
+    let id = i(asset, "id").unwrap_or(0);
+    db::exec(c, "UPDATE asset_copies SET status='cleared', at=? WHERE asset_id=? AND step=?", &[json!(db::now()), json!(id), json!(x.k)])?;
+    let mut note = format!("safe on {} other step{}: {}", x.good.len(), if x.good.len() == 1 { "" } else { "s" }, x.good.join("; "));
+    if !why.is_empty() {
+        note = format!("{note}; {why}");
+    }
+    log(c, id, "cleared from the cache", Some(x.k), i(&x.cached, "location_id"), &path.to_string_lossy(), &s(asset, "hash_algo"), &s(asset, "hash"), true, &note)?;
+    Ok(note)
 }
 
-/// Every recording of a show still in its cache, looked at again for clearing.
-pub fn clear_all(c: &rusqlite::Connection, show_id: i64) -> Result<usize> {
-    let mut n = 0;
-    for r in db::q(c, "SELECT DISTINCT k.asset_id FROM asset_copies k JOIN assets a ON a.id=k.asset_id WHERE a.show_id=? AND k.status='verified'", &[json!(show_id)])? {
-        let id = i(&r, "asset_id").unwrap_or(0);
-        let before = db::one(c, "SELECT 1 FROM asset_copies WHERE asset_id=? AND status='cleared'", &[json!(id)])?.is_some();
-        clear_if_safe(c, id)?;
-        if !before && db::one(c, "SELECT 1 FROM asset_copies WHERE asset_id=? AND status='cleared'", &[json!(id)])?.is_some() {
-            n += 1;
+/// Whether a recording's cache copy may go, and if so it goes. The cache step must be set
+/// to clear and the recording must be safe elsewhere (see `safe`). The step can also ask
+/// for the copy to be kept a while after it was cached (`keep_h`), or kept until the
+/// cache is filling (`free_gb`: fewer than that many GB free on it). A cache that is
+/// filling is cleared oldest first whatever the wait, because a full cache stops the next
+/// card. What was decided is said either way.
+pub fn clear_if_safe(c: &rusqlite::Connection, asset_id: i64) -> Result<Option<String>> {
+    let asset = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
+    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[asset["show_id"].clone()], "show")?;
+    let Some((k, step)) = clearing_cache(c, &show)? else { return Ok(None) };
+    if num(&step, "free_gb") > 0.0 {
+        // which goes first depends on the others: the show's cache is looked at as a whole
+        clear_all(c, i(&show, "id").unwrap_or(0))?;
+        let gone = db::one(c, "SELECT 1 FROM asset_copies WHERE asset_id=? AND step=? AND status='cleared'", &[json!(asset_id), json!(k)])?.is_some();
+        return Ok(gone.then(|| "cleared from the cache, which was filling".to_string()));
+    }
+    let x = match safe(c, &asset, &show, k)? {
+        Ok(x) => x,
+        Err(why) => return Ok(why),
+    };
+    let keep = num(&step, "keep_h");
+    if keep > 0.0 {
+        let age = hours_since(&s(&x.cached, "at"));
+        if age < keep {
+            return Ok(Some(format!("safe, and kept in the cache for {keep} h after it was put there ({age:.1} h so far)")));
         }
+        return remove(c, &asset, &x, &format!("kept {keep} h first")).map(Some);
+    }
+    remove(c, &asset, &x, "").map(Some)
+}
+
+/// Every recording of a show still in its cache, looked at again for clearing; how many
+/// went. With `free_gb` set, those safe elsewhere go oldest first, only while the cache
+/// has fewer than that many GB free.
+pub fn clear_all(c: &rusqlite::Connection, show_id: i64) -> Result<usize> {
+    let show = db::must(c, "SELECT * FROM shows WHERE id=?", &[json!(show_id)], "show")?;
+    let Some((k, step)) = clearing_cache(c, &show)? else { return Ok(0) };
+    let (keep, floor) = (num(&step, "keep_h"), num(&step, "free_gb"));
+    let mut ready = Vec::new();
+    for r in db::q(c, "SELECT a.* FROM asset_copies k JOIN assets a ON a.id=k.asset_id WHERE a.show_id=? AND k.step=? AND k.status='verified' ORDER BY k.at, a.id", &[json!(show_id), json!(k)])? {
+        if let Ok(x) = safe(c, &r, &show, k)? {
+            ready.push((r, x));
+        }
+    }
+    let mut n = 0;
+    for (asset, x) in ready {
+        let why = if floor > 0.0 {
+            let free = crate::push::free_bytes(Path::new(&s(&x.cached, "path")).parent().unwrap_or(Path::new("/"))).map(|b| b as f64 / 1e9);
+            match free {
+                Some(f) if f < floor => format!("the cache had {f:.1} GB free, under the {floor} GB it keeps"),
+                // room enough, or it cannot be told: nothing more goes
+                _ => break,
+            }
+        } else if keep > 0.0 {
+            if hours_since(&s(&x.cached, "at")) < keep {
+                continue;
+            }
+            format!("kept {keep} h first")
+        } else {
+            String::new()
+        };
+        remove(c, &asset, &x, &why)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Every show's cache looked at for clearing: what has waited long enough goes, and a
+/// cache that is filling is cleared.
+pub fn clear_every_show(c: &rusqlite::Connection) -> Result<usize> {
+    let mut n = 0;
+    for show in db::q(c, "SELECT id FROM shows WHERE cascade_id IS NOT NULL", &[])? {
+        n += clear_all(c, i(&show, "id").unwrap_or(0))?;
     }
     Ok(n)
 }
@@ -509,8 +603,25 @@ fn run_rclone(args: &[String], say: &mut dyn FnMut(u64) -> bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether a recording's copy here is still the one the card gave: hashed again, from the
+/// disk, with the card's own hash, before the remote is compared with it. Without a hash
+/// from the card, its size. `None` when it is; why not, when it is not.
+fn still_the_card(ctx: &Ctx, job: i64, x: &Item) -> Option<String> {
+    let a = x.asset.as_ref()?;
+    let (algo, card) = (s(a, "hash_algo"), s(a, "hash"));
+    if card.is_empty() || algo.is_empty() {
+        let size = std::fs::metadata(&x.local).map(|m| m.len()).ok();
+        return (size != Some(i(a, "size").unwrap_or(-1) as u64)).then(|| "the copy here is no longer the size the card was".to_string());
+    }
+    match storage::stream(ctx, job, &x.local, None, &algo, &mut |_| {}) {
+        Ok(h) if h == card => None,
+        Ok(_) => Some(format!("the copy here no longer matches the card's {algo}")),
+        Err(e) => Some(format!("the copy here could not be read to check it against the card: {e}")),
+    }
+}
+
 /// List what was sent, with the remote's own hash, and compare each with the same hash
-/// taken here; a recording is first checked to be still the copy that matched the card.
+/// taken here; a recording is first hashed again with the card's hash.
 #[allow(clippy::too_many_arguments)]
 fn prove(ctx: &Ctx, job: i64, show: &Value, n: usize, loc: &Value, pass: &[Item], dest: &str, read_back: bool, detail: &mut Value) -> Result<()> {
     let list = std::env::temp_dir().join(format!("wyvern-prove-{}-{}.txt", std::process::id(), rand_tag()));
@@ -546,10 +657,8 @@ fn prove(ctx: &Ctx, job: i64, show: &Value, n: usize, loc: &Value, pass: &[Item]
             (Some(_), false, _) => ("failed", String::new(), String::new()),
             (Some(v), true, Some(t)) => {
                 let remote = v["Hashes"][t.as_str()].as_str().unwrap_or("").to_string();
-                // a recording's copy here is the one proved against the card, unless it has changed since
-                let changed = x.asset.as_ref().map(|a| std::fs::metadata(&x.local).map(|m| m.len() != i(a, "size").unwrap_or(-1) as u64).unwrap_or(true)).unwrap_or(false);
-                if changed {
-                    words = "the copy here is no longer the size the card was".into();
+                if let Some(why) = still_the_card(ctx, job, x) {
+                    words = why;
                     ("failed", String::new(), String::new())
                 } else {
                     let here = storage::rclone(&["hashsum", t, &x.local.to_string_lossy()]).map(|o| o.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
@@ -564,10 +673,10 @@ fn prove(ctx: &Ctx, job: i64, show: &Value, n: usize, loc: &Value, pass: &[Item]
             (Some(_), true, None) => match read.as_ref().map(|r| r.get(&x.rel).cloned().unwrap_or_default()) {
                 None => ("copied", "size".to_string(), String::new()),
                 Some(back) => {
-                    let changed = x.asset.as_ref().map(|a| std::fs::metadata(&x.local).map(|m| m.len() != i(a, "size").unwrap_or(-1) as u64).unwrap_or(true)).unwrap_or(false);
+                    let held = still_the_card(ctx, job, x);
                     let here = storage::rclone(&["hashsum", "sha1", &x.local.to_string_lossy()]).map(|o| o.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
-                    if changed {
-                        words = "the copy here is no longer the size the card was".into();
+                    if let Some(why) = held {
+                        words = why;
                         ("failed", String::new(), String::new())
                     } else if back.is_empty() {
                         words = "it could not be read back".into();
@@ -623,12 +732,14 @@ fn prove(ctx: &Ctx, job: i64, show: &Value, n: usize, loc: &Value, pass: &[Item]
     Ok(())
 }
 
-/// Every few minutes, each show with a remote step is sent what it lacks: what Wyvern
-/// makes turns up there without anyone asking.
+/// Every few minutes, each show with a remote step is sent what it lacks (what Wyvern
+/// makes turns up there without anyone asking), and each cache is looked at for clearing:
+/// what has been kept long enough goes, and a cache that is filling is cleared.
 pub fn start_sender(ctx: Arc<Ctx>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(300));
         let _ = queue_all(&ctx.db());
+        let _ = clear_every_show(&ctx.db());
     });
 }
 
@@ -995,5 +1106,72 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The cache step given an option.
+    fn cache_opt(x: &Set, key: &str, v: f64) {
+        x.ctx.db().execute(&format!("UPDATE cascades SET steps=json_set(steps, '$[0].{key}', ?) WHERE id=1"), [v]).unwrap();
+    }
+
+    fn both_safe(x: &Set) {
+        for a in [1, 2] {
+            run(x, "copy", Some(a), None).unwrap();
+            run(x, "onward", Some(a), Some(1)).unwrap();
+        }
+        run(x, "upload", None, Some(2)).unwrap();
+    }
+
+    #[test]
+    fn a_cache_can_keep_what_is_safe_for_a_while() {
+        let x = set("keep", "all", true, "checksum");
+        cache_opt(&x, "keep_h", 2.0);
+        both_safe(&x);
+        assert_eq!(s(&copy(&x, 2, 2), "status"), "verified");
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "verified", "safe, but not kept two hours yet");
+        let said = clear_if_safe(&x.ctx.db(), 2).unwrap().unwrap_or_default();
+        assert!(said.contains("kept in the cache for 2 h"), "{said}");
+        assert_eq!(clear_all(&x.ctx.db(), 1).unwrap(), 0);
+        // three hours on, the next look clears them
+        x.ctx.db().execute("UPDATE asset_copies SET at='2000-01-01T00:00:00' WHERE step=0", []).unwrap();
+        assert_eq!(clear_every_show(&x.ctx.db()).unwrap(), 2);
+        assert!(!x.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav").exists());
+        let note = s(&db::must(&x.ctx.db(), "SELECT note FROM custody WHERE asset_id=2 AND event='cleared from the cache'", &[], "c").unwrap(), "note");
+        assert!(note.contains("kept 2 h first"), "{note}");
+    }
+
+    #[test]
+    fn a_cache_can_be_cleared_only_when_it_is_filling_oldest_first() {
+        let x = set("floor", "all", true, "checksum");
+        // a cache never this full: nothing goes, however long it has been safe
+        cache_opt(&x, "free_gb", 0.000001);
+        cache_opt(&x, "keep_h", 1.0);
+        both_safe(&x);
+        x.ctx.db().execute("UPDATE asset_copies SET at='2000-01-01T00:00:00' WHERE step=0", []).unwrap();
+        assert_eq!(clear_all(&x.ctx.db(), 1).unwrap(), 0);
+        assert_eq!(s(&copy(&x, 1, 0), "status"), "verified");
+        // a cache always this full: everything safe goes, oldest first, the wait not kept
+        cache_opt(&x, "free_gb", 1e12);
+        x.ctx.db().execute("UPDATE asset_copies SET at=CASE asset_id WHEN 2 THEN '2026-01-01T00:00:00' ELSE '2026-01-02T00:00:00' END WHERE step=0", []).unwrap();
+        assert_eq!(clear_all(&x.ctx.db(), 1).unwrap(), 2);
+        let order: Vec<i64> = db::q(&x.ctx.db(), "SELECT asset_id FROM custody WHERE event='cleared from the cache' ORDER BY id", &[]).unwrap().iter().filter_map(|r| i(r, "asset_id")).collect();
+        assert_eq!(order, [2, 1], "the older first");
+        let note = s(&db::must(&x.ctx.db(), "SELECT note FROM custody WHERE asset_id=1 AND event='cleared from the cache'", &[], "c").unwrap(), "note");
+        assert!(note.contains("GB free, under the"), "{note}");
+    }
+
+    #[test]
+    fn a_cache_copy_that_no_longer_matches_the_card_proves_nothing_on_a_remote() {
+        let x = set("rehash", "all", true, "checksum");
+        run(&x, "copy", Some(2), None).unwrap();
+        run(&x, "onward", Some(2), Some(1)).unwrap();
+        // the cache copy goes bad after it was proved, keeping its size
+        let cached = x.cache.join("show/01_INGEST/Day1/RoomA/DESK_0001.wav");
+        std::fs::write(&cached, vec![6u8; 1 << 20]).unwrap();
+        run(&x, "upload", None, Some(2)).unwrap();
+        let cp = copy(&x, 2, 2);
+        assert_eq!(s(&cp, "status"), "failed", "{cp}");
+        assert!(s(&cp, "error").contains("no longer matches the card's xxh64"), "{cp}");
+        assert_eq!(s(&copy(&x, 2, 0), "status"), "verified", "nothing is cleared on the word of a bad copy");
+        assert!(cached.is_file());
     }
 }

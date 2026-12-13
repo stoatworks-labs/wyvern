@@ -286,8 +286,13 @@ impl Timeline {
         for mk in &self.markers {
             items.push_str(&format!("            <marker start=\"{}\" duration=\"{}\" value=\"{}\"{}/>\n", self.rt(GAP + mk.at), self.rt(1.0 / self.fps), xml(&mk.name), if mk.note.is_empty() { String::new() } else { format!(" note=\"{}\"", xml(&mk.note)) }));
         }
+        // each recording is a clip of the event too, whole, to be found in the browser apart from the timeline
+        let mut clips = String::new();
+        for (k, m) in self.media.iter().enumerate().filter(|(_, m)| !m.still) {
+            clips.push_str(&format!("      <asset-clip ref=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{}/>\n", aid(k), xml(&m.name), self.rt(m.tc), self.rt(m.dur), if m.video { "" } else { " audioRole=\"dialogue\"" }));
+        }
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\">\n  <resources>\n{res}  </resources>\n  <library>\n    <event name=\"{}\">\n      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{}\" tcStart=\"{}\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n          <spine>\n            <gap name=\"Gap\" offset=\"{}\" start=\"{}\" duration=\"{}\">\n{items}            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\">\n  <resources>\n{res}  </resources>\n  <library>\n    <event name=\"{}\">\n{clips}      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{}\" tcStart=\"{}\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n          <spine>\n            <gap name=\"Gap\" offset=\"{}\" start=\"{}\" duration=\"{}\">\n{items}            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n",
             xml(event), xml(&self.name), self.rt(self.seconds), self.rt(self.start), self.rt(self.start), self.rt(GAP), self.rt(self.seconds)
         )
     }
@@ -494,10 +499,13 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
         }
     }
     tl.tracks.push(programme);
-    // the camera and the slides, in place but off: the programme already shows them
-    for (kind, name, folder) in [("camera", "Camera", "2 CAMERA"), ("slides", "Slides", "3 SLIDES")] {
+    // the camera and the slides, in place but off: the programme already shows them; and the sound
+    // recorded apart from the programme (the desk's own), in place but off: the programme already carries the mix
+    let mut sound = Track { name: "Sound".into(), video: false, sound: true, enabled: false, clips: Vec::new() };
+    for (kind, name, folder) in [("camera", "Camera", "2 CAMERA"), ("slides", "Slides", "3 SLIDES"), ("audio", "Sound", "4 SOUND")] {
         let own = board::of_session(&recs, session, kind);
-        let mut track = Track { name: name.into(), video: true, sound: false, enabled: false, clips: Vec::new() };
+        let video = kind != "audio";
+        let mut track = Track { name: name.into(), video, sound: !video, enabled: false, clips: Vec::new() };
         let mut at = 0.0;
         for p in cover(&own.iter().map(|r| (r.start, r.dur)).collect::<Vec<_>>(), t0, t1) {
             match p {
@@ -511,7 +519,9 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
                 }
             }
         }
-        if !track.clips.is_empty() {
+        if !video {
+            sound = track;
+        } else if !track.clips.is_empty() {
             tl.tracks.push(track);
         }
     }
@@ -519,7 +529,7 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
         let k = tl.add_media(Media { path: PathBuf::from(s(&g, "path")), name: s(&g, "name"), dur: 0.0, fps: tl.fps, w: i(&g, "width").unwrap_or(w), h: i(&g, "height").unwrap_or(h), channels: 0, video: true, still: true, tc: 0.0, folder: "5 GRAPHICS", asset_id: None });
         tl.tracks.push(Track { name: "Overlay".into(), video: true, sound: false, enabled: false, clips: vec![Clip { media: k, offset: 0.0, len: tl.seconds, at: 0.0 }] });
     }
-    for t in [repaired, voice] {
+    for t in [repaired, voice, sound] {
         if !t.clips.is_empty() {
             tl.tracks.push(t);
         }
@@ -629,13 +639,18 @@ pub mod tests {
         let doc = roxmltree::Document::parse_with_options(&x, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
         let all = |tag: &str| doc.descendants().filter(|n| n.has_tag_name(tag)).count();
         // three shapes of picture: the timeline's and the programme's, the camera's at 50 frames a second, and a still's
-        assert_eq!((all("format"), all("asset"), all("asset-clip"), all("video"), all("marker")), (3, 5, 4, 1, 2));
+        // and each recording a clip of the event besides, whole: the still is not one
+        assert_eq!((all("format"), all("asset"), all("asset-clip"), all("video"), all("marker")), (3, 5, 4 + 4, 1, 2));
+        let event = doc.descendants().find(|n| n.has_tag_name("event")).unwrap();
+        let whole: Vec<_> = event.children().filter(|n| n.has_tag_name("asset-clip")).map(|n| (n.attribute("name").unwrap(), n.attribute("duration").unwrap())).collect();
+        assert_eq!(whole, vec![("RoomBC_.mp4", "3600s"), ("RoomBC_ (2).mp4", "1800s"), ("ROOMBC0001.MP4", "2400s"), ("RoomBC_ voice.wav", "3600s")]);
+        let in_gap = |name: &str| doc.descendants().find(|n| n.attribute("name") == Some(name) && n.has_tag_name("asset-clip") && n.parent().map(|p| p.has_tag_name("gap")).unwrap_or(false)).unwrap();
         let seq = doc.descendants().find(|n| n.has_tag_name("sequence")).unwrap();
         assert_eq!((seq.attribute("tcStart"), seq.attribute("duration")), (Some("37215s"), Some("600s")));
         // the camera, off, a frame past 210 s into its file; its own sound not used
-        let cam = doc.descendants().find(|n| n.attribute("name") == Some("ROOMBC0001.MP4") && n.has_tag_name("asset-clip")).unwrap();
+        let cam = in_gap("ROOMBC0001.MP4");
         assert_eq!((cam.attribute("lane"), cam.attribute("offset"), cam.attribute("start"), cam.attribute("enabled"), cam.attribute("srcEnable")), (Some("2"), Some("3600s"), Some("5251/25s"), Some("0"), Some("video")));
-        let voice = doc.descendants().find(|n| n.attribute("name") == Some("RoomBC_ voice.wav") && n.has_tag_name("asset-clip")).unwrap();
+        let voice = in_gap("RoomBC_ voice.wav");
         assert_eq!((voice.attribute("lane"), voice.attribute("start")), (Some("-1"), Some("3200s")));
         assert!(x.contains("src=\"file:///Volumes/Show%20%26%20Tell/1%20PROGRAMME/RoomBC_.mp4\""), "{x}");
         assert!(x.contains("project name=\"1020 BC Gil &lt;Tarrant&gt;\""));

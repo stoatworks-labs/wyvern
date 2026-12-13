@@ -482,14 +482,16 @@ what is made goes beside them, in the show folder.
    disk), its repaired sound, voice track and artwork, any finished file, and its
    timeline: the programme with its sound, the camera and slide recordings and the
    overlay in place above it but switched off, the repaired sound and the voice track
-   beneath, all at the time of day, with markers where the talk starts and ends, where
+   beneath, and any sound recorded apart from the programme (a desk's own recording)
+   in place beneath them but switched off, all at the time of day, with markers where the talk starts and ends, where
    inspection found something and where a dropout was filled. For each burst of black
    flashes in the slide box a *patch clip* is made (the programme's own frames with the
    box held on its last good frame) and laid on a track of its own straight over the
    programme; so are a clip that holds the slide when the box goes black to the end of
    a recording, and one that holds the picture across a break between two recordings
    (*Faults* below). The timeline is written as FCPXML for **Final Cut Pro** (DaVinci Resolve
-   reads it too), as the older Final Cut XML that **Premiere Pro** reads, as a CMX 3600
+   reads it too; in Final Cut each recording is also a whole clip of the event, to be
+   found in the browser), as the older Final Cut XML that **Premiere Pro** reads, as a CMX 3600
    cut list for each track, and as plain JSON. A `NOTES` file says in words what is on
    each track, what was found, and where nothing was recorded. *One copy of every
    recording* files each recording once under the session it mostly covers
@@ -607,6 +609,14 @@ originals only read.
   recording were made in 38 seconds, 195 patch clips among them. Every FCPXML passes
   Final Cut Pro's own description of the format (its `FCPXMLv1_10.dtd`, with xmllint),
   every Premiere XML is well formed, and every file a timeline names is in its folder.
+  A hand-off FCPXML was imported into Final Cut Pro 12.3 (File > Import > XML, into a new
+  library): a 45-minute session with a 25p programme, cameras at 50p and 29.97p, a slide
+  recording and the desk's WAV. It came in without a warning, at 25p, starting at
+  11:14:55:00; every clip at its time of day with its media linked, the cameras, slides
+  and sound in place and switched off, the marker on the black, and the five recordings
+  as clips of the event. Clips that start partway into a 50p or 29.97p file, at the
+  timeline's 25p frames, came in without a warning too. Imported a second time into the
+  same library, the project came in beside the first as "… 1".
   For the sessions the job patched, Wyvern made the same patches: 140 and 49 in the
   two worst, one each in three more, two in a sixth once its end was set by hand as
   the job had set it; each starts within a second of the job's own. Two patches were
@@ -1370,10 +1380,12 @@ stands at 127 passing.
   Fairlight processing and starts no render. A file that has changed under its name
   since Resolve was shown it is said when Resolve is pointed at the storage, and given
   a new name only in an editor's folder.
-- Final Cut Pro and Premiere Pro: the FCPXML is valid against Final Cut's own format
-  description but has not been imported into Final Cut; the Premiere XML has not been
-  opened in Premiere (it was not on the machine). Both carry tracks, clips, switched-off
-  tracks and markers; neither carries grades, levels or the output layouts.
+- Final Cut Pro and Premiere Pro: the FCPXML has been imported into Final Cut Pro 12.3
+  for one session of made-up recordings, not for a real show's; the Premiere XML has
+  not been opened in Premiere (it was not on the machine). Both carry tracks, clips,
+  switched-off tracks and markers; neither carries grades, levels or the output
+  layouts. Final Cut is handed a file: Wyvern does not open or change a Final Cut
+  library itself, as it does a Resolve project.
 - Hand-off: clones need a disk that can make them (APFS, or reflinks on Linux);
   elsewhere each is a full copy.
 - Faults: the recording after a break starts where its own clock says, which is good

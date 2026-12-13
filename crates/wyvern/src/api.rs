@@ -43,6 +43,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/app.js", get(file("app.js", include_str!("../static/app.js"), "text/javascript; charset=utf-8")))
         .route("/finish.js", get(file("finish.js", include_str!("../static/finish.js"), "text/javascript; charset=utf-8")))
         .route("/manage.js", get(file("manage.js", include_str!("../static/manage.js"), "text/javascript; charset=utf-8")))
+        .route("/favicon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../static/favicon.png")[..]) }))
+        .route("/mark.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../static/mark.png")[..]) }))
         .route("/style.css", get(file("style.css", include_str!("../static/style.css"), "text/css; charset=utf-8")))
         .route("/healthz", get(|| async { Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})) }))
         .route("/api/meta", get(meta))

@@ -15,10 +15,13 @@ mkdir -p "$OUT"
 EXE="$TD/x86_64-pc-windows-msvc/release/wyvern.exe"
 WORK="$(mktemp -d)"
 python3 "$ROOT/packaging/macos/icon.py" "$WORK/icons"
-python3 - "$WORK/icons/icon_256x256.png" "$WORK/wyvern.ico" <<'PY'
+python3 - "$ROOT/packaging/macos" "$WORK/wyvern.ico" <<'PY'
 import sys
-from PIL import Image
-Image.open(sys.argv[1]).save(sys.argv[2], sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+sys.path.insert(0, sys.argv[1])
+from icon import app_icon
+# each size drawn for itself: the small ones use the filled mark
+sizes = [16, 24, 32, 48, 64, 128, 256]
+app_icon(256).save(sys.argv[2], sizes=[(s, s) for s in sizes], append_images=[app_icon(s) for s in sizes[:-1]])
 PY
 LC_ALL=en_US.UTF-8 makensis -V2 -DVERSION="$VERSION" -DEXE="$EXE" -DICON="$WORK/wyvern.ico" -DOUT="$OUT/Wyvern-$VERSION-windows-setup.exe" "$HERE/wyvern.nsi"
 rm -rf "$WORK"

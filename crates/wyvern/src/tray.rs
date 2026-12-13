@@ -6,26 +6,15 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 
-/// A small wing-shaped glyph, drawn here so no image file has to ship.
+/// The logo's mark, filled in so it holds its shape at tray size (made from the logo by
+/// packaging/branding/make.py). On a Mac it is a black template that the menu bar
+/// recolours; on Windows it is the small app icon, which shows on a light or dark taskbar.
 fn icon() -> Icon {
-    const N: u32 = 32;
-    let mut px = vec![0u8; (N * N * 4) as usize];
-    for y in 0..N {
-        for x in 0..N {
-            let (fx, fy) = (x as f32 / N as f32, y as f32 / N as f32);
-            // three swept feathers
-            let on = (0..3).any(|k| {
-                let o = k as f32 * 0.22;
-                let top = 0.12 + o + (fx - 0.1) * 0.55;
-                fx > 0.1 && fx < 0.92 - o * 0.6 && fy > top && fy < top + 0.14
-            }) || (fx > 0.08 && fx < 0.2 && fy > 0.12 && fy < 0.9);
-            if on {
-                let i = ((y * N + x) * 4) as usize;
-                px[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
-            }
-        }
-    }
-    Icon::from_rgba(px, N, N).expect("icon")
+    #[cfg(target_os = "macos")]
+    let (px, n) = (include_bytes!("tray/tray-mac.rgba").to_vec(), 44);
+    #[cfg(not(target_os = "macos"))]
+    let (px, n) = (include_bytes!("tray/tray-win.rgba").to_vec(), 32);
+    Icon::from_rgba(px, n, n).expect("icon")
 }
 
 pub fn run(url: String) -> ! {

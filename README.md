@@ -1,3 +1,5 @@
+<p align="center"><img src="packaging/branding/wyvern-logo.png" alt="Wyvern, by Stoatworks Labs" width="320"></p>
+
 # Wyvern
 
 Event content management. A local server with a browser UI, run from the menu bar /
@@ -41,9 +43,10 @@ with `xattr -dr com.apple.quarantine /Applications/Wyvern.app`). It needs `ffmpe
 `Dockerfile` and `compose.yaml`: unpack it, change `compose.yaml` to your paths, and
 `docker compose up -d` (see [Headless, in a container](#headless-in-a-container)).
 
-**Windows**: Wyvern builds for Windows, and `packaging/windows/build.sh` makes an
-installer, but it has never been run on Windows, so there is none on the release page
-yet. **Linux** (with a desktop): build from source as below.
+**Windows**: `packaging/windows/build.sh` makes an installer. On a Windows 11 test
+machine it installs for the one user (no administrator needed), adds Wyvern to the Start
+menu and to sign-in, and Wyvern runs from the tray with no window of its own. It is not
+on the release page until its tray icon and uninstaller have been seen to work there. **Linux** (with a desktop): build from source as below.
 
 ## Run
 
@@ -1376,7 +1379,12 @@ crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 packaging
   macos/build.sh     Wyvern.app (universal) in a disk image, and the bare binary
-  macos/icon.py      the app icon, drawn from the tray's
+  branding/          the logo as vectors (wyvern-logo.svg, wyvern-mark.svg), and
+                     make.py, which makes the icons from them: run it after changing
+                     either. Large icons use the mark's lines; small ones (16-32 px,
+                     the tray, the browser tab) use it filled in, where lines would
+                     run together
+  macos/icon.py      the app icon: the mark in white on navy
   windows/build.sh   wyvern.exe, cross-built with cargo-xwin, in an NSIS installer
 ```
 

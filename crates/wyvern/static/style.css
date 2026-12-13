@@ -12,6 +12,7 @@ h2 { font-size: 15px; margin: 26px 0 10px; font-weight: 650; }
 p.lead { color: var(--dim); margin: 0 0 18px; max-width: 78ch; }
 #side { background: var(--panel); border-right: 1px solid var(--line); padding: 14px 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 #side .brand { font-weight: 700; letter-spacing: .14em; font-size: 13px; padding: 4px 8px 12px; color: var(--accent); }
+#side .brand::before { content: ''; display: inline-block; width: 26px; height: 22px; margin-right: 8px; vertical-align: -6px; background: var(--accent); -webkit-mask: url(mark.png) center / contain no-repeat; mask: url(mark.png) center / contain no-repeat; }
 #side .show { padding: 8px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel2); cursor: pointer; }
 #side .show b { display: block; }
 #side .show span { color: var(--dim); font-size: 12px; }

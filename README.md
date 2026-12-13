@@ -604,8 +604,11 @@ what is made goes beside them, in the show folder.
 
    Wyvern keeps nothing of what the panel has done: each time, the panel reads the
    project as it is and Wyvern says what the show holds, so only what is missing is
-   brought in. If Wyvern runs on a server, the panel can be told under which path the
-   storage is on the editor's computer.
+   brought in. If Wyvern runs on a server, the panel is given its address and password
+   and told under which path the storage is on the editor's computer (`/mnt/storage`
+   there is `/Volumes/Storage` here): recordings are looked for and brought in under
+   that path, and each timeline comes from Wyvern as a copy naming its files there,
+   kept in the panel's own folder.
 
 ### How finishing was checked
 
@@ -695,7 +698,13 @@ originals only read.
   no session and something more was found on another, it moved the one and added one
   marker. After a session's end was moved and its folder made again, its timeline came
   in as `v2` beside `v1`. A folder made again with nothing changed in its timeline
-  stays as it was, and is not sent to Final Cut again either.
+  stays as it was, and is not sent to Final Cut again either. Then against a copy of the
+  same show with a password, and seeing the storage under another path, as a server
+  would: with no password the panel says Wyvern needs it; with it, it finds the show.
+  With the two paths given, the 12 recordings were found where they already were (none
+  brought in twice), and a session's new timeline used the clips the project already
+  had under this Mac's path. Without the copy (before it was added), the timeline's
+  clips came in again under the server's path: offline, on a real server.
   For the sessions the job patched, Wyvern made the same patches: 140 and 49 in the
   two worst, one each in three more, two in a sixth once its end was set by hand as
   the job had set it; each starts within a second of the job's own. Two patches were
@@ -1476,7 +1485,7 @@ stands at 127 passing.
   included), pointing at the files in those folders; the clips of the event point at
   the recordings where they are filed.
 - Premiere Pro, kept up to date: run on one Mac, against made-up recordings, with Wyvern
-  on the same Mac (the path setting for a server is untried). Premiere keeps open the
+  on the same Mac. Premiere keeps open the
   files of the timelines it has taken in, and Wyvern makes an editor's folder again
   only once nothing has files open in it: while the project is open, making that
   session's folder again waits. The panel only adds and moves: a recording Wyvern no

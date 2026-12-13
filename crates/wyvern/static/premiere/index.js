@@ -56,7 +56,15 @@ function save() {
 // ------------------------------------------------------------------ Wyvern
 
 function base64(s) {
-  const bytes = new TextEncoder().encode(s);
+  // UTF-8 by hand: Premiere's panels have no TextEncoder
+  const bytes = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c < 0x80) bytes.push(c);
+    else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else if (c < 0x10000) bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    else bytes.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
   const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let out = '';
   for (let i = 0; i < bytes.length; i += 3) {
@@ -66,7 +74,7 @@ function base64(s) {
   return out;
 }
 
-async function ask(st, path) {
+async function ask(st, path, text) {
   const headers = {};
   if (st.password) headers.Authorization = 'Basic ' + base64('wyvern:' + st.password);
   let res;
@@ -79,7 +87,7 @@ async function ask(st, path) {
   }
   if (res.status === 401) throw new Error('Wyvern needs its password.');
   if (!res.ok) throw new Error(`Wyvern said ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  return res.json();
+  return text ? res.text() : res.json();
 }
 
 async function findShows() {
@@ -125,6 +133,19 @@ function pickShow(e) {
 function here(st, p) {
   if (st.from && st.to && p.startsWith(st.from)) return st.to + p.slice(st.from.length);
   return p;
+}
+
+// The file to bring a timeline in from. With Wyvern on another computer the files it
+// names are where that computer sees them: Wyvern hands over a copy naming them as this
+// one does, kept in the panel's own temporary folder.
+async function timelineFile(st, t) {
+  if (!(st.from && st.to)) return t.path;
+  const q = `session=${encodeURIComponent(t.session)}&from=${encodeURIComponent(st.from)}&to=${encodeURIComponent(st.to)}`;
+  const text = await ask(st, `/api/shows/${encodeURIComponent(st.show)}/premiere/timeline?${q}`, true);
+  const folder = await require('uxp').storage.localFileSystem.getTemporaryFolder();
+  const file = await folder.createFile(`${t.name.replace(/[\/:]/g, '-')}.xml`, { overwrite: true });
+  await file.write(text);
+  return file.nativePath;
 }
 
 // Paths compared as macOS may give them back (/tmp is /private/tmp).
@@ -286,7 +307,7 @@ async function bringUpToDate() {
         if (view.bins.has(key)) continue;
         const bin = await binAt(project, view, tl);
         const before = ((await bin.folder.getItems()) || []).map((k) => k.name);
-        const ok = await project.importFiles([here(st, t.path)], true, bin.item, false);
+        const ok = await project.importFiles([await timelineFile(st, t)], true, bin.item, false);
         if (ok === false) {
           done.missing.push(t.path);
           continue;

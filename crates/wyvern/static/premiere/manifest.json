@@ -1,7 +1,7 @@
 {
   "id": "io.github.stoatworks-labs.wyvern",
   "name": "Wyvern",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "main": "index.html",
   "manifestVersion": 5,
   "host": { "app": "premierepro", "minVersion": "25.6.0" },

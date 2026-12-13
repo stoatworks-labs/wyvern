@@ -50,6 +50,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/deliver/tonight", post(deliver_tonight))
         .route("/api/shows/{id}/finalcut", post(finalcut_queue))
         .route("/api/shows/{id}/premiere", get(premiere_wanted))
+        .route("/api/shows/{id}/premiere/timeline", get(premiere_timeline))
         .route("/premiere/wyvern.ccx", get(premiere_panel))
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
@@ -595,6 +596,19 @@ async fn premiere_wanted(State(c): S, Path(id): Path<i64>) -> R {
     let conn = c.db();
     let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
     Ok(Json(crate::premiere::wanted(&conn, &show)?))
+}
+
+#[derive(serde::Deserialize)]
+struct Seen {
+    session: i64,
+    from: String,
+    to: String,
+}
+
+/// A session's Premiere XML as the editor's computer sees the storage.
+async fn premiere_timeline(State(c): S, Path(id): Path<i64>, axum::extract::Query(q): axum::extract::Query<Seen>) -> Result<Response, crate::api::E> {
+    let (_, text) = crate::premiere::timeline_as_seen(&c.db(), id, q.session, &q.from, &q.to)?;
+    Ok(([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], text).into_response())
 }
 
 /// The panel itself, to be opened on the computer with Premiere (it installs it).

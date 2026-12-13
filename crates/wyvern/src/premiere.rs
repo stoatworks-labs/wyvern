@@ -84,6 +84,57 @@ fn timelines(c: &Connection, show_id: i64) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// A session's Premiere XML with the files it names moved from Wyvern's `from` to the
+/// editor's `to`: for Wyvern on a server, which sees the storage under another name.
+pub fn timeline_as_seen(c: &Connection, show_id: i64, session: i64, from: &str, to: &str) -> Result<(String, String)> {
+    let t = timelines(c, show_id)?.into_iter().find(|t| t["session"].as_i64() == Some(session)).ok_or_else(|| anyhow::anyhow!("no timeline for that session"))?;
+    let text = std::fs::read_to_string(t["path"].as_str().unwrap_or_default())?;
+    Ok((t["name"].as_str().unwrap_or_default().to_string(), moved_urls(&text, from, to)))
+}
+
+/// Every `<pathurl>` under `from` put under `to`.
+fn moved_urls(xml: &str, from: &str, to: &str) -> String {
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    if from.is_empty() || to.is_empty() {
+        return xml.to_string();
+    }
+    const HEAD: &str = "<pathurl>file://localhost";
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find(HEAD) {
+        let (before, after) = rest.split_at(at + HEAD.len());
+        out.push_str(before);
+        let end = after.find("</pathurl>").unwrap_or(after.len());
+        let path = decode(&after[..end]);
+        let moved = match path.strip_prefix(from) {
+            Some(tail) if tail.is_empty() || tail.starts_with('/') => format!("{to}{tail}"),
+            _ => path,
+        };
+        out.push_str(crate::timeline::file_url(Path::new(&moved), "").trim_start_matches("file://"));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The panel's files, kept inside the program.
 const PANEL: [(&str, &str); 3] = [
     ("manifest.json", include_str!("../static/premiere/manifest.json")),
@@ -110,6 +161,14 @@ pub fn ccx() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeline_is_moved_to_where_the_editor_sees_the_storage() {
+        let x = "<file><pathurl>file://localhost/mnt/storage/Show%20%26%20Tell/2%20CAMERA/A.mp4</pathurl></file><pathurl>file://localhost/mnt/storagex/B.mp4</pathurl><pathurl>file://localhost/elsewhere/C%C3%A9.wav</pathurl>";
+        let m = moved_urls(x, "/mnt/storage/", "/Volumes/Show Storage");
+        assert_eq!(m, "<file><pathurl>file://localhost/Volumes/Show%20Storage/Show%20%26%20Tell/2%20CAMERA/A.mp4</pathurl></file><pathurl>file://localhost/mnt/storagex/B.mp4</pathurl><pathurl>file://localhost/elsewhere/C%C3%A9.wav</pathurl>");
+        assert_eq!(moved_urls(x, "", "/Volumes/S"), x);
+    }
 
     #[test]
     fn the_panel_is_told_what_the_project_should_hold() {

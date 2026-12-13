@@ -3,6 +3,10 @@
 //! strand is `probe`, `sort`, `storage`, `inspect` and `transcode`; the presentation
 //! strand is `decks`, `pptx`, `deckcheck`, `fonts` and `deckmedia`. `jobs` drives both.
 
+// On Windows the tray program is a windowed one: started from the Start menu, it opens
+// no console window beside its icon. Started from a terminal, it writes to that one.
+#![cfg_attr(all(windows, feature = "tray"), windows_subsystem = "windows")]
+
 mod access;
 mod api;
 mod board;
@@ -230,6 +234,11 @@ fn health_command(at: Option<&str>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "tray"))]
+    // SAFETY: a plain Win32 call with a constant; failing (no terminal) changes nothing
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|a| a == "lut").unwrap_or(false) {
         return lut_command(&argv[1..]);

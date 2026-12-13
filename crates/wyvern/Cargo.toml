@@ -40,3 +40,7 @@ tao = { version = "0.38", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+# so a tray program started from a terminal still writes to it
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

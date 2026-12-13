@@ -737,6 +737,11 @@ PAGES.handoff = async () => {
           h('button', { class: 'small', onclick: () => confirmDialog('Send the changed recordings?', 'Final Cut will ask whether to replace the clips it has. Replace loses what anyone added to those clips in the event; their use in projects is not touched.', 'Send', async () => { await api('POST', `/api/shows/${id}/finalcut`, { changes: true }); toast('Queued: the changes'); }) }, 'Send the changes')) : null];
     })(),
     (r.finalcut || []).length ? h('table', { style: 'margin-top:10px' }, h('tbody', {}, r.finalcut.map(fcWords))) : null),
+    h('h2', {}, 'Premiere Pro'),
+    h('div', { class: 'card' }, h('div', { class: 'row' },
+      h('span', { class: 'grow sub' }, 'Wyvern\'s panel inside Premiere keeps the open project up to date with this show: each recording in a bin for its session and type, a marker wherever something was found, and each session\'s timeline, every time its folder is made and it has changed, in a bin with its version in the name. A recording filed again moves to its new bin while it is still in one of Wyvern\'s; nothing an editor made is changed. Install it on the computer with Premiere (Premiere Pro 25.6 or later): open the file and Creative Cloud installs it, saying it is not from the Marketplace; then Window › UXP Plugins › Wyvern, with this page\'s address (' + location.origin + ') and the show.'),
+      h('button', { onclick: () => { location.href = '/premiere/wyvern.ccx'; } }, 'Download the panel')),
+      h('div', { class: 'help', style: 'margin-top:8px' }, 'Premiere keeps open the files of the timelines it has taken in. Wyvern makes an editor\'s folder again only once nothing has files open in it, so while the project is open in Premiere, making that session\'s folder again waits.')),
     h('h2', {}, 'Sessions'),
     h('div', { class: 'row' }, (() => { const i = h('input', { placeholder: 'Search', value: H.q, oninput: () => { H.q = i.value; render(); } }); return i; })(), h('span', { class: 'sub' }, `${shown.length} shown`)),
     ses.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Folder and timeline name', 'Editor\'s folder', 'Resolve'].map((t) => h('th', {}, t)))), h('tbody', {}, shown.map(row)))

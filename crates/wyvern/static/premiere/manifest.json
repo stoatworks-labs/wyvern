@@ -1,0 +1,22 @@
+{
+  "id": "io.github.stoatworks-labs.wyvern",
+  "name": "Wyvern",
+  "version": "1.0.0",
+  "main": "index.html",
+  "manifestVersion": 5,
+  "host": { "app": "premierepro", "minVersion": "25.6.0" },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "wyvern",
+      "label": { "default": "Wyvern" },
+      "minimumSize": { "width": 300, "height": 400 },
+      "maximumSize": { "width": 2000, "height": 2000 },
+      "preferredDockedSize": { "width": 340, "height": 420 },
+      "preferredFloatingSize": { "width": 380, "height": 480 }
+    }
+  ],
+  "requiredPermissions": {
+    "network": { "domains": "all" }
+  }
+}

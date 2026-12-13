@@ -21,6 +21,7 @@ mod decks;
 mod dsp;
 mod finalcut;
 mod finish;
+mod premiere;
 mod finishapi;
 mod fonts;
 mod graphics;

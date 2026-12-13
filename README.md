@@ -567,8 +567,9 @@ what is made goes beside them, in the show folder.
      each: *Camera ISO*, *1115 Main Stage …*) and a marker wherever inspection found
      something. A recording Final Cut already has is not taken in twice.
    - **Timelines**, each time an editor's folder is made: the session's timeline as a
-     project of its own, `<session> v1`, then `v2` when the folder is made again, beside
-     the one before. A project an editor has worked on is never touched.
+     project of its own, `<session> v1`, then `v2` when the folder is made again and the
+     timeline has changed, beside the one before. A project an editor has worked on is
+     never touched.
    - **Changes are held back.** Final Cut asks before it takes in a clip it already has:
      *Replace* puts in the clip as it now is and loses what anyone added to that clip in
      the event (its own markers, keywords, ratings); *Keep Both* adds it again. So a
@@ -582,6 +583,29 @@ what is made goes beside them, in the show folder.
    a container) the files are only written, to be opened on a Mac in the order they
    were made (File > Import > XML). *Send everything again* is for a library made
    afresh.
+11. **Premiere Pro** — the show kept up to date in the open Premiere project, by a panel
+   of Wyvern's inside Premiere (Premiere Pro 25.6 or later). Unlike Final Cut, Premiere
+   lets a panel change a project: bring files in, make bins, move items, add markers.
+   The panel is handed out by Wyvern (*Hand-off* page, *Download the panel*:
+   `wyvern.ccx`); opened on the computer with Premiere, Creative Cloud installs it,
+   saying it is not from the Marketplace. In Premiere it is *Window › UXP Plugins ›
+   Wyvern*: Wyvern's address (and password, if it has one), the show, then *Bring up to
+   date*, or *Keep this project up to date* to do so every 30 seconds.
+   - **Recordings** go into bins for their session and type (`<show>/<session>/<type>`),
+     linked where they are filed, as soon as they are filed.
+   - **Findings** are markers on the clip, red, with the length of what was found; each
+     carries a tag of Wyvern's, so it is marked once however often the panel runs.
+   - **Filed again**: a recording filed under another session or type moves to its new
+     bin, if it is still in one of Wyvern's; one an editor has moved is left where it is.
+   - **Timelines**: each session's Premiere XML, as its editor's folder last has it, goes
+     into a bin of its own, `<show>/Timelines/<session> v1`. A folder made again whose
+     timeline has changed is `v2`, beside the one before (the version is one more than
+     the earlier timelines kept in the folder as `OLD`).
+
+   Wyvern keeps nothing of what the panel has done: each time, the panel reads the
+   project as it is and Wyvern says what the show holds, so only what is missing is
+   brought in. If Wyvern runs on a server, the panel can be told under which path the
+   storage is on the editor's computer.
 
 ### How finishing was checked
 
@@ -661,6 +685,17 @@ originals only read.
   or *Cancel*, even for a clip whose only change was a keyword, though an earlier test
   in another library had taken the same clips in without asking; *Replace* kept 11
   clips and put in the markers as sent. That is why changes are held back.
+- **Premiere Pro, kept up to date**: the panel was installed in Premiere Pro 2027
+  (27.0.1) with Adobe's own installer, and run on a project that already held an
+  imported session. The first run brought in the show's 12 recordings into bins by
+  session and type (each at its own rate, linked), 9 markers, red, at the times found
+  (a black at 12 s on the camera is at 12 s), and the five sessions' timelines, each in
+  its bin, session 4's as `v3` (its folder had been made three times, with changes).
+  It took two seconds. Run again, it changed nothing. After a recording was filed under
+  no session and something more was found on another, it moved the one and added one
+  marker. After a session's end was moved and its folder made again, its timeline came
+  in as `v2` beside `v1`. A folder made again with nothing changed in its timeline
+  stays as it was, and is not sent to Final Cut again either.
   For the sessions the job patched, Wyvern made the same patches: 140 and 49 in the
   two worst, one each in three more, two in a sixth once its end was set by hand as
   the job had set it; each starts within a second of the job's own. Two patches were
@@ -1304,6 +1339,8 @@ crates/wyvern/src
   keep.rs       nothing deleted or written over: what is replaced is kept as "name OLD"
   resolve.rs    the link to DaVinci Resolve
   finalcut.rs   the link to Final Cut Pro: what is new, sent as it comes
+  premiere.rs   what a Premiere project of the show should hold, for Wyvern's panel
+                (static/premiere: the panel itself)
   finishapi.rs  HTTP API for finishing
   decks.rs      intake, matching, versions, delivery  (presentation)
   pptx.rs       reading .pptx files, notes sidecar
@@ -1427,8 +1464,7 @@ stands at 127 passing.
   a new name only in an editor's folder.
 - Final Cut Pro and Premiere Pro: the FCPXML has been imported into Final Cut Pro 12.3
   and the Premiere XML into Premiere Pro 2027, each for one session of made-up
-  recordings, not for a real show's. Premiere is handed a file: nothing keeps a Premiere
-  project up to date as the job goes on. Both carry tracks, clips,
+  recordings, not for a real show's. Both carry tracks, clips,
   switched-off tracks and markers; neither carries grades, levels or the output
   layouts.
 - Final Cut Pro, kept up to date: run on one Mac, against made-up recordings. It only
@@ -1439,6 +1475,14 @@ stands at 127 passing.
   of order. The timelines that go are the editor's folders' (slide patches
   included), pointing at the files in those folders; the clips of the event point at
   the recordings where they are filed.
+- Premiere Pro, kept up to date: run on one Mac, against made-up recordings, with Wyvern
+  on the same Mac (the path setting for a server is untried). Premiere keeps open the
+  files of the timelines it has taken in, and Wyvern makes an editor's folder again
+  only once nothing has files open in it: while the project is open, making that
+  session's folder again waits. The panel only adds and moves: a recording Wyvern no
+  longer has, or a finding taken back, stays in the project. Premiere takes in a
+  timeline's recordings once: one the project already holds from the same place is
+  not brought in again beside the timeline.
 - Hand-off: clones need a disk that can make them (APFS, or reflinks on Linux);
   elsewhere each is a full copy.
 - Faults: the recording after a break starts where its own clock says, which is good

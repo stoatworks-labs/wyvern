@@ -667,17 +667,24 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         // the timeline, in each form
         // a timeline or a note that comes out differently from the one already here does not write over it
         let mut superseded: Vec<String> = Vec::new();
-        let mut write = |name: String, text: String| -> Result<()> {
-            if let crate::keep::Put::Replaced(old) = crate::keep::write(&dir.join(&name), text.as_bytes())? {
+        // true when the file is new or not the same as before
+        let mut write = |name: String, text: String| -> Result<bool> {
+            let put = crate::keep::write(&dir.join(&name), text.as_bytes())?;
+            if let crate::keep::Put::Replaced(old) = &put {
                 superseded.push(format!("{name} (the one before is “{}”)", old.file_name().unwrap_or_default().to_string_lossy()));
             }
             files.push(name);
-            Ok(())
+            Ok(!matches!(put, crate::keep::Put::Same))
         };
-        write(format!("{}.fcpxml", tl.name), tl.fcpxml(&event))?;
-        // and to Final Cut, where the show sends there: the session's timeline as a project of its own
-        if let Err(e) = crate::finalcut::queue_timeline(&ctx.db(), &ctx.data_dir, &show, i(&session, "id").unwrap_or(0), &tl) {
-            extra.push(format!("The timeline could not be sent to Final Cut Pro: {e}"));
+        // and to Final Cut, where the show sends there: the session's timeline as a project
+        // of its own, when it has changed (a version as Premiere's panel counts them) or
+        // Final Cut has not had it yet
+        let sid = i(&session, "id").unwrap_or(0);
+        let changed = write(format!("{}.fcpxml", tl.name), tl.fcpxml(&event))?;
+        if changed || !crate::finalcut::has_timeline(&ctx.db(), sid)? {
+            if let Err(e) = crate::finalcut::queue_timeline(&ctx.db(), &ctx.data_dir, &show, sid, &tl) {
+                extra.push(format!("The timeline could not be sent to Final Cut Pro: {e}"));
+            }
         }
         write(format!("{} (Premiere).xml", tl.name), tl.xmeml())?;
         for t in &tl.tracks {

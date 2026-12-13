@@ -49,6 +49,8 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/outputs/{id}/sent", post(output_sent))
         .route("/api/shows/{id}/deliver/tonight", post(deliver_tonight))
         .route("/api/shows/{id}/finalcut", post(finalcut_queue))
+        .route("/api/shows/{id}/premiere", get(premiere_wanted))
+        .route("/premiere/wyvern.ccx", get(premiere_panel))
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
         .route("/api/sessions/{id}/resolve/check", post(resolve_check))
@@ -588,6 +590,19 @@ async fn handoff_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>
 /// Send Final Cut what it has not been told now; `changes`: and the recordings it has
 /// that have changed since (it asks whether to replace them); `again`: everything, as to
 /// a library made afresh.
+/// What a project of the show should hold, for Wyvern's panel in Premiere Pro.
+async fn premiere_wanted(State(c): S, Path(id): Path<i64>) -> R {
+    let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    Ok(Json(crate::premiere::wanted(&conn, &show)?))
+}
+
+/// The panel itself, to be opened on the computer with Premiere (it installs it).
+async fn premiere_panel() -> Result<Response, crate::api::E> {
+    let bytes = crate::premiere::ccx()?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment; filename=\"wyvern.ccx\"")], bytes).into_response())
+}
+
 async fn finalcut_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
     let conn = c.db();
     db::must(&conn, "SELECT id FROM shows WHERE id=?", &[json!(id)], "show")?;

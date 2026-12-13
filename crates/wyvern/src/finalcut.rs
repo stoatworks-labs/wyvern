@@ -226,6 +226,11 @@ pub fn queue_timeline(c: &Connection, data_dir: &Path, show: &Value, session_id:
     Ok(())
 }
 
+/// Has Final Cut been sent a session's timeline (or is one on its way)?
+pub fn has_timeline(c: &Connection, session_id: i64) -> Result<bool> {
+    Ok(db::one(c, "SELECT id FROM outputs WHERE kind='finalcut' AND session_id=? AND label LIKE 'timeline %' AND status<>'failed'", &[json!(session_id)])?.is_some())
+}
+
 /// Send what is waiting: a session's timeline (the job's reference is its row of
 /// `outputs`), or the show's recordings that are new or changed.
 pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {

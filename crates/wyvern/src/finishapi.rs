@@ -48,6 +48,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/deliver/update", post(deliver_update))
         .route("/api/outputs/{id}/sent", post(output_sent))
         .route("/api/shows/{id}/deliver/tonight", post(deliver_tonight))
+        .route("/api/shows/{id}/finalcut", post(finalcut_queue))
         .route("/api/shows/{id}/resolve", post(resolve_queue))
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
         .route("/api/sessions/{id}/resolve/check", post(resolve_check))
@@ -532,8 +533,14 @@ async fn handoff_list(State(c): S, Path(id): Path<i64>) -> R {
         "sessions": sessions,
         "kinds": kinds,
         "backup": outs.iter().rev().find(|o| s(o, "kind") == "backup").cloned().unwrap_or(Value::Null),
-        "settings": {"handoff": finish::section(&show, "handoff"), "backup": finish::section(&show, "backup"), "resolve": opt, "deliver": finish::section(&show, "deliver")},
-        "defaults": {"handoff": finish::defaults()["handoff"], "backup": finish::defaults()["backup"], "resolve": finish::defaults()["resolve"], "deliver": finish::defaults()["deliver"]},
+        "settings": {"handoff": finish::section(&show, "handoff"), "backup": finish::section(&show, "backup"), "resolve": opt, "deliver": finish::section(&show, "deliver"), "finalcut": finish::section(&show, "finalcut")},
+        "defaults": {"handoff": finish::defaults()["handoff"], "backup": finish::defaults()["backup"], "resolve": finish::defaults()["resolve"], "deliver": finish::defaults()["deliver"], "finalcut": finish::defaults()["finalcut"]},
+        // what went to Final Cut last, newest first (without what each recording was then)
+        "finalcut": db::q(&conn, "SELECT id, session_id, label, path, status, error, detail, at FROM outputs WHERE show_id=? AND kind='finalcut' ORDER BY id DESC LIMIT 12", &[json!(id)])?
+            .into_iter().map(|mut o| { if let Some(d) = o["detail"].as_object_mut() { d.remove("state"); } o }).collect::<Vec<_>>(),
+        "finalcut_waiting": db::one(&conn, "SELECT COUNT(*) AS n FROM jobs WHERE show_id=? AND kind LIKE 'finalcut%' AND status IN ('queued','running')", &[json!(id)])?.and_then(|r| i(&r, "n")).unwrap_or(0),
+        // what Final Cut has not been sent: new recordings, and ones it has that have changed since
+        "finalcut_todo": crate::finalcut::clips_update(&conn, &show, false).map(|u| json!({"new": u.new, "held": u.held, "inspecting": u.inspecting})).unwrap_or(Value::Null),
         "python": py.as_ref().map(|p| json!({"path": p.program.to_string_lossy(), "own": p.own})),
         "days": db::show_dates(&show).iter().enumerate().map(|(k, d)| json!({"day": format!("Day {}", k + 1), "date": d})).collect::<Vec<_>>(),
         "work_root": storage::work_root(&conn, &show)?.map(|p| p.to_string_lossy().to_string()),
@@ -576,6 +583,19 @@ async fn handoff_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>
         handoff::queue(&conn, id, se)?;
     }
     Ok(Json(json!({"queued": list.len()})))
+}
+
+/// Send Final Cut what it has not been told now; `changes`: and the recordings it has
+/// that have changed since (it asks whether to replace them); `again`: everything, as to
+/// a library made afresh.
+async fn finalcut_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
+    let conn = c.db();
+    db::must(&conn, "SELECT id FROM shows WHERE id=?", &[json!(id)], "show")?;
+    if body["again"] == json!(true) {
+        crate::finalcut::forget(&conn, id)?;
+    }
+    let job = crate::finalcut::queue_now(&conn, id, body["changes"] == json!(true))?;
+    Ok(Json(json!({"queued": 1, "job": job})))
 }
 
 async fn resolve_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {

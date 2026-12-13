@@ -529,6 +529,22 @@ PAGES.handoff = async () => {
     { key: 'folder', label: 'Where', help: 'Inside the show folder.' },
     { key: 'final', label: 'Days that are final', placeholder: 'Day 1, Day 2', help: 'A final day is never touched again, whatever changes in the schedule. ' + r.days.map((d) => `${d.day} is ${d.date}`).join(', ') + '.' }],
   { folder: st.backup.folder, final: (st.backup.final_days || []).join(', ') }, (v) => save('backup', { folder: v.folder, final_days: v.final.split(',').map((x) => x.trim()).filter(Boolean) }));
+  // ---- Final Cut Pro: what is new, sent as it comes
+  const fc = st.finalcut || {};
+  const finalcutSettings = () => formDialog('Final Cut Pro', [
+    { key: 'on', label: 'Keep Final Cut up to date', type: 'check', help: 'Ticked: each recording is sent to Final Cut once it is filed and inspected, as a clip of the show\'s event, with keywords for its session and type and markers where something was found. Only what is new goes each time. A recording that changes after it was sent (filed again, or something new found) is listed here and sent only when asked: Final Cut asks before it takes in a clip it already has.' },
+    { key: 'library', label: 'Library', placeholder: '/Users/me/Movies/Show.fcpbundle', help: 'The Final Cut library to keep up to date, on this computer. If there is none there, Final Cut makes one. Empty: Final Cut asks which library each time.' },
+    { key: 'timelines', label: 'Send each session\'s timeline', type: 'check', help: 'Each time an editor\'s folder is made, its timeline goes to Final Cut as a project of its own: “v1”, then “v2” when it is made again. Final Cut cannot change a project from outside, so one an editor has worked on is never touched.' },
+    { key: 'send', label: 'Open the updates in Final Cut', type: 'check', help: 'Not ticked, or on a computer without Final Cut: the updates are only written, to be opened there by hand (File > Import > XML), in the order they were made.' },
+    { key: 'folder', label: 'Keep the updates in', help: 'Inside the show folder. Every update is a file of its own, kept.' }],
+  fc, (v) => save('finalcut', { ...fc, ...v, on: !!v.on, timelines: !!v.timelines, send: !!v.send }));
+  const fcWords = (o) => {
+    const d = o.detail || {};
+    const what = o.session_id ? (d.project || o.label) : ([(d.new || []).length ? `${d.new.length} new` : null, (d.changed || []).length ? `${d.changed.length} changed` : null].filter(Boolean).join(', ') || (d.forgotten ? 'everything to be sent again' : 'recordings'));
+    return h('tr', {}, h('td', { class: 'nowrap' }, (o.at || '').replace('T', ' ').slice(0, 19)), h('td', {}, o.session_id ? 'Timeline ' : 'Recordings: ', what),
+      h('td', {}, o.status === 'done' ? badge(d.forgotten ? 'reset' : d.opened ? 'opened in Final Cut' : 'written', d.opened || d.forgotten ? 'good' : 'info') : o.status === 'failed' ? badge('failed', 'bad') : badge(o.status, 'info'), o.error ? h('div', { class: 'sub' }, o.error) : null),
+      h('td', { class: 'sub' }, (o.path || '').split('/').pop()));
+  };
   const check = guard(async () => { H.status = { asking: true }; render(); try { H.status = await get(`/api/shows/${id}/resolve/status`); } catch (e) { H.status = { ok: false, error: e.message || String(e) }; } render(); });
   // ---- copies out to drives
   const dv = st.deliver, drivesText = (dv.drives || []).map((d) => `${d.name} | ${d.path} | ${(d.what || ['backup', 'handoff']).join(', ')}`).join('\n');
@@ -704,6 +720,23 @@ PAGES.handoff = async () => {
         S_.running_for != null && S_.running_for < 95 ? h('div', { class: 'warn' }, 'Resolve has only just started. Wyvern waits a minute and a half from its launch before asking it for a project: asked sooner, it can stall for good.') : null,
         h('div', { class: 'help' }, 'Asked through ' + S_.python + (S_.page ? ` · Resolve is on its ${S_.page} page` : '')))
       : h('div', { class: 'warn', style: 'margin-top:10px' }, S_.error)),
+    h('h2', {}, 'Final Cut Pro'),
+    h('div', { class: 'card' }, h('div', { class: 'row' },
+      h('span', { class: 'grow sub' }, (fc.on ? 'Kept up to date: each recording goes to Final Cut once it is filed and inspected' + (fc.timelines ? ', and each session\'s timeline as a project when its folder is made' : '') + '. ' : 'Not kept up to date: nothing goes to Final Cut until it is sent. ')
+        + `Library: ${fc.library || 'Final Cut asks'}. ` + (fc.send ? 'Opened in Final Cut on this computer; ' : 'Only written; ') + `every update is kept in ${r.work_root ? r.work_root + '/' : ''}${fc.folder}. Final Cut only ever adds: nothing an editor has done is changed.`
+        + (r.finalcut_waiting ? ` ${r.finalcut_waiting} waiting.` : '')),
+      h('button', { onclick: finalcutSettings }, 'Settings…'),
+      h('button', { title: 'Every recording is sent again, as if Final Cut had been told nothing: for a library made afresh.', onclick: () => confirmDialog('Send every recording again?', 'Final Cut is sent every recording of this show, as if it had been told nothing: for a library made afresh. A library that has them already asks whether to replace them.', 'Send', async () => { await api('POST', `/api/shows/${id}/finalcut`, { again: true }); toast('Queued: every recording'); }) }, 'Send everything again'),
+      h('button', { class: 'primary', onclick: queue('finalcut', {}, 'update queued') }, 'Send what is new')),
+    (() => {
+      const td = r.finalcut_todo || {}, n = (td.new || []).length, held = td.held || [];
+      const said = [n ? `${n} recording${n === 1 ? '' : 's'} not sent yet` : null, td.inspecting ? `${td.inspecting} waiting for inspection` : null].filter(Boolean).join('; ');
+      return [said ? h('div', { class: 'sub', style: 'margin-top:10px' }, said + '.') : null,
+        held.length ? h('div', { class: 'warn', style: 'margin-top:10px' }, h('div', {}, `${held.length} recording${held.length === 1 ? ' has' : 's have'} changed since Final Cut was sent ${held.length === 1 ? 'it' : 'them'} (filed again, or something new found): ${held.slice(0, 6).join(', ')}${held.length > 6 ? '…' : ''}.`),
+          h('div', { class: 'sub' }, 'Final Cut asks before it takes in a clip it already has. Replace puts in the clip as it now is, and loses what anyone added to that clip in the event (its own markers, keywords, ratings); Keep Both adds it again beside the old one. Edits in projects are not touched either way.'),
+          h('button', { class: 'small', onclick: () => confirmDialog('Send the changed recordings?', 'Final Cut will ask whether to replace the clips it has. Replace loses what anyone added to those clips in the event; their use in projects is not touched.', 'Send', async () => { await api('POST', `/api/shows/${id}/finalcut`, { changes: true }); toast('Queued: the changes'); }) }, 'Send the changes')) : null];
+    })(),
+    (r.finalcut || []).length ? h('table', { style: 'margin-top:10px' }, h('tbody', {}, r.finalcut.map(fcWords))) : null),
     h('h2', {}, 'Sessions'),
     h('div', { class: 'row' }, (() => { const i = h('input', { placeholder: 'Search', value: H.q, oninput: () => { H.q = i.value; render(); } }); return i; })(), h('span', { class: 'sub' }, `${shown.length} shown`)),
     ses.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Session', 'Folder and timeline name', 'Editor\'s folder', 'Resolve'].map((t) => h('th', {}, t)))), h('tbody', {}, shown.map(row)))

@@ -44,7 +44,7 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 14] = [
+    let pools: [(&'static [&'static str], usize); 15] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -66,6 +66,8 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         (&["report"], 1),
         // Resolve does one thing at a time.
         (&["resolve"], 1),
+        // Final Cut takes one file at a time.
+        (&["finalcut", "finalcut_changes"], 1),
         // Decks are small and wanted quickly: they never queue behind footage.
         (&["intake", "deck_deliver", "deck_web"], 2),
         (&["deck_inspect", "deck_optimise", "deck_convert"], 2),
@@ -131,6 +133,7 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "update" => crate::held::run(&ctx, &job),
             "report" => crate::report::run(&ctx, &job),
             "resolve" => resolve::run(&ctx, &job),
+            "finalcut" | "finalcut_changes" => crate::finalcut::run(&ctx, &job),
             "intake" => decks::scan_intake(&ctx, &job),
             "deck_inspect" => deckcheck::run(&ctx, &job),
             "deck_optimise" => deckmedia::optimise(&ctx, &job),
@@ -154,6 +157,10 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
         // work that may have been reading from a cache has ended: what it held back may go
         if !crate::offshoot::NOT_READING.contains(&job.kind.as_str()) {
             let _ = crate::offshoot::clear_all(&ctx.db(), job.show_id);
+        }
+        // a recording filed, filed again or inspected: Final Cut is told, where the show sends it
+        if status == "done" && matches!(job.kind.as_str(), "copy" | "refile" | "inspect" | "fetch") {
+            let _ = crate::finalcut::queue(&ctx.db(), job.show_id);
         }
     }
 }

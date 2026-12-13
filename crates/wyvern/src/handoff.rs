@@ -675,6 +675,10 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             Ok(())
         };
         write(format!("{}.fcpxml", tl.name), tl.fcpxml(&event))?;
+        // and to Final Cut, where the show sends there: the session's timeline as a project of its own
+        if let Err(e) = crate::finalcut::queue_timeline(&ctx.db(), &ctx.data_dir, &show, i(&session, "id").unwrap_or(0), &tl) {
+            extra.push(format!("The timeline could not be sent to Final Cut Pro: {e}"));
+        }
         write(format!("{} (Premiere).xml", tl.name), tl.xmeml())?;
         for t in &tl.tracks {
             write(format!("{} - {}.edl", tl.name, t.name.to_lowercase()), tl.edl(t))?;

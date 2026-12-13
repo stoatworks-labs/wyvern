@@ -66,6 +66,15 @@ pub struct Marker {
     pub colour: &'static str,
 }
 
+/// A recording as a whole clip of the event: its keywords, and markers at seconds into
+/// the file.
+#[derive(Clone, Debug)]
+pub struct Whole {
+    pub media: usize,
+    pub keywords: Vec<String>,
+    pub markers: Vec<Marker>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Timeline {
     pub name: String,
@@ -227,6 +236,16 @@ impl Timeline {
     /// stretch of nothing as long as the timeline, each track in its own lane, so a clip
     /// sits at its time whatever is or is not under it.
     pub fn fcpxml(&self, event: &str) -> String {
+        // each recording is a clip of the event too, whole, to be found in the browser apart from the timeline
+        let whole: Vec<Whole> = (0..self.media.len()).filter(|&k| !self.media[k].still).map(|k| Whole { media: k, keywords: Vec::new(), markers: Vec::new() }).collect();
+        self.fcpxml_with(event, Some(&self.name), &whole, &[])
+    }
+
+    /// FCPXML of this timeline's recordings as clips of the event (`whole`), each with its
+    /// keywords and its markers (at seconds into the file), and of the timeline itself as a
+    /// project named `project` where one is given; `options` are what Final Cut is told
+    /// about the import itself (`import-options`: "library location", "copy assets"…).
+    pub fn fcpxml_with(&self, event: &str, project: Option<&str>, whole: &[Whole], options: &[(&str, String)]) -> String {
         let mut formats: Vec<(i64, i64, i64)> = Vec::new(); // w, h, fps*1000
         let key = |m: &Media| (m.w, m.h, (m.fps * 1000.0).round() as i64);
         let seq = (self.w, self.h, (self.fps * 1000.0).round() as i64);
@@ -286,15 +305,41 @@ impl Timeline {
         for mk in &self.markers {
             items.push_str(&format!("            <marker start=\"{}\" duration=\"{}\" value=\"{}\"{}/>\n", self.rt(GAP + mk.at), self.rt(1.0 / self.fps), xml(&mk.name), if mk.note.is_empty() { String::new() } else { format!(" note=\"{}\"", xml(&mk.note)) }));
         }
-        // each recording is a clip of the event too, whole, to be found in the browser apart from the timeline
         let mut clips = String::new();
-        for (k, m) in self.media.iter().enumerate().filter(|(_, m)| !m.still) {
-            clips.push_str(&format!("      <asset-clip ref=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{}/>\n", aid(k), xml(&m.name), self.rt(m.tc), self.rt(m.dur), if m.video { "" } else { " audioRole=\"dialogue\"" }));
+        for w in whole {
+            let m = &self.media[w.media];
+            let head = format!("ref=\"{}\" name=\"{}\" start=\"{}\" duration=\"{}\"{}", aid(w.media), xml(&m.name), self.rt(m.tc), self.rt(m.dur), if m.video { "" } else { " audioRole=\"dialogue\"" });
+            if w.keywords.is_empty() && w.markers.is_empty() {
+                clips.push_str(&format!("      <asset-clip {head}/>\n"));
+                continue;
+            }
+            clips.push_str(&format!("      <asset-clip {head}>\n"));
+            // markers before keywords: the order Final Cut's own description asks for; and two
+            // markers cannot share a frame (Final Cut keeps one): the later one moves on by one
+            let mut marks: Vec<&Marker> = w.markers.iter().collect();
+            marks.sort_by(|x, y| x.at.partial_cmp(&y.at).unwrap_or(std::cmp::Ordering::Equal));
+            let mut last = -1;
+            for mk in marks {
+                let mut fr = (((m.tc + mk.at).clamp(m.tc, m.tc + m.dur)) * self.fps).round() as i64;
+                if fr <= last {
+                    fr = last + 1;
+                }
+                last = fr;
+                let at = fr as f64 / self.fps;
+                clips.push_str(&format!("        <marker start=\"{}\" duration=\"{}\" value=\"{}\"{}/>\n", self.rt(at), self.rt(1.0 / self.fps), xml(&mk.name), if mk.note.is_empty() { String::new() } else { format!(" note=\"{}\"", xml(&mk.note)) }));
+            }
+            if !w.keywords.is_empty() {
+                clips.push_str(&format!("        <keyword start=\"{}\" duration=\"{}\" value=\"{}\"/>\n", self.rt(m.tc), self.rt(m.dur), xml(&w.keywords.iter().map(|k| k.replace(',', " ")).collect::<Vec<_>>().join(", "))));
+            }
+            clips.push_str("      </asset-clip>\n");
         }
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\">\n  <resources>\n{res}  </resources>\n  <library>\n    <event name=\"{}\">\n{clips}      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{}\" tcStart=\"{}\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n          <spine>\n            <gap name=\"Gap\" offset=\"{}\" start=\"{}\" duration=\"{}\">\n{items}            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n",
-            xml(event), xml(&self.name), self.rt(self.seconds), self.rt(self.start), self.rt(self.start), self.rt(GAP), self.rt(self.seconds)
-        )
+        let project = project.map(|name| format!(
+            "      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{}\" tcStart=\"{}\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n          <spine>\n            <gap name=\"Gap\" offset=\"{}\" start=\"{}\" duration=\"{}\">\n{items}            </gap>\n          </spine>\n        </sequence>\n      </project>\n",
+            xml(name), self.rt(self.seconds), self.rt(self.start), self.rt(self.start), self.rt(GAP), self.rt(self.seconds))).unwrap_or_default();
+        let options = if options.is_empty() { String::new() } else {
+            format!("  <import-options>\n{}  </import-options>\n", options.iter().map(|(k, v)| format!("    <option key=\"{}\" value=\"{}\"/>\n", xml(k), xml(v))).collect::<String>())
+        };
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\">\n{options}  <resources>\n{res}  </resources>\n  <library>\n    <event name=\"{}\">\n{clips}{project}    </event>\n  </library>\n</fcpxml>\n", xml(event))
     }
 
     /// The timeline as the older Final Cut XML (xmeml), which Premiere Pro reads.
@@ -382,7 +427,7 @@ fn tc_seconds(tc: &str, fps: f64) -> f64 {
     p[0] * 3600.0 + p[1] * 60.0 + p[2] + p[3] / fps.round().max(1.0)
 }
 
-fn media_of(asset: &Value, path: &Path, folder: &'static str) -> Media {
+pub fn media_of(asset: &Value, path: &Path, folder: &'static str) -> Media {
     let fps = f(asset, "fps").unwrap_or(0.0);
     Media {
         path: path.to_path_buf(),

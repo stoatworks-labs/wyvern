@@ -72,6 +72,11 @@ pub fn defaults() -> Value {
                     // been made, "storage" always at the recordings where they are filed
                     // limit_min: how long Resolve is given to build one timeline before Wyvern stops waiting
                     "take_over": false, "source": "folders", "limit_min": 30},
+        // the link to Final Cut Pro: on, the recordings are sent as they are filed, filed again or
+        // inspected; the library (a .fcpbundle: made there if there is none; empty: Final Cut asks);
+        // send: opened in Final Cut on this computer (else only written); timelines: each editor's
+        // folder made sends its session's timeline as a project; folder: where the files are kept
+        "finalcut": {"on": false, "library": "", "send": true, "timelines": true, "folder": "10_FINALCUT"},
     })
 }
 

@@ -557,6 +557,31 @@ what is made goes beside them, in the show folder.
      instead, a file that has changed since it was shown is said with the session.
    - **Markers** are counted from the start of the timeline and each carries a tag of
      Wyvern's. Each track's clips go to Resolve in one call, not one call a clip.
+10. **Final Cut Pro** — the show kept up to date in a Final Cut library as the job goes
+   on (*Hand-off* page, *Final Cut Pro*). Final Cut lets nothing outside it change a
+   library: what goes in goes in as FCPXML, and an import only ever adds. So Wyvern
+   sends, each time, only what is new:
+   - **Recordings**, once each is filed and its inspection is done: a clip of the
+     show's event, linked where it is filed (never copied into the library), with
+     keywords for its type and its session (Final Cut makes a keyword collection of
+     each: *Camera ISO*, *1115 Main Stage …*) and a marker wherever inspection found
+     something. A recording Final Cut already has is not taken in twice.
+   - **Timelines**, each time an editor's folder is made: the session's timeline as a
+     project of its own, `<session> v1`, then `v2` when the folder is made again, beside
+     the one before. A project an editor has worked on is never touched.
+   - **Changes are held back.** Final Cut asks before it takes in a clip it already has:
+     *Replace* puts in the clip as it now is and loses what anyone added to that clip in
+     the event (its own markers, keywords, ratings); *Keep Both* adds it again. So a
+     recording that changes after it was sent (filed under another session, something
+     new found in it) is listed on the page and sent only when *Send the changes* is
+     pressed, with that said first.
+
+   Each update is a file of its own, kept in the show folder (`10_FINALCUT`), and opened
+   in Final Cut in the background; it names the library (made there if there is none),
+   so Final Cut does not ask where to put it. On a computer without Final Cut (Wyvern in
+   a container) the files are only written, to be opened on a Mac in the order they
+   were made (File > Import > XML). *Send everything again* is for a library made
+   afresh.
 
 ### How finishing was checked
 
@@ -617,6 +642,19 @@ originals only read.
   as clips of the event. Clips that start partway into a 50p or 29.97p file, at the
   timeline's 25p frames, came in without a warning too. Imported a second time into the
   same library, the project came in beside the first as "… 1".
+- **Final Cut Pro, kept up to date**: the link was run against Final Cut Pro 12.3 on the
+  same made-up show, reading what each library held from the library itself. Turned on,
+  it sent the show's 11 recordings to a library that was not there yet: Final Cut made
+  it without asking, with 11 clips linked where they are filed, 9 keyword collections
+  and every finding as a marker (two findings at the same moment had become one marker:
+  they now go a frame apart). A new card offloaded afterwards was copied, then
+  inspected, and its recording reached Final Cut by itself once the inspection was done:
+  12 clips, its two findings marked, nothing asked. A session's folder made again sent
+  its timeline as the project `… v1`, nothing asked and no clip added to the event. Sent
+  again whole, the 11 recordings Final Cut already had made it ask *Replace*, *Keep Both*
+  or *Cancel*, even for a clip whose only change was a keyword, though an earlier test
+  in another library had taken the same clips in without asking; *Replace* kept 11
+  clips and put in the markers as sent. That is why changes are held back.
   For the sessions the job patched, Wyvern made the same patches: 140 and 49 in the
   two worst, one each in three more, two in a sixth once its end was set by hand as
   the job had set it; each starts within a second of the job's own. Two patches were
@@ -1259,6 +1297,7 @@ crates/wyvern/src
   names.rs      names that are the same however a disk spells them (names_data.rs: tables)
   keep.rs       nothing deleted or written over: what is replaced is kept as "name OLD"
   resolve.rs    the link to DaVinci Resolve
+  finalcut.rs   the link to Final Cut Pro: what is new, sent as it comes
   finishapi.rs  HTTP API for finishing
   decks.rs      intake, matching, versions, delivery  (presentation)
   pptx.rs       reading .pptx files, notes sidecar
@@ -1384,8 +1423,15 @@ stands at 127 passing.
   for one session of made-up recordings, not for a real show's; the Premiere XML has
   not been opened in Premiere (it was not on the machine). Both carry tracks, clips,
   switched-off tracks and markers; neither carries grades, levels or the output
-  layouts. Final Cut is handed a file: Wyvern does not open or change a Final Cut
-  library itself, as it does a Resolve project.
+  layouts.
+- Final Cut Pro, kept up to date: run on one Mac, against made-up recordings. It only
+  adds: a recording that changes after it was sent waits for *Send the changes*, and
+  Final Cut then asks about each (a library that has said *Do not ask again* does what
+  was chosen then, without asking). Not tried: a changed recording sent again from
+  another place (filed again under another folder), and an update opened by hand out
+  of order. The timelines that go are the editor's folders' (slide patches
+  included), pointing at the files in those folders; the clips of the event point at
+  the recordings where they are filed.
 - Hand-off: clones need a disk that can make them (APFS, or reflinks on Linux);
   elsewhere each is a full copy.
 - Faults: the recording after a break starts where its own clock says, which is good

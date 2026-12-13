@@ -19,6 +19,7 @@ mod deckcheck;
 mod deckmedia;
 mod decks;
 mod dsp;
+mod finalcut;
 mod finish;
 mod finishapi;
 mod fonts;

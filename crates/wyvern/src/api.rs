@@ -465,6 +465,8 @@ fn queue_refile(conn: &rusqlite::Connection, id: i64) -> anyhow::Result<bool> {
         "SELECT 1 x FROM asset_copies WHERE asset_id=? AND status IN ('verified','copied') AND rel!=?",
         &[json!(id), a["dest_rel"].clone()],
     )?;
+    // filed under another session or type: Final Cut is told, where the show sends it
+    let _ = crate::finalcut::queue(conn, i(&a, "show_id").unwrap_or(0));
     if off.is_some() {
         jobs::enqueue(conn, "refile", i(&a, "show_id").unwrap_or(0), Some(id), None, None, &format!("refile {}", s(&a, "file_name")))?;
     }

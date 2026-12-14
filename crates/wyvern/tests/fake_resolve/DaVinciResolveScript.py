@@ -159,10 +159,18 @@ class Graph:
         return self.item._it()[1].get("lut", "") if n == 1 else ""
 
     def SetLUT(self, n, path):
+        """As Resolve 21.1 was found to: a LUT only from its own LUT folders (here those
+        WYVERN_RESOLVE_LUTS names), given back relative to the folder it is in."""
         if n != 1:
             return False
         if load().get("lut_refused"):
             return True
+        if path and os.path.isabs(path):
+            tops = [d for d in os.environ.get("WYVERN_RESOLVE_LUTS", "").split(os.pathsep) if d]
+            top = next((d for d in tops if os.path.abspath(path).startswith(os.path.abspath(d) + os.sep)), None)
+            if top is None or not os.path.isfile(path):
+                return False
+            path = os.path.relpath(path, top)
         self.item._set("lut", path)
         return True
 

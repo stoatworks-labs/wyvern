@@ -527,7 +527,10 @@ mod tests {
         let file = dir.join("resolve.json");
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_resolve");
-        Some((Python { program, env: vec![("PYTHONPATH".into(), fake.display().to_string()), ("WYVERN_FAKE_RESOLVE".into(), file.display().to_string())], own: false }, dir, file))
+        // the stand-in's own LUT folder: the link never writes into a real Resolve's from a test
+        let luts = dir.join("Resolve LUT");
+        std::fs::create_dir_all(&luts).unwrap();
+        Some((Python { program, env: vec![("PYTHONPATH".into(), fake.display().to_string()), ("WYVERN_FAKE_RESOLVE".into(), file.display().to_string()), ("WYVERN_RESOLVE_LUTS".into(), luts.display().to_string())], own: false }, dir, file))
     }
 
     fn libraries() -> Value {
@@ -793,17 +796,24 @@ mod tests {
         let Some((py, dir, file)) = stand_in("grades", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null})) else { return };
         let mut req = request_for(&dir, json!({}));
         let cam = req["timeline"]["media"].as_array().unwrap().iter().find(|m| m["folder"] == json!("2 CAMERA")).map(|m| s(m, "path")).unwrap();
-        let lut = dir.join("SLog3SGamut3.CineToLC-709TypeA.cube");
+        // a LUT of Wyvern's library, kept under a number, outside Resolve's LUT folders: Resolve will not take it from
+        // there, so it is copied among them under its own name. A different LUT already there by that name is kept.
+        let lut = dir.join("7.cube");
         std::fs::write(&lut, b"LUT_3D_SIZE 2").unwrap();
-        let g = |off: &str| json!({cam.clone(): {"lut": lut.to_string_lossy(), "slope": "1 1 1", "offset": off, "power": "1 1 1", "saturation": "1"}});
+        let ours = dir.join("Resolve LUT/Wyvern");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(ours.join("SLog3SGamut3.CineToLC-709TypeA.cube"), b"somebody else's").unwrap();
+        let g = |off: &str| json!({cam.clone(): {"lut": lut.to_string_lossy(), "lut_name": "SLog3SGamut3.CineToLC-709TypeA.cube", "slope": "1 1 1", "offset": off, "power": "1 1 1", "saturation": "1"}});
         req["grades"] = g("-0.02 -0.02 -0.02");
         let got = go(&py, &dir, &req);
         assert_eq!(got["timeline"]["graded"], json!({"graded": 1, "left": [], "failed": []}), "{got}");
+        assert_eq!(std::fs::read(ours.join("SLog3SGamut3.CineToLC-709TypeA.cube")).unwrap(), b"somebody else's");
+        assert_eq!(std::fs::read(ours.join("SLog3SGamut3.CineToLC-709TypeA (2).cube")).unwrap(), b"LUT_3D_SIZE 2");
         let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
         let items = || read()["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["items"].as_array().unwrap().clone();
         let cam_items: Vec<Value> = items().into_iter().filter(|x| s(x, "path") == cam && x["kind"] == json!("video")).collect();
         assert_eq!(cam_items.len(), 1);
-        assert_eq!((s(&cam_items[0], "lut"), cam_items[0]["cdl"]["Offset"].as_str()), (lut.to_string_lossy().to_string(), Some("-0.02 -0.02 -0.02")));
+        assert_eq!((s(&cam_items[0], "lut"), cam_items[0]["cdl"]["Offset"].as_str()), ("Wyvern/SLog3SGamut3.CineToLC-709TypeA (2).cube".to_string(), Some("-0.02 -0.02 -0.02")));
         // the programme, which has no grade, is not touched
         assert!(items().iter().filter(|x| s(x, "path") != cam).all(|x| x.get("cdl").is_none() && x.get("lut").is_none()));
         // the grade is changed and sent again: the clip takes it
@@ -824,7 +834,7 @@ mod tests {
         }
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         let got = send(g("0.05 0.05 0.05"), g("0.01 0 -0.01"));
-        assert_eq!((got["clips"].clone(), got["timelines"][0]["left"].as_array().map(|a| a.len())), (json!(0), Some(1)), "{got}");
+        assert_eq!((got["clips"].clone(), got["timelines"][0]["left"].as_array().map(|a| a.len()), got["timelines"][0]["state"].clone()), (json!(0), Some(1), json!("left alone")), "{got}");
         assert_eq!(cdl(items()), json!("0.01 0 -0.01"));
         // a LUT Resolve cannot find is said, not passed over
         let mut state = read();
@@ -834,7 +844,7 @@ mod tests {
         }
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         let got = send(g("0 0 0"), Value::Null);
-        assert!(got["timelines"][0]["failed"][0].as_str().unwrap_or("").contains("did not take the LUT"), "{got}");
+        assert!(got["timelines"][0]["failed"][0].as_str().unwrap_or("").contains("did not take the LUT") && got["timelines"][0]["state"] == json!("not graded"), "{got}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

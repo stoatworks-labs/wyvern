@@ -406,7 +406,12 @@ file; it gives it to the editing program, where it can be changed like any other
   again* on the Colour page changes the grade on the timelines Wyvern built in the
   project Resolve has open, after writing that project to a `.drp` file. A clip whose
   first node has a LUT Wyvern did not put there is left alone and named. A CDL changed
-  by hand on the first node is written over, so grade on the nodes after it;
+  by hand on the first node is written over, so grade on the nodes after it. Resolve
+  takes a LUT only from its own LUT folders, so a LUT from Wyvern's library is copied
+  into a folder `Wyvern` among them (on a Mac,
+  `/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT/Wyvern`), under
+  its own name; a different file there by that name is kept, and the copy takes a
+  name of its own beside it;
 - an **editor's folder** has a `.cdl` file and the LUT beside each graded camera clip,
   for Final Cut Pro and Premiere Pro, which cannot take a grade from a timeline. The
   notes give the numbers.
@@ -880,9 +885,19 @@ originals only read.
   known after the six seconds allowed, read back as 2 of 5 with the building mark) and
   sent again with replacing off (cleared and rebuilt, 5 of 5). The calls and their
   order follow the scripts that built this job's timelines in a real Resolve 21, and
-  the link has been reviewed line by line by the session that ran them, but it has
-  **not yet been run against a real Resolve**, and project servers and Blackmagic
-  Cloud cannot be tried on the machine it was built on.
+  the link has been reviewed line by line by the session that ran them. Project
+  servers and Blackmagic Cloud cannot be tried on the machine it was built on.
+- **Camera grades in a real Resolve Studio 21.1**, in a project of their own in the
+  local library: a session with an S-Log3 camera clip was built (4 of 4 clips read
+  back as asked) with the maker's LUT from Wyvern's library and a CDL on the camera
+  clip's first node. Resolve refused the LUT where it was (it takes LUTs only from its
+  own LUT folders, a full path into them included), so the link now copies it among
+  them and sets it from there. The grade was read on the Color page: the LUT on the
+  node and the CDL as Resolve's own wheels show it. *Send the grades to Resolve again*
+  changed it on the camera track while that track was switched off, as the link
+  leaves it, and left the clip alone once a LUT had been put on it by hand. Resolve
+  cannot give a CDL back to a script, and its CDL list export (EDL) takes the clip of
+  whichever track it chooses, so the Color page is the way to check one.
 
 ## Ingest filters
 

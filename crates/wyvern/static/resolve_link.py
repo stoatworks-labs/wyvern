@@ -41,6 +41,7 @@ What a real Resolve does that its documentation does not say, and this allows fo
 """
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -584,10 +585,64 @@ def backup(pm, project, req, notes, why):
         raise Fail("The project could not be written to %s before %s, so nothing was changed." % (path, why))
 
 
-def same_lut(have, want):
+def same_lut(have, *want):
     """Resolve gives a LUT on a node as a path relative to its LUT folders, or as it was
-    set: two are the same LUT when their file names are."""
-    return os.path.basename(have or "").lower() == os.path.basename(want or "").lower()
+    set: two are the same LUT when their file names are. A grade's LUT goes by its path
+    and by its own name, which is what it is called once it is among Resolve's LUTs."""
+    def key(p):
+        # a copy put beside another of the same name, "name (2).cube", is the same LUT
+        stem, ext = os.path.splitext(os.path.basename(p or "").lower())
+        return re.sub(r" \(\d+\)$", "", stem) + ext
+    h = key(have)
+    return any(h == key(w) for w in want if w or not h)
+
+
+def lut_folders():
+    """The folders Resolve reads LUTs from, on this computer, that are there (or those
+    WYVERN_RESOLVE_LUTS names, for a stand-in)."""
+    if os.environ.get("WYVERN_RESOLVE_LUTS"):
+        dirs = os.environ["WYVERN_RESOLVE_LUTS"].split(os.pathsep)
+    elif sys.platform == "darwin":
+        dirs = ["/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT",
+                os.path.expanduser("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT")]
+    elif sys.platform.startswith("win"):
+        dirs = [os.path.join(os.environ.get("PROGRAMDATA", "C:\\ProgramData"), "Blackmagic Design", "DaVinci Resolve", "Support", "LUT"),
+                os.path.join(os.environ.get("APPDATA", ""), "Blackmagic Design", "DaVinci Resolve", "Support", "LUT")]
+    else:
+        dirs = ["/opt/resolve/LUT", os.path.expanduser("~/.local/share/DaVinciResolve/LUT")]
+    return [d for d in dirs if d and os.path.isdir(d)]
+
+
+def among_resolves_luts(project, src, name):
+    """Resolve takes a LUT only from its own LUT folders. A LUT from anywhere else is copied
+    into a folder "Wyvern" in the first of them that can be written to, under its own name;
+    a different file already there under that name is kept, and this one takes a name of
+    its own beside it. Gives the copy's path, or None."""
+    name = os.path.basename(name or src)
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    for top in lut_folders():
+        here = os.path.join(top, "Wyvern")
+        stem, ext = os.path.splitext(name)
+        for n in range(1, 50):
+            dst = os.path.join(here, name if n == 1 else "%s (%d)%s" % (stem, n, ext))
+            try:
+                if os.path.isfile(dst):
+                    with open(dst, "rb") as f:
+                        if f.read() == data:
+                            return dst
+                    continue
+                os.makedirs(here, exist_ok=True)
+                with open(dst, "xb") as f:
+                    f.write(data)
+                quiet(project.RefreshLUTList)
+                return dst
+            except OSError:
+                break
+    return None
 
 
 def grade_clips(project, t, grades, was=None, notes=None):
@@ -599,6 +654,7 @@ def grade_clips(project, t, grades, was=None, notes=None):
     if not grades:
         return out
     was = was or {}
+    copied = {}
     quiet(project.RefreshLUTList)
     for k in range(1, int(t.GetTrackCount("video")) + 1):
         for it in t.GetItemListInTrack("video", k) or []:
@@ -613,14 +669,20 @@ def grade_clips(project, t, grades, was=None, notes=None):
                 out["failed"].append("%s: Resolve gave no node graph" % name)
                 continue
             have = quiet(graph.GetLUT, 1, default="") or ""
-            before = (was.get(path) or {}).get("lut") or ""
-            if have and not same_lut(have, g.get("lut")) and not same_lut(have, before):
+            before = was.get(path) or {}
+            if have and not same_lut(have, g.get("lut"), g.get("lut_name"), before.get("lut"), before.get("lut_name")):
                 out["left"].append("%s: it has the LUT %s, which Wyvern did not put there" % (name, os.path.basename(have)))
                 continue
             lut = g.get("lut") or ""
             ok_lut = True
             if lut or have:
-                ok_lut = bool(quiet(graph.SetLUT, 1, lut)) and same_lut(quiet(graph.GetLUT, 1, default="") or "", lut)
+                ok_lut = bool(quiet(graph.SetLUT, 1, lut)) and same_lut(quiet(graph.GetLUT, 1, default="") or "", lut, g.get("lut_name"))
+                if not ok_lut and lut:
+                    # from outside Resolve's LUT folders: put among them, and set from there
+                    there = copied.get(lut) or among_resolves_luts(project, lut, g.get("lut_name"))
+                    if there:
+                        copied[lut] = there
+                        ok_lut = bool(quiet(graph.SetLUT, 1, there)) and same_lut(quiet(graph.GetLUT, 1, default="") or "", there)
             ok_cdl = bool(quiet(it.SetCDL, {"NodeIndex": "1", "Slope": g["slope"], "Offset": g["offset"], "Power": g["power"], "Saturation": g["saturation"]}))
             if ok_lut and ok_cdl:
                 out["graded"] += 1
@@ -896,7 +958,10 @@ def regrade(resolve, req):
         time.sleep(float(req.get("settle", 0.5)))
         got = grade_clips(cur, t, want.get("grades") or {}, want.get("was") or {})
         row.update(got)
-        row["state"] = "graded" if not got["failed"] else "graded in part"
+        if got["graded"]:
+            row["state"] = "graded in part" if got["failed"] else "graded"
+        else:
+            row["state"] = "not graded" if got["failed"] else "left alone" if got["left"] else "nothing to grade"
         done += got["graded"]
     saved = None
     if done:

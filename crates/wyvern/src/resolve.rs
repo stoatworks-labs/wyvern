@@ -273,7 +273,7 @@ pub fn status(ctx: &Ctx, show: &Value) -> Result<Value> {
 pub fn check(ctx: &Ctx, show: &Value, session: &Value) -> Result<Value> {
     let (mut req, py) = {
         let c = ctx.db();
-        (request(&c, show, session)?, python(&finish::section(show, "resolve")).ok_or_else(|| anyhow!("no Python was found to run the link with"))?)
+        (request(&c, &crate::convert::luts_dir(ctx), show, session)?, python(&finish::section(show, "resolve")).ok_or_else(|| anyhow!("no Python was found to run the link with"))?)
     };
     req["do"] = json!("check");
     let got = ask(&py, &ctx.data_dir.join("resolve"), &format!("check{}", i(session, "id").unwrap_or(0)), &req, Duration::from_secs(120), Duration::from_secs(3), &|| false)?;
@@ -309,6 +309,43 @@ pub fn marks(ctx: &Ctx, show: &Value) -> Result<Value> {
     Ok(got)
 }
 
+/// Set the camera grades again on every timeline of this show that Wyvern built, as
+/// the show's grades are now: after a grade is changed, without building the timelines
+/// again. Only the project open in Resolve is touched, and only clips Wyvern laid; the
+/// project is written to a file first. A grade changed by hand on a clip's first node is
+/// written over (a LUT put there by hand is not: that clip is left alone).
+pub fn regrade(ctx: &Ctx, show: &Value) -> Result<Value> {
+    let (list, py) = {
+        let c = ctx.db();
+        let luts = crate::convert::luts_dir(ctx);
+        let outs = db::q(&c, "SELECT o.session_id, o.detail FROM outputs o JOIN sessions s ON s.id=o.session_id WHERE o.show_id=? AND o.kind='resolve' AND o.status='done' ORDER BY s.date, s.start_time, o.id", &[show["id"].clone()])?;
+        let mut list = Vec::new();
+        for o in &outs {
+            let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[o["session_id"].clone()], "session")?;
+            let Ok(req) = request(&c, &luts, show, &session) else { continue };
+            list.push(json!({"session": o["session_id"], "project": o["detail"]["project"], "name": o["detail"]["timeline"]["name"], "grades": req["grades"], "was": o["detail"]["grades"]}));
+        }
+        (list, python(&finish::section(show, "resolve")).ok_or_else(|| anyhow!("no Python was found to run the link with"))?)
+    };
+    if list.is_empty() {
+        bail!("no timeline of this show has been sent to Resolve: send the sessions first");
+    }
+    let n = list.len() as u64;
+    let backup = ctx.data_dir.join("resolve").join("backups").join(format!("before the grades {}.drp", db::now().replace(':', "").replace('T', " ")));
+    let got = ask(&py, &ctx.data_dir.join("resolve"), "grade", &json!({"do": "grade", "timelines": list, "backup": backup.to_string_lossy()}), Duration::from_secs(60 + 6 * n), Duration::from_secs(3), &|| false)?;
+    if got["ok"] != json!(true) {
+        bail!("{}", s(&got, "error"));
+    }
+    // what each timeline's clips now carry, so that the next time a LUT found there is known as Wyvern's own
+    let c = ctx.db();
+    for t in got["timelines"].as_array().into_iter().flatten().filter(|t| t["state"] == json!("graded")) {
+        if let Some(sent) = list.iter().find(|l| l["session"] == t["session"]) {
+            let _ = db::exec(&c, "UPDATE outputs SET detail=json_set(detail, '$.grades', json(?)) WHERE kind='resolve' AND status='done' AND session_id=?", &[json!(sent["grades"].to_string()), t["session"].clone()]);
+        }
+    }
+    Ok(got)
+}
+
 /// The request that builds a session's timeline: where the project is, and the
 /// timeline. Where the session's editor's folder has been made the timeline is that
 /// folder's, so Resolve points at the same files the editor was given.
@@ -317,7 +354,7 @@ fn has_clips(tl: &Value) -> bool {
     ["video", "audio"].iter().any(|k| tl[k].as_array().is_some_and(|ts| ts.iter().any(|t| t["clips"].as_array().is_some_and(|c| !c.is_empty()))))
 }
 
-pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
+pub fn request(c: &Connection, luts: &std::path::Path, show: &Value, session: &Value) -> Result<Value> {
     let opt = finish::section(show, "resolve");
     let tok = scheme::tokens(c, &json!({"show_id": show["id"], "session_id": session["id"], "space_id": session["space_id"], "file_name": "", "rel_path": ""}), show)?;
     let fill = |key: &str| scheme::render(s(&opt, key).trim(), &tok);
@@ -354,7 +391,9 @@ pub fn request(c: &Connection, show: &Value, session: &Value) -> Result<Value> {
         export = p.to_string_lossy().to_string();
     }
     let day = format!("Day {} {}", tok.get("daynum").cloned().unwrap_or_default(), s(session, "date"));
+    let grades = crate::grade::for_request(c, luts, show, session, &tl)?;
     Ok(json!({
+        "grades": grades,
         "do": "build", "library": s(&opt, "library"), "library_name": s(&opt, "library_name"), "server": s(&opt, "server"), "project": project, "folder": fill("folder"),
         "cloud_media": fill("cloud_media"), "cloud_collab": opt["cloud_collab"], "cloud_sync": s(&opt, "cloud_sync"), "template": s(&opt, "template").trim(), "export": export,
         "replace": opt["replace"], "take_over": opt["take_over"], "bin": ["Wyvern", day.trim(), tok.get("space").cloned().unwrap_or_default(), tl["name"]], "source": source, "made_from": made_from, "timeline": tl,
@@ -380,7 +419,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[json!(job.show_id)], "show")?;
             let opt = finish::section(&show, "resolve");
             let py = python(&opt).ok_or_else(|| anyhow!("no Python was found to run the link with"))?;
-            (request(&c, &show, &session)?, py, row["detail"]["shown"].clone(), db::f(&opt, "limit_min").unwrap_or(30.0).clamp(0.05, 600.0))
+            (request(&c, &crate::convert::luts_dir(ctx), &show, &session)?, py, row["detail"]["shown"].clone(), db::f(&opt, "limit_min").unwrap_or(30.0).clamp(0.05, 600.0))
         };
         // what Resolve is shown, as each file is now; and what it was shown before under the same name and is no longer the same
         let (shown, changed) = shown(&req["timeline"], &before);
@@ -416,7 +455,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if on_battery() {
             notes.push(json!("This computer was on its battery. Sleep or low power stops a long run, and a cloud project that loses its connection hangs Resolve: plug it in before sending many."));
         }
-        Ok(json!({"library": got["library"], "library_kind": req["library"], "project": got["project"], "project_was": got["project_was"], "timeline": got["timeline"], "notes": notes,
+        Ok(json!({"library": got["library"], "library_kind": req["library"], "project": got["project"], "project_was": got["project_was"], "timeline": got["timeline"], "notes": notes, "grades": req["grades"],
                   "saved": got["saved"], "exported": got["exported"], "version": got["version"], "source": req["source"], "shown": shown, "made_from": req["made_from"]}))
     })();
     match res {
@@ -746,6 +785,56 @@ mod tests {
         let got = go(&py, &dir, &json!({"do": "marks", "settle": 0, "timelines": list}));
         assert_eq!((got["put_back"].clone(), got["saved"].clone(), got["timelines"][0]["state"].clone()), (json!(0), Value::Null, json!("there")));
         assert_eq!(read()["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["saved"], saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camera_clips_are_graded_in_resolve_and_a_lut_put_on_by_hand_is_left() {
+        let Some((py, dir, file)) = stand_in("grades", json!({"libraries": libraries(), "current": 0, "projects": {}, "open": null})) else { return };
+        let mut req = request_for(&dir, json!({}));
+        let cam = req["timeline"]["media"].as_array().unwrap().iter().find(|m| m["folder"] == json!("2 CAMERA")).map(|m| s(m, "path")).unwrap();
+        let lut = dir.join("SLog3SGamut3.CineToLC-709TypeA.cube");
+        std::fs::write(&lut, b"LUT_3D_SIZE 2").unwrap();
+        let g = |off: &str| json!({cam.clone(): {"lut": lut.to_string_lossy(), "slope": "1 1 1", "offset": off, "power": "1 1 1", "saturation": "1"}});
+        req["grades"] = g("-0.02 -0.02 -0.02");
+        let got = go(&py, &dir, &req);
+        assert_eq!(got["timeline"]["graded"], json!({"graded": 1, "left": [], "failed": []}), "{got}");
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let items = || read()["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["items"].as_array().unwrap().clone();
+        let cam_items: Vec<Value> = items().into_iter().filter(|x| s(x, "path") == cam && x["kind"] == json!("video")).collect();
+        assert_eq!(cam_items.len(), 1);
+        assert_eq!((s(&cam_items[0], "lut"), cam_items[0]["cdl"]["Offset"].as_str()), (lut.to_string_lossy().to_string(), Some("-0.02 -0.02 -0.02")));
+        // the programme, which has no grade, is not touched
+        assert!(items().iter().filter(|x| s(x, "path") != cam).all(|x| x.get("cdl").is_none() && x.get("lut").is_none()));
+        // the grade is changed and sent again: the clip takes it
+        let name = s(&req["timeline"], "name");
+        let send = |grades: Value, was: Value| go(&py, &dir, &json!({"do": "grade", "settle": 0, "backup": dir.join("before.drp").to_string_lossy(),
+            "timelines": [{"session": 1, "project": "Example Show 2026", "name": name, "grades": grades, "was": was}, {"session": 2, "project": "Another show", "name": "x", "grades": {}}]}));
+        let got = send(g("0.01 0 -0.01"), g("-0.02 -0.02 -0.02"));
+        assert_eq!((got["clips"].clone(), got["saved"].clone(), got["timelines"][0]["state"].clone(), got["timelines"][1]["state"].clone()), (json!(1), json!(true), json!("graded"), json!("in another project")), "{got}");
+        assert!(dir.join("before.drp").exists() || got["notes"].to_string().contains("before.drp"), "the project is written to a file first: {got}");
+        let cdl = |items: Vec<Value>| items.into_iter().find(|x| s(x, "path") == cam && x["kind"] == json!("video")).unwrap()["cdl"]["Offset"].clone();
+        assert_eq!(cdl(items()), json!("0.01 0 -0.01"));
+        // an editor puts a LUT of their own on the clip: Wyvern leaves that clip alone
+        let mut state = read();
+        for it in state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["items"].as_array_mut().unwrap() {
+            if s(it, "path") == cam {
+                it["lut"] = json!("Film Looks/Rec709 Kodak 2383 D65.cube");
+            }
+        }
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let got = send(g("0.05 0.05 0.05"), g("0.01 0 -0.01"));
+        assert_eq!((got["clips"].clone(), got["timelines"][0]["left"].as_array().map(|a| a.len())), (json!(0), Some(1)), "{got}");
+        assert_eq!(cdl(items()), json!("0.01 0 -0.01"));
+        // a LUT Resolve cannot find is said, not passed over
+        let mut state = read();
+        state["lut_refused"] = json!(true);
+        for it in state["projects"]["Disk:Local Database:"][""]["Example Show 2026"]["timelines"][0]["items"].as_array_mut().unwrap() {
+            it.as_object_mut().unwrap().remove("lut");
+        }
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let got = send(g("0 0 0"), Value::Null);
+        assert!(got["timelines"][0]["failed"][0].as_str().unwrap_or("").contains("did not take the LUT"), "{got}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

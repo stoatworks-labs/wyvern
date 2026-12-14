@@ -23,6 +23,7 @@ State file:
    "lose_library_after_appends": n,    # the link to the project library goes after n calls of AppendToTimeline:
                                        # Resolve goes on answering, saves nothing and writes half a project file
    "library_lost": false,              # true: it has gone already
+   "lut_refused": false,               # true: SetLUT answers True and the node keeps what it had (a LUT Resolve cannot find)
    "projects": {"<library key>": {"<folder path>": {"<name>": project}}},
    "open": [library key, folder path, name] or null, "calls": [...]}
   A project with "untitled": true is Resolve's own never-saved one: saving it would bring
@@ -128,6 +129,42 @@ class TimelineItem:
     def GetName(self):
         it = self._it()[1]
         return it.get("compound") or os.path.basename(it["path"])
+
+    def _set(self, key, value):
+        st = load()
+        self.project._timeline(st, self.tl)["items"][self.n][key] = value
+        save(st)
+
+    def GetNodeGraph(self, layer=None):
+        return Graph(self)
+
+    def SetCDL(self, cdl):
+        """One node only, the first; every value three numbers but saturation."""
+        if str(cdl.get("NodeIndex")) != "1" or any(len(str(cdl.get(k, "")).split()) != 3 for k in ("Slope", "Offset", "Power")):
+            return False
+        self._set("cdl", {k: str(cdl[k]) for k in ("Slope", "Offset", "Power", "Saturation")})
+        return True
+
+
+class Graph:
+    """A clip's node graph: one node, its LUT kept as it was set."""
+
+    def __init__(self, item):
+        self.item = item
+
+    def GetNumNodes(self):
+        return 1
+
+    def GetLUT(self, n):
+        return self.item._it()[1].get("lut", "") if n == 1 else ""
+
+    def SetLUT(self, n, path):
+        if n != 1:
+            return False
+        if load().get("lut_refused"):
+            return True
+        self.item._set("lut", path)
+        return True
 
 
 class Folder:
@@ -377,6 +414,9 @@ class Timeline:
 
 
 class Project:
+    def RefreshLUTList(self):
+        return True
+
     def __init__(self, where):
         self.where = where  # library key, folder path, name
 

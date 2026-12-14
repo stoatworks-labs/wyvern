@@ -411,7 +411,7 @@ impl Timeline {
         };
         json!({
             "name": self.name, "fps": self.fps, "width": self.w, "height": self.h, "start_timecode": timecode(self.fr(self.start), self.fps), "start_frame": self.fr(self.start), "frames": self.fr(self.seconds), "seconds": self.seconds,
-            "media": self.media.iter().map(|m| json!({"path": m.path.to_string_lossy(), "name": m.name, "folder": m.folder, "still": m.still, "video": m.video, "channels": m.channels})).collect::<Vec<_>>(),
+            "media": self.media.iter().map(|m| json!({"path": m.path.to_string_lossy(), "name": m.name, "folder": m.folder, "still": m.still, "video": m.video, "channels": m.channels, "asset_id": m.asset_id})).collect::<Vec<_>>(),
             "video": self.numbered(true).into_iter().map(|(n, t)| track(n, t)).collect::<Vec<_>>(),
             "audio": self.numbered(false).into_iter().map(|(n, t)| track(n, t)).collect::<Vec<_>>(),
             "markers": self.markers.iter().map(|m| json!({"frame": self.fr(m.at), "frames": self.fr(m.len).max(1), "name": m.name, "note": m.note, "colour": m.colour})).collect::<Vec<_>>(),

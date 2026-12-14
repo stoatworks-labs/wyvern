@@ -96,6 +96,12 @@ pub const TABLES: &[Table] = &[
         order: "name, id",
     },
     Table {
+        name: "sound_chains",
+        cols: &["name", "steps", "target", "ceiling", "notes"],
+        by_show: false,
+        order: "is_default DESC, name, id",
+    },
+    Table {
         name: "intakes",
         cols: &["label", "watch", "space_id", "note"],
         by_show: true,
@@ -412,6 +418,15 @@ ALTER TABLE assets ADD COLUMN received TEXT;
 CREATE TABLE station_secrets (location_id INTEGER PRIMARY KEY, password TEXT NOT NULL);
 "#;
 
+/// Version 16: the library of sound chains a voice track is made through; the chains a
+/// new library starts with are put in by `chains::seed` when it is opened.
+const SCHEMA_16: &str = r#"
+CREATE TABLE sound_chains (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, steps TEXT NOT NULL DEFAULT '[]',
+  target REAL NOT NULL DEFAULT -17, ceiling REAL NOT NULL DEFAULT -1.5, notes TEXT DEFAULT '',
+  is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')));
+"#;
+
 const SCHEMA_13: &str = r#"
 ALTER TABLE spaces ADD COLUMN camera_mask TEXT DEFAULT '';
 ALTER TABLE jobs ADD COLUMN said_at TEXT;
@@ -489,9 +504,19 @@ pub fn open(path: &Path) -> Result<Connection> {
     if v < 15 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_15} PRAGMA user_version=15; COMMIT;"))?;
     }
+    if v < 16 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_16} PRAGMA user_version=16; COMMIT;"))?;
+        crate::chains::seed(&c)?;
+    }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;
     Ok(c)
+}
+
+/// A database of its own in memory, at the latest version: for tests.
+#[cfg(test)]
+pub fn open_memory() -> Result<Connection> {
+    open(Path::new(":memory:"))
 }
 
 pub fn now() -> String {

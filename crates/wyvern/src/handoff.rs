@@ -495,7 +495,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
     };
     let res = (|| -> Result<(PathBuf, Value)> {
         // everything the database knows, then the database is let go
-        let (show, session, mut tl, dir, (todo, left), made, built, space, event, before, changed, sound_said, looks) = {
+        let (show, session, mut tl, dir, (todo, left), made, built, space, event, before, changed, sound_said, looks, grades) = {
             let c = ctx.db();
             let row = db::must(&c, "SELECT * FROM outputs WHERE id=?", &[json!(out_id)], "output")?;
             let session = db::must(&c, "SELECT * FROM sessions WHERE id=?", &[row["session_id"].clone()], "session")?;
@@ -523,7 +523,15 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
                     looks.push((m.name.clone(), sp, monitor, lut));
                 }
             }
-            (show.clone(), session, tl, dir, todo, made, built, space, s(&show, "name"), before, changed, sound_said, looks)
+            // each camera clip's grade, to go beside it for programs that cannot take one from the timeline
+            let mut grades: Vec<(usize, crate::grade::Grade)> = Vec::new();
+            for (k, m) in tl.media.iter().enumerate().filter(|(_, m)| m.folder == "2 CAMERA") {
+                let Some(a) = db::one(&c, "SELECT * FROM assets WHERE id IS ?", &[json!(m.asset_id)])? else { continue };
+                if let Some(g) = crate::grade::for_asset(&c, &crate::convert::luts_dir(ctx), &show, &a)? {
+                    grades.push((k, g));
+                }
+            }
+            (show.clone(), session, tl, dir, todo, made, built, space, s(&show, "name"), before, changed, sound_said, looks, grades)
         };
         set("running", None, None, None);
         if tl.tracks.iter().all(|t| t.clips.is_empty()) {
@@ -659,9 +667,42 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if !tl.tracks.iter().any(|t| t.name == "Camera") {
             extra.push("There is no camera recording for this session.".into());
         }
-        for (clip, sp, monitor, lut) in &looks {
+        // a clip with a grade of its own is told of by the grade, below
+        let graded = |name: &str| grades.iter().any(|(k, g)| tl.media[*k].name == name && !g.is_nothing());
+        for (clip, sp, monitor, lut) in looks.iter().filter(|l| !graded(&l.0)) {
             let beside = lut.as_ref().filter(|_| s(&opt, "media") != "none").map(|(_, name)| safe(name));
             extra.push(crate::look::words(clip, sp, monitor, beside.as_deref()));
+        }
+        // the camera grades: a .cdl and the LUT beside each graded clip, and the grade in words. Nothing is rendered.
+        let sidecars = s(&opt, "media") != "none" && finish::section(&show, "grade")["sidecars"] != json!(false);
+        for (k, g) in &grades {
+            extra.extend(g.said.iter().cloned());
+            if g.is_nothing() {
+                continue;
+            }
+            let m = &tl.media[*k];
+            let mut beside = false;
+            if sidecars {
+                let stem = m.path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let cdl = format!("2 CAMERA/{stem}.cdl");
+                match crate::keep::write(&dir.join(&cdl), g.cdl(&stem).as_bytes()) {
+                    Ok(_) => {
+                        files.push(cdl);
+                        beside = true;
+                    }
+                    Err(e) => extra.push(format!("The grade of {} could not be written beside it: {e}", m.name)),
+                }
+                if let Some((file, name)) = &g.lut {
+                    if let Err(e) = place(file, &dir.join("2 CAMERA").join(safe(name))) {
+                        extra.push(format!("The LUT {name} could not be put beside {}: {e}", m.name));
+                    }
+                }
+            }
+            let mut said = g.words(&m.name, beside);
+            if looks.iter().any(|l| l.0 == m.name) {
+                said.push_str(" The clip is log: read it at full (data) levels, as Resolve does by itself; read at video levels its blacks come out lower and its whites higher.");
+            }
+            extra.push(said);
         }
         // the timeline, in each form
         // a timeline or a note that comes out differently from the one already here does not write over it

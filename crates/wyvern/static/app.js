@@ -764,7 +764,36 @@ PAGES.checks = async () => {
 // ------------------------------------------------------------------ colour
 const lutForm = { from: 'slog3_sgamut3cine', to: 'aces_rec709', size: '33', in: 'video', out: 'video' };
 PAGES.colour = async () => {
-  const id = S.show.id, [c, cat, luts, checks] = await Promise.all([get(`/api/shows/${id}/colour`), colourCat(), get('/api/t/luts'), get('/api/checks')]);
+  const id = S.show.id, [c, cat, luts, checks, fin] = await Promise.all([get(`/api/shows/${id}/colour`), colourCat(), get('/api/t/luts'), get('/api/checks'), get(`/api/shows/${id}/finish`)]);
+  const gradeSet = (fin.settings || fin).grade || { default: {}, spaces: {} };
+  const saveGrade = (v) => guard(async () => { await api('PUT', `/api/shows/${id}/finish`, { grade: { ...gradeSet, ...v } }); toast('Saved'); render(); })();
+  const gradeWords = (g) => {
+    if (!g) return 'as the show';
+    const lut = g.lut === 'none' ? 'no LUT' : g.lut === 'auto' || g.lut == null ? 'the maker\'s LUT where the camera is log and named its look' : `the LUT "${(luts.find((x) => String(x.id) === String(g.lut)) || {}).name || 'missing'}"`;
+    const three = (v, d) => (Array.isArray(v) && v.some((x) => x !== d) ? v.join(' ') : null);
+    const cdl = [three(g.slope, 1) && 'slope ' + three(g.slope, 1), g.offset ? 'offset ' + g.offset.join(' ') : null, three(g.power, 1) && 'power ' + three(g.power, 1), g.saturation != null && g.saturation !== 1 ? 'saturation ' + g.saturation : null].filter(Boolean);
+    return lut + (cdl.length ? ', after a CDL of ' + cdl.join(', ') : '');
+  };
+  const editGrade = (title, g0, onsave, clear) => {
+    const g = { lut: 'auto', offset: null, slope: [1, 1, 1], power: [1, 1, 1], saturation: 1, ...(g0 || {}) };
+    const trip = (v) => (Array.isArray(v) ? v.join(' ') : '');
+    const f = buildForm([
+      { key: 'lut', label: 'LUT', type: 'select', options: [['auto', 'The maker\'s LUT, where the camera is log and named the look it showed'], ['none', 'None'], ...luts.map((l) => [String(l.id), l.name])] },
+      { key: 'slope', label: 'Slope (R G B)', help: 'Gain: 1 1 1 leaves it. One stop brighter is 2 2 2; warmer is a little more red and a little less blue, such as 1.04 1 0.96.' },
+      { key: 'offset', label: 'Offset (R G B)', help: 'Added to every level. Leave empty for the default: -0.02 ahead of the maker\'s LUT, nothing otherwise.' },
+      { key: 'power', label: 'Power (R G B)', help: 'Gamma on each channel: above 1 darkens the mid-tones, below 1 lifts them.' },
+      { key: 'saturation', label: 'Saturation', type: 'number', help: '1 leaves it, 0 is black and white.' }],
+    { lut: g.lut == null ? 'auto' : String(g.lut), slope: trip(g.slope), offset: trip(g.offset), power: trip(g.power), saturation: g.saturation });
+    const nums = (s, what) => { if (!s.trim()) return null; const v = s.trim().split(/[\s,]+/).map(Number); if (v.length === 1) return [v[0], v[0], v[0]]; if (v.length !== 3 || v.some((x) => Number.isNaN(x))) throw new Error(`${what}: three numbers, for red, green and blue`); return v; };
+    modal(title, f.grid, [clear ? h('button', { class: 'danger', onclick: guard(async () => { await clear(); closeModal(); }) }, 'Use the show\'s') : null, h('button', { onclick: closeModal }, 'Cancel'),
+      h('button', { class: 'primary', onclick: guard(async () => { const v = f.read(); await onsave({ lut: /^\d+$/.test(v.lut) ? Number(v.lut) : v.lut, slope: nums(v.slope, 'Slope') || [1, 1, 1], offset: nums(v.offset, 'Offset'), power: nums(v.power, 'Power') || [1, 1, 1], saturation: v.saturation == null ? 1 : v.saturation }); closeModal(); }) }, 'Save')]);
+  };
+  const regrade = guard(async () => {
+    toast('Asking Resolve…');
+    const r = await api('POST', `/api/shows/${id}/resolve/grades`, {});
+    const n = (r.timelines || []).filter((t) => t.state === 'graded' || t.state === 'graded in part').length, left = (r.timelines || []).reduce((k, t) => k + (t.left || []).length, 0), bad = (r.timelines || []).reduce((k, t) => k + (t.failed || []).length, 0);
+    toast(`${r.clips} camera clip${r.clips === 1 ? '' : 's'} graded in ${n} timeline${n === 1 ? '' : 's'} of "${r.project || 'the open project'}"` + (left ? `; ${left} left alone (a LUT put on by hand)` : '') + (bad ? `; ${bad} not taken` : ''), !!bad);
+  });
   const checkName = Object.fromEntries(checks.map((x) => [x.id, x.name]));
   const setSpace = (ids, v) => guard(async () => { await api('POST', '/api/assets/update', { ids, colour_space: v }); toast(v ? 'Colour space set by hand' : 'Colour space as found'); render(); })();
   const measure = (ids) => guard(async () => { const r = await api('POST', '/api/assets/action', { ids, action: 'colour' }); toast(r.queued + ' queued'); render(); })();
@@ -810,6 +839,17 @@ PAGES.colour = async () => {
           h('td', {}, k.lut ? [badge('in the library', 'ok'), ' ', k.lut.name] : [badge('not in the library', 'warn'), ' ', k.wanted || 'the maker\'s own LUT for this look', k.here ? h('div', { class: 'sub' }, 'On this computer: ' + k.here) : h('div', { class: 'sub' }, 'Not found on this computer. Add the .cube file to the LUT library below.')]),
           h('td', {}, !k.lut && k.here ? h('button', { class: 'small', onclick: guard(async () => { const l = await api('POST', '/api/luts/take', { path: k.here }); toast(`${l.name} is in the LUT library`); await render(); }) }, 'Take it into the library') : null))))),
       h('p', { class: 'dimtext' }, 'A camera set to a log curve records a flat picture and puts another on its output: anything fed from that output, a live mix or a programme recording, has the monitor LUT\'s look. The neutral way out of log (through ACES) does not give that look; the maker\'s own LUT for it does, with an offset of −0.02 ahead of it. A transcode preset set to "Match the live mix" applies it to each such recording, and an editor\'s folder carries the LUT beside the camera clip with a note. The monitor LUT\'s name is read from the frames of Sony MXF files.')] : null,
+    h('div', { class: 'row spread' }, h('h2', {}, 'Camera grade'), h('div', { class: 'row' }, h('button', { class: 'small', onclick: regrade }, 'Send the grades to Resolve again'))),
+    h('div', { class: 'card' },
+      h('p', { class: 'dimtext' }, 'A LUT and an ASC CDL for the camera clips, set in the editing program and never rendered into a file. The Resolve link puts the grade on the first node of each camera clip it lays, where it can be changed like any other; Final Cut Pro and Premiere Pro cannot take one from a timeline, so the editor\'s folder has a .cdl and the LUT beside each graded clip, and the notes give the numbers. A space can have a grade of its own.'),
+      h('table', {}, h('tbody', {},
+        h('tr', { class: 'click', onclick: () => editGrade('Camera grade: the show', gradeSet.default, (g) => saveGrade({ default: g })) }, h('td', {}, h('b', {}, 'The show')), h('td', {}, gradeWords(gradeSet.default))),
+        (S.spaces || []).map((sp) => { const own = (gradeSet.spaces || {})[sp.id]; return h('tr', { class: 'click', onclick: () => editGrade('Camera grade: ' + sp.name, own || gradeSet.default, (g) => saveGrade({ spaces: { ...(gradeSet.spaces || {}), [sp.id]: g } }), own ? () => { const spaces = { ...(gradeSet.spaces || {}) }; delete spaces[sp.id]; return saveGrade({ spaces }); } : null) },
+          h('td', {}, sp.name), h('td', { class: own ? '' : 'dimtext' }, gradeWords(own))); }))),
+      h('div', { class: 'row', style: 'margin-top:8px;gap:16px' },
+        h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: gradeSet.resolve !== false, onchange: (e) => saveGrade({ resolve: e.target.checked }) }), 'Set in Resolve by the link'),
+        h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: gradeSet.sidecars !== false, onchange: (e) => saveGrade({ sidecars: e.target.checked }) }), 'A .cdl beside each graded clip in the editor\'s folders')),
+      h('p', { class: 'dimtext' }, 'A changed grade reaches Resolve when a session is sent again, or at once with "Send the grades to Resolve again", which works on the project Resolve has open, writes it to a file first, and passes over a clip whose first node has a LUT Wyvern did not put there. A CDL changed by hand on that node is written over: grade on the nodes after it. The editor\'s folders take a changed grade when they are made again.')),
     h('h2', {}, 'A LUT through ACES'),
     h('div', { class: 'card' }, h('div', { class: 'form' },
       h('label', {}, 'From'), pickOf('from', cat.spaces.map((s) => [s.id, `${s.group}: ${s.name}`])),

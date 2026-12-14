@@ -23,8 +23,9 @@ pub fn defaults() -> Value {
         // space's usual level against its camera's, where it is dead for this long, and across a
         // break between two recordings no longer than this
         "camera_sound": {"on": true, "too_low_db": 12, "min_dead_s": 3, "max_gap_s": 40},
-        // the voice track: loudness to reach, rumble cut below, hiss taken off, evened out, ceiling
-        "voice": {"target": -17, "highpass": 80, "denoise": 12, "even": true, "limit": -1.5},
+        // the voice track: the sound chain it is made through (an id of the library; null: Wyvern's default),
+        // and one for a space where it should differ, by the space's id
+        "voice": {"chain": null, "spaces": {}},
         // finding a talk in the programme's sound: seconds kept either side of it, the
         // level under which a second is silent, how far under the talk's own level counts
         // as quiet, the longest pause that does not end it, the shortest block that is a
@@ -49,6 +50,10 @@ pub fn defaults() -> Value {
         // (held up to end_hold_s seconds), and across a break between recordings of up to gap_hold_s
         // seen: the kinds of finding (check ids) of which a person has looked at one on this job
         "handoff": {"folder": "07_HANDOFF/Day{daynum}_{date}/{space}", "media": "clone", "patches": true, "end_hold_s": 120, "gap_hold_s": 40, "seen": []},
+        // camera grades, set in the editing program and never rendered: whether the Resolve link sets them on
+        // the camera clips, whether the editor's folders get a .cdl beside each graded clip, the show's grade, and a
+        // space's own by the space's id (see grade.rs)
+        "grade": {"resolve": true, "sidecars": true, "default": {"lut": "auto", "offset": null, "slope": [1, 1, 1], "power": [1, 1, 1], "saturation": 1}, "spaces": {}},
         // one copy of every recording, by session: where, and the days that are final
         "backup": {"folder": "08_BACKUP", "final_days": []},
         // copies out: the drives (each a name, the folder on the drive to copy into, and what goes
@@ -278,6 +283,12 @@ pub fn save(c: &Connection, show_id: i64, changes: &Value) -> Result<Value> {
     for (k, v) in changes.as_object().into_iter().flatten() {
         if defaults().get(k).is_none() {
             anyhow::bail!("{k} is not a finishing setting");
+        }
+        if k == "grade" {
+            crate::grade::check(&v["default"]).or_else(|e| if v["default"].is_null() { Ok(()) } else { Err(e) })?;
+            for g in v["spaces"].as_object().into_iter().flat_map(|o| o.values()) {
+                crate::grade::check(g)?;
+            }
         }
         if v.is_null() {
             own.remove(k);

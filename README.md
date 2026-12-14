@@ -396,6 +396,25 @@ Log3G10, F-Log, F-Log2, Apple Log, ACEScct and ACEScc. A transform is applied as
 - the Colour page and `wyvern lut` write `.cube` files to take to a monitor, a LUT box or
   an editor.
 
+**Camera grades, set in the editing program.** A show can give its camera clips a
+grade: a LUT and an ASC CDL (slope, offset and power for red, green and blue, then
+saturation). Each space can have its own. Wyvern does not render the grade into any
+file; it gives it to the editing program, where it can be changed like any other:
+
+- the **Resolve link** sets it on the first node of each camera clip it lays (the CDL,
+  then the LUT, as Resolve applies them on one node). *Send the grades to Resolve
+  again* on the Colour page changes the grade on the timelines Wyvern built in the
+  project Resolve has open, after writing that project to a `.drp` file. A clip whose
+  first node has a LUT Wyvern did not put there is left alone and named. A CDL changed
+  by hand on the first node is written over, so grade on the nodes after it;
+- an **editor's folder** has a `.cdl` file and the LUT beside each graded camera clip,
+  for Final Cut Pro and Premiere Pro, which cannot take a grade from a timeline. The
+  notes give the numbers.
+
+The LUT can be *the maker's* (the default: for a log clip whose camera named the look
+on its output, the maker's LUT for that look, with an offset of -0.02 ahead of it, as
+*Match the live mix* uses), *none*, or any LUT in the library.
+
 **RGB and YUV.** A preset can also set the pixel format (YUV 4:2:0, 4:2:2 or 4:4:4 at 8
 to 12 bits, or RGB at 8 to 16), the matrix (BT.601, BT.709, BT.2020) and the range,
 converting from whatever each recording was found to be, and writes the matching flags
@@ -516,13 +535,29 @@ what is made goes beside them, in the show folder.
    the fault's own length and falls on the steady rhythm the fault recurs at; muted
    microphones and gated pauses are left alone. Each is filled by carrying the waveform
    on from both sides (one pitch period, repeated) and cross-fading the two, as a phone
-   hides a lost packet. *Voice track*: the repaired sound as one channel, rumble cut,
-   hiss taken off, quiet and loud speakers evened out, brought to one loudness under a
-   true-peak ceiling. Both are WAV files of the recording's own length, so they drop into
+   hides a lost packet. *Voice track*: the repaired sound as one channel, put through a
+   *sound chain* and brought to the chain's loudness under its true-peak ceiling (see
+   *Sound chains* below). Both are WAV files of the recording's own length, so they drop into
    an edit where its sound is. A recording with nothing to repair gets no repaired file.
    The repair also takes *sound from the camera* where the recording's own is no use:
    see *Faults* below. A voice track is made again by itself when the repaired sound it
    was made from changes.
+   **Sound chains.** A chain is a list of steps, in order: high-pass and low-pass
+   filters, hiss taken off, a gate, an EQ band, a de-esser, a compressor, evening out
+   quiet and loud speakers, and gain. Each step can be switched off without being taken
+   out. A chain also sets the loudness it ends at (-36 to -9 LUFS) and its ceiling.
+   Chains are kept in one library for every show, under *Sound chains…* on the Sound
+   page. Wyvern comes with four: *Speech* (rumble cut at 80 Hz, 12 dB of hiss taken off,
+   speakers evened out, -17 LUFS under -1.5 dBFS, the same as before chains), *Noisy
+   hall*, *Broadcast (EBU R128)* at -23 LUFS, and *Online* at -16. Any of them can be
+   changed, copied or made the default. A show picks a chain, each space can pick its
+   own, and the default is used where nothing is picked. A show that set its voice
+   settings before chains keeps them as a chain of its own. *Try 30 s* plays a stretch
+   of a recording as recorded and through the chain being edited, before it is saved.
+   Every voice track records the chain it was made through. When a chain is changed or
+   another is picked, the Sound page counts the voice tracks made through another chain
+   and makes them again when asked; the one made before is kept as `… OLD.wav`. The
+   default chain, and a chain a show or space has picked, cannot be deleted.
 4. **Graphics** — the artwork that goes over, under and around the pictures. Read a
    folder of it: each file is given a role from its folder and name (overlay, title
    card, background, header, footer, holding slide), a space where a folder names one,

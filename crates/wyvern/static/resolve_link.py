@@ -584,6 +584,56 @@ def backup(pm, project, req, notes, why):
         raise Fail("The project could not be written to %s before %s, so nothing was changed." % (path, why))
 
 
+def same_lut(have, want):
+    """Resolve gives a LUT on a node as a path relative to its LUT folders, or as it was
+    set: two are the same LUT when their file names are."""
+    return os.path.basename(have or "").lower() == os.path.basename(want or "").lower()
+
+
+def grade_clips(project, t, grades, was=None, notes=None):
+    """Set the camera grades on the clips of a timeline: each clip whose file has one gets
+    its CDL and LUT on its first node, the CDL before the LUT as Resolve applies them. A
+    clip with a LUT on that node that Wyvern did not put there (not the one it last sent,
+    nor the one it sends now) is left alone. Only first layers: nothing is added."""
+    out = {"graded": 0, "left": [], "failed": []}
+    if not grades:
+        return out
+    was = was or {}
+    quiet(project.RefreshLUTList)
+    for k in range(1, int(t.GetTrackCount("video")) + 1):
+        for it in t.GetItemListInTrack("video", k) or []:
+            mpi = quiet(it.GetMediaPoolItem)
+            path = quiet(mpi.GetClipProperty, "File Path", default="") if mpi else ""
+            g = grades.get(path)
+            if not g:
+                continue
+            name = os.path.basename(path)
+            graph = quiet(it.GetNodeGraph)
+            if graph is None:
+                out["failed"].append("%s: Resolve gave no node graph" % name)
+                continue
+            have = quiet(graph.GetLUT, 1, default="") or ""
+            before = (was.get(path) or {}).get("lut") or ""
+            if have and not same_lut(have, g.get("lut")) and not same_lut(have, before):
+                out["left"].append("%s: it has the LUT %s, which Wyvern did not put there" % (name, os.path.basename(have)))
+                continue
+            lut = g.get("lut") or ""
+            ok_lut = True
+            if lut or have:
+                ok_lut = bool(quiet(graph.SetLUT, 1, lut)) and same_lut(quiet(graph.GetLUT, 1, default="") or "", lut)
+            ok_cdl = bool(quiet(it.SetCDL, {"NodeIndex": "1", "Slope": g["slope"], "Offset": g["offset"], "Power": g["power"], "Saturation": g["saturation"]}))
+            if ok_lut and ok_cdl:
+                out["graded"] += 1
+            else:
+                out["failed"].append("%s: Resolve did not take the %s" % (name, "LUT" if not ok_lut else "CDL"))
+    if notes is not None:
+        if out["failed"]:
+            notes.append("Camera grades not set: %s." % "; ".join(out["failed"][:6]))
+        if out["left"]:
+            notes.append("Camera grades left alone: %s." % "; ".join(out["left"][:6]))
+    return out
+
+
 def build_timeline(resolve, pm, project, req, notes):
     tl = req["timeline"]
     tfps = float(tl["fps"])
@@ -650,6 +700,7 @@ def build_timeline(resolve, pm, project, req, notes):
     bad = set(r["who"] for r in lost)
     clips = set(r["who"] for r in rows)
     failed = sorted(set(r["clip"]["name"] for r in lost))
+    graded = grade_clips(project, t, req.get("grades") or {}, notes=notes)
     # switches last: a clip cannot be laid on some switched-off tracks
     switches = set_switches(resolve, t, tl, a_base)
     marked = 0
@@ -688,7 +739,7 @@ def build_timeline(resolve, pm, project, req, notes):
         status = "built, but not all as asked"
     return {"name": tl["name"], "status": status, "clips": len(clips) - len(bad), "not_placed": failed, "missing": [os.path.basename(p) for p in missing], "markers": marked, "marks": marks,
             "tracks": {"video": int(t.GetTrackCount("video")), "audio": int(t.GetTrackCount("audio"))}, "switches": switches, "read_back": back, "overhangs": overhangs,
-            "end_counts": bool(quirk.get("end_counts")), "sound_fps": sound_fps(items, tl)}
+            "end_counts": bool(quirk.get("end_counts")), "sound_fps": sound_fps(items, tl), "graded": graded}
 
 
 def sound_fps(items, tl):
@@ -816,13 +867,51 @@ def marks(resolve, req):
     return {"ok": True, "project": name, "timelines": out, "put_back": put, "saved": saved}
 
 
+def regrade(resolve, req):
+    """Set the camera grades again on timelines Wyvern built, in the project that is open:
+    nothing is opened. The project is written to a file first."""
+    pm = resolve.GetProjectManager()
+    library(pm, "before the grades were set")
+    cur = pm.GetCurrentProject()
+    name = cur.GetName() if cur else None
+    notes, out, done = [], [], 0
+    ours = [w for w in req.get("timelines") or [] if cur and w.get("project") == name]
+    if ours:
+        backup(pm, cur, req, notes, "the grades were set")
+    for want in req.get("timelines") or []:
+        row = {"name": want["name"], "session": want.get("session")}
+        out.append(row)
+        if not cur or want.get("project") != name:
+            row["state"] = "in another project"
+            row["project"] = want.get("project")
+            continue
+        t = find_timeline(cur, want["name"])
+        if not t:
+            row["state"] = "not there"
+            continue
+        if made_by(t) != "built":
+            row["state"] = "not finished by Wyvern: left alone"
+            continue
+        cur.SetCurrentTimeline(t)
+        time.sleep(float(req.get("settle", 0.5)))
+        got = grade_clips(cur, t, want.get("grades") or {}, want.get("was") or {})
+        row.update(got)
+        row["state"] = "graded" if not got["failed"] else "graded in part"
+        done += got["graded"]
+    saved = None
+    if done:
+        saved = bool(pm.SaveProject())
+        library(pm, "after the grades were set")
+    return {"ok": True, "project": name, "timelines": out, "clips": done, "saved": saved, "notes": notes}
+
+
 def main():
     try:
         with open(sys.argv[1], encoding="utf-8") as fh:
             req = json.load(fh)
         resolve = connect()
         do = req.get("do")
-        out = status(resolve) if do == "status" else check(resolve, req) if do == "check" else marks(resolve, req) if do == "marks" else build(resolve, req)
+        out = status(resolve) if do == "status" else check(resolve, req) if do == "check" else marks(resolve, req) if do == "marks" else regrade(resolve, req) if do == "grade" else build(resolve, req)
     except Fail as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:  # noqa: BLE001

@@ -65,6 +65,73 @@ PAGES.bysound = async () => {
   ];
 };
 
+// ------------------------------------------------------------------ sound chains
+// The library of chains is Wyvern's own, shared by every show; a show and its spaces pick from it.
+function stepWords(st, kinds) {
+  const k = kinds.find((x) => x.kind === st.kind);
+  if (!k) return st.kind;
+  // the unit is what the label has in brackets, where that is a unit (Hz, dB, ms) and not a range or a name
+  const unit = (label) => { const u = (label.match(/\(([^)]*)\)/) || [])[1] || ''; return /^(Hz|dB|ms)$/.test(u) ? ' ' + u : ''; };
+  const vals = k.values.map(([key, label, def]) => `${st[key] ?? def}${unit(label)}`);
+  return (st.on === false ? '(off) ' : '') + k.name + (vals.length ? ' ' + vals.join(', ') : '');
+}
+async function chainLibrary(recs) {
+  const [list, k] = await Promise.all([get('/api/t/sound_chains'), get('/api/sound_chains/kinds')]);
+  const again = () => chainLibrary(recs);
+  const body = h('div', {}, h('p', { class: 'dimtext' }, 'The chains voice tracks are made through. They are Wyvern\'s, shared by every show: a show, or a space of it, picks one on its Sound page; the default is used where none is picked. Changing a chain does not remake what was made through it: the Sound page says which voice tracks were made otherwise, and makes them again when asked.'),
+    h('table', {}, h('thead', {}, h('tr', {}, ['Chain', 'Steps', 'Ends at', ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, list.map((c) => h('tr', {},
+        h('td', {}, h('b', {}, c.name), c.is_default ? [' ', badge('default', 'good')] : null, c.notes ? h('div', { class: 'sub' }, c.notes) : null),
+        h('td', { class: 'sub' }, (c.steps || []).map((st) => stepWords(st, k.kinds)).join(' → ') || 'none'),
+        h('td', { class: 'mono' }, `${c.target} LUFS, ${c.ceiling} dBFS`),
+        h('td', {}, h('div', { class: 'row' },
+          h('button', { class: 'small', onclick: () => chainEditor(c, k, recs, again) }, 'Edit'),
+          h('button', { class: 'small', onclick: () => chainEditor({ ...c, id: null, name: c.name + ' (copy)', is_default: 0 }, k, recs, again) }, 'Copy'),
+          c.is_default ? null : h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/sound_chains/${c.id}/default`); toast(`${c.name} is the default`); again(); }) }, 'Make default'),
+          c.is_default ? null : h('button', { class: 'small danger', onclick: guard(async () => { await api('DELETE', '/api/t/sound_chains/' + c.id); again(); }) }, 'Delete'))))))));
+  modal('Sound chains', body, [h('button', { onclick: () => chainEditor({ id: null, name: '', target: -17, ceiling: -1.5, notes: '', steps: [{ kind: 'highpass', f: 80 }] }, k, recs, again) }, 'New chain'), h('button', { class: 'primary', onclick: () => { closeModal(); render(); } }, 'Done')]);
+}
+function chainEditor(c0, k, recs, back) {
+  const c = JSON.parse(JSON.stringify(c0));
+  c.steps = c.steps || [];
+  const name = h('input', { value: c.name || '' }), notes = h('input', { value: c.notes || '' });
+  const target = h('input', { type: 'number', step: 'any', value: c.target }), ceiling = h('input', { type: 'number', step: 'any', value: c.ceiling });
+  const steps = h('div', { class: 'steps' });
+  const drawSteps = () => fill(steps, c.steps.map((st, n) => {
+    const kind = k.kinds.find((x) => x.kind === st.kind) || { name: st.kind, values: [], help: '' };
+    return h('div', { class: 'card', style: 'padding:8px;margin:6px 0' },
+      h('div', { class: 'row spread' }, h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: st.on !== false, onchange: (e) => { st.on = e.target.checked; } }), h('b', {}, `${n + 1}. ${kind.name}`)),
+        h('div', { class: 'row' }, h('button', { class: 'small', disabled: !n, onclick: () => { c.steps.splice(n - 1, 0, c.steps.splice(n, 1)[0]); drawSteps(); } }, '↑'),
+          h('button', { class: 'small', disabled: n === c.steps.length - 1, onclick: () => { c.steps.splice(n + 1, 0, c.steps.splice(n, 1)[0]); drawSteps(); } }, '↓'),
+          h('button', { class: 'small danger', onclick: () => { c.steps.splice(n, 1); drawSteps(); } }, '✕'))),
+      h('div', { class: 'sub' }, kind.help),
+      h('div', { class: 'row', style: 'flex-wrap:wrap;gap:12px' }, kind.values.map(([key, label, def, lo, hi]) => h('label', { class: 'sub' }, label + ' ',
+        h('input', { type: 'number', step: 'any', min: lo, max: hi, style: 'width:7em', value: st[key] ?? def, onchange: (e) => { st[key] = e.target.value === '' ? def : Number(e.target.value); } })))));
+  }));
+  drawSteps();
+  const add = h('select', { onchange: (e) => { const kd = k.kinds.find((x) => x.kind === e.target.value); if (kd) { const st = { kind: kd.kind }; kd.values.forEach(([key, , def]) => { st[key] = def; }); c.steps.push(st); drawSteps(); } e.target.value = ''; } },
+    h('option', { value: '' }, 'Add a step…'), k.kinds.map((x) => h('option', { value: x.kind }, x.name)));
+  const read = () => ({ name: name.value.trim(), notes: notes.value, target: Number(target.value), ceiling: Number(ceiling.value), steps: c.steps });
+  // trying it: a stretch of one of the show's recordings, before and after
+  const rec = h('select', {}, recs.map((a) => h('option', { value: a.id }, a.file_name + (a.duration ? ` (${dur(a.duration)})` : ''))));
+  const start = h('input', { type: 'number', step: 'any', value: 600, style: 'width:6em' });
+  const heard = h('div', {});
+  const listen = guard(async () => {
+    fill(heard, h('span', { class: 'dimtext' }, 'Making 30 s through the chain…'));
+    const r = await api('POST', '/api/sound_chains/try', { ...read(), asset_id: Number(rec.value), start: Number(start.value), seconds: 30 });
+    const d = r.detail || {};
+    fill(heard, h('div', { class: 'row', style: 'gap:16px;flex-wrap:wrap' }, h('div', {}, h('div', { class: 'sub' }, `As recorded (${lufs(d.lufs_in)})`), h('audio', { controls: true, src: r.before })),
+      h('div', {}, h('div', { class: 'sub' }, `Through the chain (${lufs(d.lufs_out)}, peak ${d.peak_out == null ? '?' : d.peak_out.toFixed(1)} dBFS)`), h('audio', { controls: true, src: r.after }))));
+  });
+  modal(c.id ? 'Sound chain: ' + c0.name : 'New sound chain', h('div', {},
+    h('div', { class: 'form' }, h('label', {}, 'Name'), name, h('label', {}, 'Notes'), notes,
+      h('label', {}, 'Loudness, LUFS'), target, h('div', { class: 'help' }, `Integrated loudness the voice track ends at (${k.target[0]} to ${k.target[1]}). -23 for broadcast in Europe, -16 for the web.`),
+      h('label', {}, 'Ceiling, dBFS'), ceiling, h('div', { class: 'help' }, 'No peak goes over this, between samples included.')),
+    h('h3', {}, 'Steps'), h('p', { class: 'dimtext' }, 'In order, after the sound has been brought to a working level (-23 LUFS) and before its loudness is set.'), steps, add,
+    recs.length ? h('div', { class: 'card', style: 'margin-top:12px' }, h('h3', {}, 'Listen'), h('div', { class: 'row' }, rec, h('label', { class: 'sub' }, 'from ', start, ' s'), h('button', { class: 'small', onclick: listen }, 'Try 30 s')), heard) : null),
+  [h('button', { onclick: back }, 'Back'), h('button', { class: 'primary', onclick: guard(async () => { const v = read(); if (c.id) await api('PUT', '/api/t/sound_chains/' + c.id, v); else await api('POST', '/api/t/sound_chains', v); toast('Saved'); back(); }) }, 'Save')]);
+}
+
 // ------------------------------------------------------------------ repaired sound and voice tracks
 const lufs = (v) => (v == null ? '' : v.toFixed(1) + ' LUFS');
 const baseName = (p) => (p || '').split('/').pop();
@@ -72,13 +139,24 @@ PAGES.sound = async () => {
   const id = S.show.id, r = await get(`/api/shows/${id}/finish/sound`), recs = r.recordings, st = r.settings;
   const queue = (what, again) => guard(async () => { const q = await api('POST', `/api/shows/${id}/finish/sound`, { what, again }); toast(q.queued ? q.queued + ' queued' : 'Nothing left to do'); render(); })();
   const one = (aid, action) => guard(async () => { await api('POST', '/api/assets/action', { ids: [aid], action }); toast('Queued'); render(); })();
-  const settings = () => formDialog('Sound settings', [
+  const settings = () => formDialog('Dropout settings', [
     { key: 'min_ms', label: 'Shortest dropout, ms', type: 'number' }, { key: 'max_ms', label: 'Longest dropout, ms', type: 'number' },
-    { key: 'fault_ms', label: 'Length of the fault, ms', type: 'number', help: 'A fault that recurs has one length. Leave at 0 to have it found from the recording; set it when the sound is gated and its dropouts sit among natural pauses.' },
-    { key: 'target', label: 'Voice track loudness, LUFS', type: 'number' }, { key: 'denoise', label: 'Hiss taken off, dB', type: 'number', help: '0 for none.' },
-    { key: 'even', label: 'Even out quiet and loud speakers', type: 'check' }, { key: 'limit', label: 'Ceiling, dBFS', type: 'number' }],
-  { ...st.dropouts, ...st.voice },
-  (v) => api('PUT', `/api/shows/${id}/finish`, { dropouts: { ...st.dropouts, min_ms: v.min_ms, max_ms: v.max_ms, fault_ms: v.fault_ms || 0 }, voice: { ...st.voice, target: v.target, denoise: v.denoise || 0, even: !!v.even, limit: v.limit } }));
+    { key: 'fault_ms', label: 'Length of the fault, ms', type: 'number', help: 'A fault that recurs has one length. Leave at 0 to have it found from the recording; set it when the sound is gated and its dropouts sit among natural pauses.' }],
+  { ...st.dropouts },
+  (v) => api('PUT', `/api/shows/${id}/finish`, { dropouts: { ...st.dropouts, min_ms: v.min_ms, max_ms: v.max_ms, fault_ms: v.fault_ms || 0 } }));
+  const [chosen, chainList] = await Promise.all([get(`/api/shows/${id}/voice/chains`), get('/api/t/sound_chains')]);
+  const own = st.voice || {};
+  const saveVoice = (v) => guard(async () => { await api('PUT', `/api/shows/${id}/finish`, { voice: { chain: own.chain ?? null, spaces: own.spaces || {}, ...v } }); render(); })();
+  const chainOpts = (first) => [['', first], ...chainList.map((c) => [c.id, c.name + (c.is_default ? ' (Wyvern\'s default)' : '')])];
+  const pick = (value, first, onchange) => { const s = h('select', { onchange: (e) => onchange(e.target.value === '' ? null : Number(e.target.value)) }, chainOpts(first).map(([v, l]) => h('option', { value: v }, l))); s.value = value == null ? '' : String(value); return s; };
+  const stale = chosen.spaces.reduce((n, sp) => n + sp.made_otherwise, 0);
+  const chainCard = h('div', { class: 'card' },
+    h('div', { class: 'row spread' }, h('h3', {}, 'Voice track chain'), h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => chainLibrary(recs) }, 'Sound chains…'),
+      h('button', { class: 'small', disabled: !stale, onclick: () => guard(async () => { const q = await api('POST', `/api/shows/${id}/finish/sound`, { what: 'voice', chain_changed: true }); toast(q.queued ? q.queued + ' queued' : 'Nothing to make again'); render(); })() }, stale ? `Make again the ${stale} made through another chain` : 'All made through the chain chosen'))),
+    h('div', { class: 'form' }, h('label', {}, 'This show'), pick(own.chain, `Wyvern's default: ${chosen.default.name}`, (v) => saveVoice({ chain: v })),
+      h('div', { class: 'help' }, `Now: ${chosen.show.name} (${chosen.show.from}), ending at ${chosen.show.target} LUFS under ${chosen.show.ceiling} dBFS.`),
+      chosen.spaces.map((sp) => [h('label', {}, sp.name), pick((own.spaces || {})[sp.id], 'as the show', (v) => { const spaces = { ...(own.spaces || {}) }; if (v == null) delete spaces[sp.id]; else spaces[sp.id] = v; saveVoice({ spaces }); }),
+        h('div', { class: 'help' }, `${sp.chain.name} (${sp.chain.from})` + (sp.made ? ` · ${sp.made} voice track${sp.made === 1 ? '' : 's'} made` + (sp.made_otherwise ? `, ${sp.made_otherwise} through another chain` : '') : ''))])));
   const fixCell = (o) => {
     if (!o) return h('span', { class: 'dimtext' }, 'not looked at');
     if (o.status === 'failed') return [badge('failed', 'bad'), h('div', { class: 'sub' }, o.error)];
@@ -102,18 +180,19 @@ PAGES.sound = async () => {
     if (o.status === 'failed') return [badge('failed', 'bad'), h('div', { class: 'sub' }, o.error)];
     const d = o.detail || {};
     if (o.status === 'none') return [badge('silent', 'warn'), h('div', { class: 'sub' }, d.note || '')];
-    return [badge('made', 'good'), h('div', { class: 'sub' }, `${lufs(d.lufs_in)} → ${lufs(d.lufs_out)}, peak ${d.peak_out == null ? '?' : d.peak_out.toFixed(1)} dBFS · from ${d.from}`), h('div', { class: 'sub' }, baseName(o.path))];
+    return [badge('made', 'good'), o.chain_changed ? [' ', badge('another chain', 'warn')] : null, h('div', { class: 'sub' }, `${lufs(d.lufs_in)} → ${lufs(d.lufs_out)}, peak ${d.peak_out == null ? '?' : d.peak_out.toFixed(1)} dBFS · from ${d.from}` + (d.chain ? ` · through ${d.chain.name || 'a chain'}` : '')), h('div', { class: 'sub' }, baseName(o.path))];
   };
   const row = (a) => h('tr', { class: 'click', onclick: () => openAsset(a.id) },
     h('td', {}, h('b', {}, a.file_name), h('div', { class: 'sub' }, [spaceName(a.space_id), a.type, dur(a.duration)].filter(Boolean).join(' · '))),
     h('td', { class: 'mono' }, lufs(a.loudness)),
-    h('td', {}, fixCell(a.soundfix)), h('td', {}, voiceCell(a.voice)),
+    h('td', {}, fixCell(a.soundfix)), h('td', {}, voiceCell(a.voice && { ...a.voice, chain_changed: a.chain_changed })),
     h('td', {}, h('div', { class: 'row' }, h('button', { class: 'small', onclick: (e) => { e.stopPropagation(); one(a.id, 'soundfix'); } }, 'Repair'), h('button', { class: 'small', onclick: (e) => { e.stopPropagation(); one(a.id, 'voice'); } }, 'Voice'))));
   const fixed = recs.filter((a) => a.soundfix && a.soundfix.status === 'done').length, looked = recs.filter((a) => a.soundfix && a.soundfix.status !== 'failed').length;
   const voiced = recs.filter((a) => a.voice && a.voice.status === 'done').length;
   return [
-    head('Sound', 'Two things made from a recording\'s sound, beside it and never over it. Short dropouts, where a few hundredths of a second went missing in the middle of speech, are filled in by carrying the voice on from both sides of the hole. And a voice track: the same sound cleaned of rumble and hiss, quiet and loud speakers evened out, brought to one loudness. Both are the recording\'s length to the sample, so they drop into an edit where its own sound is.',
-      h('button', { onclick: settings }, 'Settings…'), h('button', { disabled: !recs.length, onclick: () => queue('soundfix', false) }, 'Repair what is not looked at'), h('button', { class: 'primary', disabled: !recs.length, onclick: () => queue('voice', false) }, 'Make missing voice tracks')),
+    head('Sound', 'Two things made from a recording\'s sound, beside it and never over it. Short dropouts, where a few hundredths of a second went missing in the middle of speech, are filled in by carrying the voice on from both sides of the hole. And a voice track: the same sound put through a sound chain (cleaned of rumble and hiss, quiet and loud speakers evened out, and whatever else the chain does) and brought to the chain\'s loudness. Both are the recording\'s length to the sample, so they drop into an edit where its own sound is.',
+      h('button', { onclick: settings }, 'Dropout settings…'), h('button', { disabled: !recs.length, onclick: () => queue('soundfix', false) }, 'Repair what is not looked at'), h('button', { class: 'primary', disabled: !recs.length, onclick: () => queue('voice', false) }, 'Make missing voice tracks')),
+    chainCard,
     h('div', { class: 'tiles' }, [[recs.length, 'programme and sound recordings'], [looked, 'looked at for dropouts', looked && looked === recs.length ? 'good' : ''], [fixed, 'needed repair', fixed ? 'warn' : ''], [voiced, 'with a voice track', voiced && voiced === recs.length ? 'good' : '']]
       .map(([n, l, k]) => h('div', { class: 'tile ' + (k || '') }, h('b', {}, n), h('span', {}, l)))),
     recs.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Recording', 'Loudness', 'Dropouts', 'Voice track', ''].map((t) => h('th', {}, t)))), h('tbody', {}, recs.map(row)))

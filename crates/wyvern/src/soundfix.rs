@@ -508,29 +508,21 @@ fn measure(path: &Path) -> Result<(Option<f64>, Option<f64>, Option<f64>)> {
     Ok(meter(&String::from_utf8_lossy(&out.stderr)))
 }
 
-/// Make a voice track: one channel, cleaned of rumble and hiss, evened out so that a
-/// quiet speaker and a loud one sit together, brought to `target` LUFS under a limiter.
-pub fn voice(src: &Path, dst: &Path, settings: &Value, tick: &mut dyn FnMut(f64, &str) -> bool) -> Result<Value> {
-    let v = &settings["voice"];
-    let target = f(v, "target").unwrap_or(-17.0);
-    let limit = f(v, "limit").unwrap_or(-1.5);
+/// Make a voice track: one channel, brought to a working level, put through the steps of
+/// `chain`, then brought to the chain's loudness under its ceiling.
+pub fn voice(src: &Path, dst: &Path, ch: &crate::chains::Chain, tick: &mut dyn FnMut(f64, &str) -> bool) -> Result<Value> {
+    let (target, limit) = (ch.target, ch.ceiling);
     if !tick(0.0, "measuring its loudness") {
         bail!("stopped");
     }
     let (lufs, peak, _) = measure(src)?;
     let Some(lufs) = lufs.filter(|l| *l >= -65.0) else {
-        return Ok(json!({"lufs_in": lufs, "note": "silent: no voice track made"}));
+        return Ok(json!({"lufs_in": lufs, "note": "silent: no voice track made", "chain": ch.describe()}));
     };
-    // bring it to a level the cleaning and evening-out are tuned for
+    // bring it to a level the steps are tuned for
     let gain = (-23.0 - lufs).clamp(0.0, 40.0);
-    let mut chain = vec![mono(src)?, format!("highpass=f={}", f(v, "highpass").unwrap_or(80.0)), format!("volume={gain:.1}dB")];
-    let denoise = f(v, "denoise").unwrap_or(12.0);
-    if denoise > 0.0 {
-        chain.push(format!("afftdn=nr={denoise}:nf=-50:tn=1"));
-    }
-    if v["even"].as_bool().unwrap_or(true) {
-        chain.push("dynaudnorm=f=400:g=15:m=8:p=0.7".into());
-    }
+    let mut chain = vec![mono(src)?, format!("volume={gain:.1}dB")];
+    chain.extend(ch.filters());
     chain.push("ebur128=peak=true".into());
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d)?;
@@ -557,10 +549,13 @@ pub fn voice(src: &Path, dst: &Path, settings: &Value, tick: &mut dyn FnMut(f64,
     // The limiter takes the tops off, which lowers the loudness a little: aim again once.
     // It works at four times the sample rate, so that the peaks between samples are
     // held under the ceiling too.
+    // A peak between samples can still come out a little over the ceiling once it is back at 48 kHz: the limiter is
+    // then set that much lower, and it is made again.
     let mut trim = target - mid;
+    let mut lim = limit;
     let mut got = (None, None, None);
-    for _ in 0..2 {
-        let last = format!("volume={trim:.2}dB,aresample=192000,alimiter=limit={limit}dB:level=disabled:attack=5:release=50,aresample=48000,ebur128=peak=true");
+    for _ in 0..4 {
+        let last = format!("volume={trim:.2}dB,aresample=192000,alimiter=limit={lim:.2}dB:level=disabled:attack=5:release=50,aresample=48000,ebur128=peak=true");
         let res = run(&["-af", &last, "-ar", "48000", "-c:a", "pcm_s24le"], &tmp, dst);
         match res {
             Ok(err) => got = meter(&err),
@@ -569,18 +564,25 @@ pub fn voice(src: &Path, dst: &Path, settings: &Value, tick: &mut dyn FnMut(f64,
                 return Err(e);
             }
         }
-        match got.0 {
-            Some(l) if (l - target).abs() > 0.3 => trim += target - l,
-            _ => break,
+        let loud = got.0.filter(|l| (l - target).abs() > 0.3);
+        let over = got.1.filter(|p| *p > limit + 0.05);
+        if loud.is_none() && over.is_none() {
+            break;
+        }
+        if let Some(l) = loud {
+            trim += target - l;
+        }
+        if let Some(p) = over {
+            lim -= p - limit + 0.05;
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    Ok(json!({"lufs_in": lufs, "peak_in": peak, "gain_db": (gain * 10.0).round() / 10.0, "lufs_out": got.0, "peak_out": got.1, "lra_out": got.2, "target": target}))
+    Ok(json!({"lufs_in": lufs, "peak_in": peak, "gain_db": (gain * 10.0).round() / 10.0, "lufs_out": got.0, "peak_out": got.1, "lra_out": got.2, "target": target, "chain": ch.describe()}))
 }
 
 pub fn run_voice(ctx: &Ctx, job: &Job) -> Result<()> {
     let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
-    let (asset, show, src, repaired, dst) = {
+    let (asset, chain, src, repaired, dst) = {
         let c = ctx.db();
         let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
         let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[a["show_id"].clone()], "show")?;
@@ -591,14 +593,15 @@ pub fn run_voice(ctx: &Ctx, job: &Job) -> Result<()> {
             None => storage::readable(&c, &a)?.ok_or_else(|| anyhow!("no copy of this recording can be read from this machine"))?,
         };
         let dst = sound_path(&c, &a, &show, "voice")?;
-        (a, show, src, fixed.is_some(), dst)
+        let chain = crate::chains::for_space(&c, &show, i(&a, "space_id"))?;
+        (a, chain, src, fixed.is_some(), dst)
     };
     let mut tick = |frac: f64, msg: &str| {
         jobs::progress(ctx, job.id, frac, msg);
         !ctx.cancelled(job.id)
     };
     let part = part_of(&dst);
-    let res = voice(&src, &part, &finish::settings(&show), &mut tick).and_then(|mut d| {
+    let res = voice(&src, &part, &chain, &mut tick).and_then(|mut d| {
         if d["lufs_out"].is_number() {
             d["kept"] = json!(crate::keep::replace(&part, &dst)?.said(&dst.file_name().unwrap_or_default().to_string_lossy()));
         } else {
@@ -781,13 +784,13 @@ mod tests {
         }
         let (src, dst) = (dir.join("room.wav"), dir.join("out/room voice.wav"));
         write_wav(&src, &x, 1);
-        let st = finish::settings(&json!({}));
+        let st = crate::chains::for_space(&crate::db::open_memory().unwrap(), &json!({}), None).unwrap();
         let d = voice(&src, &dst, &st, &mut |_, _| true).unwrap();
         assert!(dst.is_file() && !dst.with_extension("part.wav").exists());
         let (lufs_in, lufs_out, peak) = (d["lufs_in"].as_f64().unwrap(), d["lufs_out"].as_f64().unwrap(), d["peak_out"].as_f64().unwrap());
         assert!(lufs_in < -40.0, "{d}");
         assert!((lufs_out + 17.0).abs() < 1.0, "{d}");
-        assert!(peak <= -1.0, "{d}");
+        assert!(peak <= -1.45, "the ceiling is held: {d}");
         // the same length as the recording, to the sample
         let wav_len = std::fs::metadata(&dst).unwrap().len();
         assert!((wav_len as i64 - (40 * SR * 3) as i64).abs() < 4096, "{wav_len}");

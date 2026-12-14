@@ -56,6 +56,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shows/{id}/resolve/status", get(resolve_status))
         .route("/api/sessions/{id}/resolve/check", post(resolve_check))
         .route("/api/shows/{id}/resolve/marks", post(resolve_marks))
+        .route("/api/shows/{id}/resolve/grades", post(resolve_grades))
         .route("/api/outputs/{id}/text", get(output_text))
         .route("/api/shows/{id}/reports", get(reports_list).post(reports_make))
         .route("/api/shows/{id}/reports/outline", post(reports_outline))
@@ -353,19 +354,33 @@ async fn sound_list(State(c): S, Path(id): Path<i64>) -> R {
         r["loudness"] = r["inspect_summary"]["lufs"].clone();
         r.as_object_mut().map(|m| m.remove("inspect_summary"));
     }
+    let mut keys = std::collections::HashMap::new();
+    for r in rows.iter_mut() {
+        let sp = i(r, "space_id");
+        let key = match keys.get(&sp) {
+            Some(k) => k,
+            None => keys.entry(sp).or_insert(crate::chains::for_space(&conn, &show, sp)?.key()),
+        };
+        r["chain_changed"] = json!(r["voice"]["status"] == json!("done") && s(&r["voice"]["detail"]["chain"], "key") != *key);
+    }
     Ok(Json(json!({"recordings": rows, "settings": finish::settings(&show)})))
 }
 
-/// Queue the repair, or the voice track, of every recording without one (`again`: all).
+/// Queue the repair, or the voice track, of every recording without one (`again`: all;
+/// `chain_changed`: the voice tracks made through another chain than the one their
+/// space would use now, and those not made).
 async fn sound_all(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
     let conn = c.db();
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
     let what = if s(&body, "what") == "voice" { "voice" } else { "soundfix" };
     let again = body["again"].as_bool().unwrap_or(false);
+    let changed = what == "voice" && body["chain_changed"].as_bool().unwrap_or(false);
     let outs = outputs_of(&conn, id)?;
     let mut n = 0;
     for a in sound_recordings(&conn, id)? {
-        let have = outs.iter().any(|o| s(o, "kind") == what && o["asset_id"] == a["id"] && s(o, "status") != "failed");
-        if have && !again {
+        let had = outs.iter().find(|o| s(o, "kind") == what && o["asset_id"] == a["id"] && s(o, "status") != "failed");
+        let stale = changed && had.is_some_and(|o| s(&o["detail"]["chain"], "key") != crate::chains::for_space(&conn, &show, i(&a, "space_id")).map(|ch| ch.key()).unwrap_or_default());
+        if had.is_some() && !again && !stale {
             continue;
         }
         let label = if what == "voice" { format!("voice track of {}", s(&a, "file_name")) } else { format!("repair the sound of {}", s(&a, "file_name")) };
@@ -874,6 +889,12 @@ async fn resolve_marks(State(c): S, Path(id): Path<i64>) -> R {
     let show = db::must(&c.db(), "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
     let ctx = c.clone();
     Ok(Json(tokio::task::spawn_blocking(move || resolve::marks(&ctx, &show)).await??))
+}
+
+async fn resolve_grades(State(c): S, Path(id): Path<i64>) -> R {
+    let show = db::must(&c.db(), "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let ctx = c.clone();
+    Ok(Json(tokio::task::spawn_blocking(move || resolve::regrade(&ctx, &show)).await??))
 }
 
 async fn resolve_status(State(c): S, Path(id): Path<i64>) -> R {

@@ -74,6 +74,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/snapshot/{asset}/{name}", get(snapshot))
         .merge(crate::deckapi::routes())
         .merge(crate::colourapi::routes())
+        .merge(crate::chainsapi::routes())
         .merge(crate::finishapi::routes())
         .merge(crate::split::routes())
         .merge(crate::offshoot::routes())
@@ -215,6 +216,12 @@ async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<V
     if table == "ingest_rules" && s(&body, "name").trim().is_empty() {
         return Err(anyhow!("a filter needs a name").into());
     }
+    if table == "sound_chains" {
+        if s(&body, "name").trim().is_empty() {
+            return Err(anyhow!("a sound chain needs a name").into());
+        }
+        body["steps"] = json!(crate::chains::check(&body)?);
+    }
     let id = db::insert_row(&conn, t, &body)?;
     if table == "shows" {
         db::seed_show(&conn, id)?;
@@ -223,9 +230,19 @@ async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<V
     Ok(Json(db::must(&conn, &format!("SELECT * FROM {} WHERE id=?", t.name), &[json!(id)], "row")?))
 }
 
-async fn t_update(State(c): S, Path((table, id)): Path<(String, i64)>, Json(body): Json<Value>) -> R {
+async fn t_update(State(c): S, Path((table, id)): Path<(String, i64)>, Json(mut body): Json<Value>) -> R {
     let t = db::table(&table)?;
     let conn = c.db();
+    if table == "sound_chains" {
+        if body.get("name").is_some() && s(&body, "name").trim().is_empty() {
+            return Err(anyhow!("a sound chain needs a name").into());
+        }
+        if body.get("steps").is_some() {
+            body["steps"] = json!(crate::chains::check(&body)?);
+        } else {
+            crate::chains::check(&body)?;
+        }
+    }
     if table == "shows" && body.get("folder_name").is_some() {
         let old = db::must(&conn, "SELECT folder_name FROM shows WHERE id=?", &[json!(id)], "show")?;
         let copied = db::one(&conn, "SELECT 1 x FROM asset_copies c JOIN assets a ON a.id=c.asset_id WHERE a.show_id=? LIMIT 1", &[json!(id)])?;
@@ -266,6 +283,15 @@ async fn t_delete(State(c): S, Path((table, id)): Path<(String, i64)>) -> R {
             Some(n) => db::exec(&conn, "UPDATE graphics SET superseded_by=? WHERE superseded_by=?", &[n, json!(id)])?,
             None => db::exec(&conn, "UPDATE graphics SET superseded_by=NULL, superseded_at=NULL WHERE superseded_by=?", &[json!(id)])?,
         };
+    }
+    if table == "sound_chains" {
+        if row.as_ref().map(|r| r["is_default"] == json!(1)).unwrap_or(false) {
+            return Err(anyhow!("this is Wyvern's default chain: make another the default first").into());
+        }
+        let users = crate::chains::users(&conn, id)?;
+        if !users.is_empty() {
+            return Err(anyhow!("this chain is chosen for {}", users.join(", ")).into());
+        }
     }
     if table == "luts" {
         let users = crate::colourapi::lut_users(&conn, id)?;

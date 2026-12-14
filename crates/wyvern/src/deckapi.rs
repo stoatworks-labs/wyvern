@@ -376,6 +376,7 @@ async fn delivery(State(c): S, Path(id): Path<i64>) -> R {
         sp["available"] = json!(loc.as_ref().map(|l| match storage::root_of(l) {
             storage::Root::Fs(p) => p.is_dir(),
             storage::Root::Rclone(_) => crate::tool("rclone").is_some(),
+            storage::Root::Wyvern(_) => false,
         }));
         sp["location"] = loc.unwrap_or(Value::Null);
         spaces.push(sp);

@@ -159,7 +159,7 @@ fn clearing_cache(c: &rusqlite::Connection, show: &Value) -> Result<Option<(usiz
 
 /// Work that never reads a recording's cache copy: reading the card, the copies on from
 /// the cache and up to the cloud (which hold their own place), decks.
-pub const NOT_READING: &[&str] = &["scan", "copy", "onward", "upload", "fetch", "intake", "deck_inspect", "deck_optimise", "deck_web", "deck_convert", "deck_deliver", "finalcut", "finalcut_changes"];
+pub const NOT_READING: &[&str] = &["scan", "copy", "onward", "send", "upload", "fetch", "intake", "deck_inspect", "deck_optimise", "deck_web", "deck_convert", "deck_deliver", "finalcut", "finalcut_changes"];
 
 /// Other work on the show that may be reading from the cache (an inspection, a
 /// transcode, a render): while any is queued or running, nothing is cleared from under

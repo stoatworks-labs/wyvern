@@ -19,7 +19,7 @@ FROM debian:bookworm-slim
 # asked for: --build-arg LIBREOFFICE=1.
 ARG LIBREOFFICE=0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg rclone ca-certificates tzdata fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends ffmpeg rclone curl ca-certificates tzdata fonts-dejavu-core \
  && if [ "$LIBREOFFICE" = "1" ]; then apt-get install -y --no-install-recommends libreoffice-impress; fi \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/wyvern /usr/local/bin/wyvern

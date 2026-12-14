@@ -367,8 +367,49 @@ function custodyBox(aid) {
   return box;
 }
 
-const KINDS = [['local', 'Local storage'], ['das', 'DAS (direct-attached)'], ['nas', 'NAS (mounted share)'], ['cloud', 'Cloud service (via rclone)'], ['rclone', 'rclone endpoint'], ['inplace', 'Where the footage already is (clones, takes no room)']];
-const isRemote = (k) => k === 'cloud' || k === 'rclone';
+const KINDS = [['local', 'Local storage'], ['das', 'DAS (direct-attached)'], ['nas', 'NAS (mounted share)'], ['cloud', 'Cloud service (via rclone)'], ['rclone', 'rclone endpoint'], ['inplace', 'Where the footage already is (clones, takes no room)'], ['wyvern', 'Wyvern server (this computer offloads for a show held there)']];
+const isRemote = (k) => k === 'cloud' || k === 'rclone' || k === 'wyvern';
+
+// ------------------------------------------------------------------ ingest station
+// A show held on a Wyvern server, offloaded into from this computer: the server's password,
+// taking one of its shows on, and how the sending stands.
+function serverPassword(l) {
+  const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'the password the server was started with', style: 'width:100%' });
+  modal('Password for ' + l.name, h('div', {}, h('div', { class: 'form' }, h('label', {}, 'Password'), pw),
+    h('p', { class: 'dimtext' }, 'Kept on this computer only, apart from the location, and never shown again. Leave it empty to remove it.')),
+    [h('button', { onclick: closeModal }, 'Cancel'),
+      h('button', { class: 'primary', onclick: guard(async () => { await api('POST', `/api/station/servers/${l.id}/password`, { password: pw.value }); closeModal(); toast(pw.value ? 'Password kept' : 'Password removed'); }) }, 'Save')]);
+}
+async function takeOnShow(l, locs) {
+  const r = await api('GET', `/api/station/servers/${l.id}/shows`);
+  const local = locs.filter((x) => x.enabled && !isRemote(x.kind));
+  if (!local.length) return toast('Add storage on this computer first: the cards are copied there before they are sent.', true);
+  const show = h('select', { style: 'width:100%' }, r.shows.map((s) => h('option', { value: s.id }, s.name + (s.start_date ? ' (' + s.start_date + ')' : ''))));
+  const cache = h('select', { style: 'width:100%' }, local.map((x) => h('option', { value: x.id }, `${x.name} (${x.path})`)));
+  const clear = h('input', { type: 'checkbox', style: 'width:auto' });
+  modal('Offload here for a show on ' + l.name, h('div', {},
+    h('p', { class: 'dimtext' }, `This computer is "${r.station}" to the server (Wyvern ${r.version}). It keeps a copy of the show's schedule, copies each card to its own storage and proves it, then sends every recording to the server with the card's hash; the server files it and proves its own copy against that hash. While the server cannot be reached the recordings wait here, and go when it answers again.`),
+    r.shows.length ? h('div', { class: 'form' }, h('label', {}, 'Show on the server'), show, h('label', {}, 'Copy cards first to'), cache,
+      h('label', {}, 'Afterwards'), h('label', { style: 'display:flex; gap:8px; align-items:center; width:auto' }, clear, h('span', {}, 'Clear a recording from this computer once the server has proved its copy')))
+      : h('div', { class: 'note' }, 'The server holds no shows yet.')),
+    [h('button', { onclick: closeModal }, 'Cancel'),
+      h('button', { class: 'primary', disabled: !r.shows.length, onclick: guard(async () => {
+        const got = await api('POST', '/api/station/link', { location_id: l.id, show_id: Number(show.value), cache_location_id: Number(cache.value), clear: clear.checked });
+        closeModal(); toast(got.already ? 'Already taken on: the schedule was brought down again' : 'Taken on'); location.hash = `#/s/${got.show.id}/offload`;
+      }) }, 'Take it on')]);
+}
+async function stationCard(show) {
+  const st = await get(`/api/shows/${show.id}/station`);
+  if (!st.station) return null;
+  const r = st.recordings || {};
+  return h('div', { class: 'card' },
+    h('div', { class: 'row' }, h('b', {}, 'Offloaded here for ' + st.server), st.reachable ? badge('server answers', 'good') : badge('server not reachable', 'bad'), st.password_set ? null : badge('no password', 'warn')),
+    h('div', { class: 'sub' }, `This computer is "${st.name}". ${r.sent || 0} of ${r.total || 0} recordings are on the server, proved against their cards` + (r.total > r.sent ? `; ${bytes(r.bytes_to_go || 0)} to go` : '') + (st.queued ? `, ${st.queued} queued` : '') + '.'),
+    (st.recent_failures || []).length && r.total > r.sent ? h('div', { class: 'note' }, 'Last try: ' + st.recent_failures[0].error) : null,
+    h('div', { class: 'row', style: 'margin-top:8px' },
+      h('button', { class: 'small', onclick: guard(async () => { await api('POST', `/api/shows/${show.id}/station/refresh`); toast('Schedule brought down'); render(); }) }, 'Bring the schedule down again'),
+      h('button', { class: 'small', onclick: guard(async () => { const q = await api('POST', `/api/shows/${show.id}/station/send`); toast(q.queued ? `${q.queued} queued` : 'Nothing to send'); render(); }) }, 'Send now')));
+}
 async function storagePage(show) {
   const [locs, stds, cascades, st, up] = await Promise.all([get('/api/t/storage_locations'), get('/api/t/storage_standards'), get('/api/t/cascades'), show ? get(`/api/shows/${show.id}/storage`) : null, show ? get(`/api/shows/${show.id}/uploads`) : {}]);
   const locName = (id) => (locs.find((l) => l.id === id) || {}).name || 'missing location';
@@ -376,12 +417,14 @@ async function storagePage(show) {
     const f = formDialog(l.id ? 'Edit storage location' : 'New storage location', [
       { key: 'name', label: 'Name', help: 'e.g. "RAID A", "Office NAS", "B2 archive".' },
       { key: 'kind', label: 'Kind', type: 'select', options: KINDS },
-      { key: 'path', label: 'Path or remote', help: 'A folder for local, DAS and NAS storage. Where the footage already is: a folder on the same disk as the recordings, which clones them there rather than copying (APFS, or a Linux disk with reflinks); a clone takes no room, and is not a second copy. For cloud and rclone, a remote and path as rclone writes it: remote:bucket/folder.' + (S.meta.remotes.length ? ' Remotes configured here: ' + S.meta.remotes.join(' ') : S.meta.tools.rclone ? ' No rclone remotes are configured on this machine yet.' : ' rclone is not installed.') },
+      { key: 'path', label: 'Path or remote', help: 'A folder for local, DAS and NAS storage. Where the footage already is: a folder on the same disk as the recordings, which clones them there rather than copying (APFS, or a Linux disk with reflinks); a clone takes no room, and is not a second copy. For cloud and rclone, a remote and path as rclone writes it: remote:bucket/folder. For a Wyvern server, its address, e.g. http://nas.local:47600.' + (S.meta.remotes.length ? ' Remotes configured here: ' + S.meta.remotes.join(' ') : S.meta.tools.rclone ? ' No rclone remotes are configured on this machine yet.' : ' rclone is not installed.') },
       { key: 'enabled', label: 'In use', type: 'check' },
       { key: 'notes', label: 'Notes', type: 'textarea' },
     ], l, (v) => l.id ? api('PUT', '/api/t/storage_locations/' + l.id, v) : api('POST', '/api/t/storage_locations', v),
       [l.id ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/storage_locations/' + l.id); closeModal(); render(); }) }, 'Delete') : null,
-        h('button', { onclick: () => { const cur = f.read(); if (isRemote(cur.kind)) return toast('Type the rclone remote and path for this kind.'); pickFolder(cur.path, (p) => editLoc({ ...l, ...cur, path: p })); } }, 'Browse…')]);
+        l.id && l.kind === 'wyvern' ? h('button', { onclick: () => serverPassword(l) }, 'Password…') : null,
+        l.id && l.kind === 'wyvern' ? h('button', { onclick: guard(() => takeOnShow(l, locs)) }, 'Take on a show…') : null,
+        h('button', { onclick: () => { const cur = f.read(); if (isRemote(cur.kind)) return toast(cur.kind === 'wyvern' ? 'Type the server\'s address.' : 'Type the rclone remote and path for this kind.'); pickFolder(cur.path, (p) => editLoc({ ...l, ...cur, path: p })); } }, 'Browse…')]);
   };
   const editStd = (s) => formDialog(s.id ? 'Edit storage standard' : 'New storage standard', [
     { key: 'name', label: 'Name' },
@@ -444,10 +487,12 @@ async function storagePage(show) {
   const out = [head('Storage', 'Where recordings go, how many copies there must be, and in what order they are made. These are shared between shows; each show chooses a standard and a cascade.')];
   if (show) {
     const pick = (key, rows, blank) => { const s = h('select', { onchange: guard(async () => { await api('PUT', '/api/t/shows/' + show.id, { [key]: s.value === '' ? null : Number(s.value) }); render(); }) }, h('option', { value: '' }, blank), rows.map((r) => h('option', { value: r.id }, r.name))); s.value = show[key] == null ? '' : show[key]; return s; };
+    const sc = show.remote ? await stationCard(show) : null;
+    if (sc) out.push(h('h2', {}, 'Ingest station'), sc);
     out.push(h('h2', {}, 'This show'), h('div', { class: 'card' },
       h('div', { class: 'form' }, h('label', {}, 'Storage standard'), pick('standard_id', stds, 'Choose…'), h('label', {}, 'Storage cascade'), pick('cascade_id', cascades, 'Choose…')),
       st.warnings.map((w) => h('div', { class: 'note' }, w)),
-      st.steps.length ? h('div', { style: 'margin-top:12px' }, st.steps.map((x, n) => { const u = (up.steps || []).find((y) => y.step === n) || {}; const r = u.recordings || {}; return h('div', { style: 'margin:4px 0' }, h('div', { class: 'row' }, h('b', {}, n + 1 + '.'), x.location ? x.location.name : 'missing', h('span', { class: 'sub mono' }, x.location ? x.location.path + '/' + show.folder_name : ''), x.available ? badge('available', 'good') : badge('not available', 'bad'),
+      st.steps.length ? h('div', { style: 'margin-top:12px' }, st.steps.map((x, n) => { const u = (up.steps || []).find((y) => y.step === n) || {}; const r = u.recordings || {}; return h('div', { style: 'margin:4px 0' }, h('div', { class: 'row' }, h('b', {}, n + 1 + '.'), x.location ? x.location.name : 'missing', h('span', { class: 'sub mono' }, x.location ? x.location.path + (x.location.kind === 'wyvern' ? '' : '/' + show.folder_name) : ''), x.available ? badge('available', 'good') : badge('not available', 'bad'),
         r.n ? h('span', { class: 'sub' }, [`${r.proved} proved`, r.by_size ? `${r.by_size} by size` : '', r.waiting ? `${r.waiting} waiting` : '', r.failed ? `${r.failed} failed` : '', r.cleared ? `${r.cleared} cleared` : ''].filter(Boolean).join(' · ')) : null,
         u.job ? badge(u.job.status === 'running' ? `sending ${Math.round((u.job.progress || 0) * 100)}%` : 'queued', 'info') : null),
         u.remote ? h('div', { class: 'sub', style: 'margin-left:22px' }, (u.made && u.made.n ? `${u.made.n} files Wyvern made are there (${bytes(u.made.bytes)}). ` : '') + (u.last ? `Last send ${(u.last.at || '').replace('T', ' ').slice(0, 16)}: ${u.last.error || ((u.last.detail || {}).sent || 0) + ' sent'}` + (((u.last.detail || {}).held || []).length ? `, ${u.last.detail.held.length} held back by the step's choice` : '') : 'Not sent to yet.'), ' ',

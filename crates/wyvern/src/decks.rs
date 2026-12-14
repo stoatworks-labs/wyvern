@@ -634,6 +634,8 @@ pub fn place_deck(ctx: &Ctx, deck_id: i64, session_id: Option<i64>, manual: bool
             storage::Root::Rclone(r) => {
                 storage::rclone_run(&["move", &format!("{r}/{folder}/{old_dir}"), &format!("{r}/{folder}/{new_dir}")])?;
             }
+            // decks are never sent to a server this way (see storage::store_file)
+            storage::Root::Wyvern(_) => {}
         }
     }
     let c = ctx.db();
@@ -761,6 +763,7 @@ pub fn deliver(ctx: &Ctx, job: &Job) -> Result<()> {
             }
             (dest.to_string_lossy().to_string(), hash)
         }
+        storage::Root::Wyvern(_) => bail!("a show machine is reached through a folder or an rclone remote, not a Wyvern server"),
         storage::Root::Rclone(r) => {
             let base = if sub.is_empty() { r } else { format!("{r}/{sub}") };
             let dest = format!("{base}/{dir}/{name}");

@@ -78,7 +78,7 @@ The presentation strand also uses, when they are there:
 
 | Tool | For |
 | --- | --- |
-| `curl` | bringing decks in from links, and direct links to video files |
+| `curl` | bringing decks in from links, and direct links to video files; sending to the server from an ingest station |
 | `yt-dlp` | online video on slides (YouTube, Vimeo…); `brew install yt-dlp` |
 | `presentation-converter`, or LibreOffice (`soffice`) | deck to PDF. The command is set per show under Deck checks |
 | `pdfinfo`, `pdffonts` (poppler) | inspecting PDF decks |
@@ -269,6 +269,71 @@ waiting or running; the cache is looked at again as each piece of it ends. Kept
 recordings are looked at again every five minutes. A cleared copy can be brought back
 (*Bring back*, on the recording) from any proved copy, the NAS or the cloud, and is
 proved against the card's hash again.
+
+## Ingest stations: offloading on a laptop for a show held on a server
+
+When Wyvern runs on a server (a NAS, a machine in the rack) and the cards are read
+somewhere else, a laptop in the room say, the laptop runs Wyvern too, as an *ingest
+station* for the server's show. The card is read once, on the laptop, and the server's
+chain of custody starts there.
+
+1. On the laptop, under **Storage**, add a location of the kind *Wyvern server* with the
+   server's address (`http://nas.local:47600`), then *Password…* for the server's
+   password. It is kept on the laptop only, apart from the location, and no page shows
+   it again.
+2. *Take on a show…* lists the server's shows. Choose one, and the storage on the laptop
+   the cards are copied to first. The laptop makes a show of its own that stands for
+   the server's: the server's rooms, recording types, sessions and filters, brought
+   down again every five minutes while the server answers, so cards are sorted on the
+   laptop as they would be on the server. Its cascade is the laptop's storage (a cache),
+   then the server.
+3. Offload as usual. The card is read and hashed, copied to the laptop and proved, and
+   can go back in the recorder. Each recording is then sent to the server with the hash
+   taken when the card was read. The server writes what arrives to a part file beside
+   the show's folder on its first storage, hashing as it goes, and takes it only if it
+   arrives whole and matches; otherwise nothing of it is kept, and the laptop sends it
+   again. The server then files it as a card read there is (a move on the same disk,
+   not a second copy) and proves its copy against the same hash.
+
+The recording's chain of custody on the server reads: *read from the card* (at the
+station, with its name), *sent from the station, read here and matched the card*, then
+the server's own copies. On the laptop it ends with *sent to the server, read there and
+matched the card's hash*, and that counts as a proved copy elsewhere: with *clear* set on
+the laptop's storage (or ticked when the show is taken on), a recording leaves the
+laptop once the server has it, and not before.
+
+While the server cannot be reached nothing is lost: recordings wait on the laptop, and
+the laptop asks the server every half minute whether it answers. Once it does, whatever
+is still to go is sent, in the order it was read. A recording sent twice (the link
+dropped before the server's answer came back) is known by the station, name, size and
+hash, and taken once. Several stations can send to one show at once, one a room. The
+storage page on the laptop shows whether the server answers and how much is still to
+go, with *Send now* and *Bring the schedule down again*.
+
+The station's name is the computer's name, or `WYVERN_STATION`. The sending is done by
+`curl`, which every Mac, every Windows since 10 and the Docker image have, with the
+password passed in a file only the user can read, never on a command line. Decks are not
+sent this way: they go to a server through its own page (*Upload*), as before.
+
+### How this was checked
+
+Two Wyverns on one Mac, a server with a password and a station, with a card of
+generated clips:
+
+- the station took on the server's show and its schedule (rooms, types, sessions, a
+  filter, with the server's ids made its own); the card was offloaded on the station and
+  each recording arrived on the server, was filed and proved against the card's hash,
+  byte for byte the same as the card;
+- the server was stopped, a second card offloaded on the station (safe there, its
+  sending failed and was not retried in a loop), and the server started again: the
+  station had caught up six seconds later;
+- a recording sent again after its answer was lost was taken once ("the server already
+  had it");
+- a damaged file and a short one sent to the server were refused, nothing of them kept;
+  a sending from a page on another site was refused;
+- with clearing set, the laptop's copy went only once the server held a proved one;
+- the page: the location, the password, taking a show on (twice: the one already there
+  is kept), and the station's state.
 
 ## Colour
 
@@ -1351,6 +1416,7 @@ crates/wyvern/src
   csvimport.rs  schedule CSV: mapping and import      (shared core)
   storage.rs    cascade copies, hashing, rclone, refiling
   offshoot.rs   cache, onward copies, cloud uploads, chain of custody
+  station.rs    ingest stations: a show on a server offloaded into from a laptop
   scheme.rs     folder / file-name templates
   jobs.rs       persistent work queue and workers
   api.rs        HTTP API, embedded UI
@@ -1483,6 +1549,11 @@ stands at 127 passing.
 
 ## Known gaps
 
+- Ingest stations: what is set by hand on the station after a recording was sent (its
+  session, its room) is not sent again; set it on the server. A station's own show
+  takes the server's schedule as it is, and changes made to that schedule on the
+  station are written over at the next bring-down. Checked with two Wyverns on one
+  Mac, not yet across a real network or between a Mac and Windows.
 - Headless and in a container: run on one Unraid server (x86_64), not yet on arm64 or
   another Linux, and with a card in a folder rather than a card reader put in while it
   ran (mount propagation). The password is one,

@@ -395,6 +395,23 @@ SELECT s.id, 'Proxy for editing (ProRes Proxy, half size)', '-vf scale=trunc(iw/
 FROM shows s;
 "#;
 
+/// Version 15: ingest stations. A show held on a Wyvern server can be offloaded into from
+/// another computer (a station): the station keeps a copy of the show, its rows tied to
+/// the server's by `remote_id`, and sends each recording up; the server keeps where each
+/// one was read (`station`) and the file as it arrived (`received`) until it is filed. A
+/// server's password is kept apart from its location, so no page ever reads it back.
+const SCHEMA_15: &str = r#"
+ALTER TABLE shows ADD COLUMN remote TEXT;
+ALTER TABLE spaces ADD COLUMN remote_id INTEGER;
+ALTER TABLE sessions ADD COLUMN remote_id INTEGER;
+ALTER TABLE recording_types ADD COLUMN remote_id INTEGER;
+ALTER TABLE ingest_rules ADD COLUMN remote_id INTEGER;
+ALTER TABLE offloads ADD COLUMN station TEXT;
+ALTER TABLE assets ADD COLUMN station TEXT;
+ALTER TABLE assets ADD COLUMN received TEXT;
+CREATE TABLE station_secrets (location_id INTEGER PRIMARY KEY, password TEXT NOT NULL);
+"#;
+
 const SCHEMA_13: &str = r#"
 ALTER TABLE spaces ADD COLUMN camera_mask TEXT DEFAULT '';
 ALTER TABLE jobs ADD COLUMN said_at TEXT;
@@ -468,6 +485,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 14 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_14} PRAGMA user_version=14; COMMIT;"))?;
+    }
+    if v < 15 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_15} PRAGMA user_version=15; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

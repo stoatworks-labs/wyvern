@@ -16,31 +16,34 @@ use std::path::{Path, PathBuf};
 pub enum Root {
     Fs(PathBuf),
     Rclone(String),
+    /// A Wyvern server holding the show: recordings are sent to it (see `station`).
+    Wyvern(String),
 }
 
 pub fn root_of(loc: &Value) -> Root {
     match s(loc, "kind").as_str() {
         "cloud" | "rclone" => Root::Rclone(s(loc, "path").trim_end_matches('/').to_string()),
+        "wyvern" => Root::Wyvern(s(loc, "path").trim().trim_end_matches('/').to_string()),
         _ => Root::Fs(PathBuf::from(s(loc, "path"))),
     }
 }
 
-enum Hasher {
+pub(crate) enum Hasher {
     X(xxhash_rust::xxh64::Xxh64),
     S(sha2::Sha256),
 }
 
 impl Hasher {
-    fn new(algo: &str) -> Self {
+    pub(crate) fn new(algo: &str) -> Self {
         if algo == "sha256" { Hasher::S(sha2::Sha256::new()) } else { Hasher::X(xxhash_rust::xxh64::Xxh64::new(0)) }
     }
-    fn update(&mut self, b: &[u8]) {
+    pub(crate) fn update(&mut self, b: &[u8]) {
         match self {
             Hasher::X(h) => h.update(b),
             Hasher::S(h) => h.update(b),
         }
     }
-    fn hex(self) -> String {
+    pub(crate) fn hex(self) -> String {
         match self {
             Hasher::X(h) => format!("{:016x}", h.digest()),
             Hasher::S(h) => hex::encode(h.finalize()),
@@ -371,7 +374,17 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
     }
     let verify = s(&standard, "verify");
     let algo = s(&standard, "algo");
-    let media = PathBuf::from(s(&asset, "source_path"));
+    // on a server, a recording sent from a station is read from the file as it arrived
+    let received = Some(s(&asset, "received")).filter(|r| !r.is_empty()).map(PathBuf::from);
+    let media = match &received {
+        Some(r) if r.is_file() => r.clone(),
+        // moved into place on an earlier try that did not finish: read from where it was put
+        Some(r) => db::one(&ctx.db(), "SELECT path FROM asset_copies WHERE asset_id=? AND step=0 AND status='verified'", &[json!(asset_id)])?
+            .map(|c| PathBuf::from(s(&c, "path")))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| r.clone()),
+        None => PathBuf::from(s(&asset, "source_path")),
+    };
     let size = i(&asset, "size").unwrap_or(0).max(1) as u64;
     let passes = steps.len() as u64 * if verify == "checksum" { 2 } else { 1 };
     let mut moved = 0u64;
@@ -392,8 +405,13 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
         };
         // after a cache step, everything else is copied on from the cache once the card is safe there
         let cached = steps.first().map(|(st, _)| st["cache"].as_bool() == Some(true)).unwrap_or(false);
-        if (n > 0 && matches!(root_of(loc), Root::Rclone(_))) || (n > 0 && (cached || step["background"].as_bool() == Some(true))) {
-            later.push((n, if matches!(root_of(loc), Root::Rclone(_)) { "upload" } else { "onward" }, loc.clone()));
+        let server = matches!(root_of(loc), Root::Wyvern(_));
+        if n == 0 && server {
+            problems.push(format!("step 1 ({}): a Wyvern server cannot be the first step: the card is copied to this computer first, and sent on from there", s(loc, "name")));
+            continue;
+        }
+        if (n > 0 && (server || matches!(root_of(loc), Root::Rclone(_)))) || (n > 0 && (cached || step["background"].as_bool() == Some(true))) {
+            later.push((n, if server { "send" } else if matches!(root_of(loc), Root::Rclone(_)) { "upload" } else { "onward" }, loc.clone()));
             continue;
         }
         let name = s(loc, "name");
@@ -428,7 +446,10 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
                     let way = make_way(&ctx.db(), &asset, &dest);
                     match way {
                         Err(e) => Err(anyhow!("the file this one replaced could not be set aside at {}: {e}", dest.display())),
-                        Ok(_) => fs_copy(ctx, job.id, loc, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick),
+                        Ok(_) => match received.as_ref().filter(|r| n == 0 && **r == src).and_then(|r| take_received(ctx, job.id, r, &dest, &algo, &known, i(&asset, "mtime").unwrap_or(0), &mut tick)) {
+                            Some(res) => res,
+                            None => fs_copy(ctx, job.id, loc, &src, &dest, &algo, &verify, &mut known, i(&asset, "mtime").unwrap_or(0), &mut tick),
+                        },
                     }
                 };
                 if res.is_ok() {
@@ -443,6 +464,7 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
                 let res = rclone_copy(&src, &dest, &verify);
                 (dest, res)
             }
+            Root::Wyvern(_) => unreachable!("a server step is sent later, or refused as the first"),
         };
         let c = ctx.db();
         let (status, method, hash, err) = match &res {
@@ -476,11 +498,24 @@ pub fn copy_asset(ctx: &Ctx, job: &Job) -> Result<()> {
     }
     let c = ctx.db();
     db::exec(&c, "UPDATE assets SET status='copied', error=NULL WHERE id=?", &[json!(asset_id)])?;
+    // the file as it arrived from a station has been moved into place, or copied from: it was only ever on its way
+    if let Some(r) = &received {
+        if r.is_file() {
+            let _ = std::fs::remove_file(r);
+        }
+        // and the folder it arrived in, once nothing else is in it
+        if let Some(d) = r.parent() {
+            let _ = std::fs::remove_dir(d);
+        }
+        db::exec(&c, "UPDATE assets SET received=NULL WHERE id=?", &[json!(asset_id)])?;
+    }
     // what the card job leaves to others: each waits, said, until it is done
     for (n, kind, loc) in &later {
         db::exec(&c, "INSERT OR IGNORE INTO asset_copies (asset_id, step, location_id, path, rel, status, at) VALUES (?,?,?,'',?,'waiting',?)",
                  &[json!(asset_id), json!(n), loc["id"].clone(), json!(rel), json!(db::now())])?;
-        if *kind == "onward" {
+        if *kind == "send" {
+            jobs::enqueue(&c, "send", i(&show, "id").unwrap_or(0), Some(asset_id), None, Some(*n as i64), &format!("{} → {}", s(&asset, "file_name"), s(loc, "name")))?;
+        } else if *kind == "onward" {
             jobs::enqueue(&c, "onward", i(&show, "id").unwrap_or(0), Some(asset_id), None, Some(*n as i64), &format!("{} → {}", s(&asset, "file_name"), s(loc, "name")))?;
         } else {
             jobs::enqueue(&c, "upload", i(&show, "id").unwrap_or(0), None, None, Some(*n as i64), &format!("send up to {}", s(loc, "name")))?;
@@ -525,6 +560,10 @@ pub fn refile(ctx: &Ctx, job: &Job) -> Result<()> {
         }
         let old = s(&cp, "path");
         let loc = json!({"kind": cp["kind"], "path": cp["root"]});
+        // a server files its own copy, by its own schedule
+        if matches!(root_of(&loc), Root::Wyvern(_)) {
+            continue;
+        }
         let moved: Result<String> = match root_of(&loc) {
             Root::Fs(root) => (|| {
                 let new = root.join(s(&show, "folder_name")).join(&rel);
@@ -548,6 +587,7 @@ pub fn refile(ctx: &Ctx, job: &Job) -> Result<()> {
                 let new = format!("{remote}/{}/{rel}", s(&show, "folder_name"));
                 rclone(&["moveto", &old, &new]).map(|_| new)
             }
+            Root::Wyvern(_) => continue,
         };
         match moved {
             Ok(new) => {
@@ -573,6 +613,39 @@ pub fn hash_file(path: &Path, algo: &str) -> Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.hex())
+}
+
+/// A recording that arrived from a station, moved into its place in the show's first
+/// storage rather than copied again, where the two are on one disk. It is then read back
+/// from the disk and held to the card's hash, as a copy is. None where they are not on
+/// one disk: it is then copied as a card is.
+#[allow(clippy::too_many_arguments)]
+fn take_received(ctx: &Ctx, job: i64, src: &Path, dest: &Path, algo: &str, known: &Option<String>, mtime: i64, tick: &mut dyn FnMut(u64)) -> Option<Result<Outcome>> {
+    let dir = dest.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    if dest.exists() || !same_disk(src, dir) {
+        return None;
+    }
+    let tmp = dir.join(format!(".{}.wyvern-part", dest.file_name().unwrap_or_default().to_string_lossy()));
+    std::fs::rename(src, &tmp).ok()?;
+    Some((|| {
+        let h = match stream(ctx, job, &tmp, None, algo, tick) {
+            Ok(h) => h,
+            Err(e) => {
+                // stopped or unreadable: the file goes back to where it arrived, for another try
+                let _ = std::fs::rename(&tmp, src);
+                return Err(e);
+            }
+        };
+        if known.as_ref().is_some_and(|k| *k != h) {
+            let bad = dest.with_extension("wyvern-corrupt");
+            let _ = std::fs::rename(&tmp, &bad);
+            bail!("the file as it arrived no longer matches the card's checksum when read back (kept as {})", bad.display());
+        }
+        let _ = filetime::set_file_mtime(&tmp, filetime::FileTime::from_unix_time(mtime, 0));
+        std::fs::rename(&tmp, dest)?;
+        Ok(Outcome { status: "verified", method: "checksum", hash: Some(h) })
+    })())
 }
 
 /// A location of the kind kept where the footage already is, which clones what is on
@@ -648,6 +721,8 @@ pub fn store_file(ctx: &Ctx, show: &Value, src: &Path, rel: &str) -> Result<Vec<
                 let res = rclone_copy(src, &dest, "size").map(|_| ());
                 (dest, res)
             }
+            // decks reach a show held on a server through the server's own page
+            Root::Wyvern(url) => (url, Err(anyhow!("decks for a show held on a server are brought in on the server's own page"))),
         };
         out.push(json!({"location_id": loc["id"], "location": loc["name"], "kind": loc["kind"], "root": loc["path"], "path": path,
                         "status": if res.is_ok() { "verified" } else { "failed" }, "error": res.err().map(|e| e.to_string())}));

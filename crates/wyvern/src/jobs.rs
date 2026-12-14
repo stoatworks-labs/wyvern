@@ -44,7 +44,7 @@ pub fn progress(ctx: &Ctx, job: i64, frac: f64, msg: &str) {
 
 pub fn start_workers(ctx: Arc<Ctx>) {
     let cpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let pools: [(&'static [&'static str], usize); 15] = [
+    let pools: [(&'static [&'static str], usize); 16] = [
         (&["scan", "copy", "refile"], 2),
         (&["inspect", "transcode"], (cpu / 4).clamp(1, 3)),
         // A colour investigation reads a couple of dozen frames: it never waits for a transcode.
@@ -58,6 +58,8 @@ pub fn start_workers(ctx: Arc<Ctx>) {
         (&["onward", "fetch"], 2),
         // Sending up to cloud services: one at a time a remote, in the background.
         (&["upload"], 2),
+        // Sending to the Wyvern server that holds the show, from a station: one at a time, in the order read.
+        (&["send"], 1),
         // Copies out to drives: drives side by side, and one writer to a drive (a second waits its turn).
         (&["push"], 4),
         // An update for a drive that has left: one at a time, it reads what the copies read.
@@ -128,6 +130,7 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
             "backup_verify" => onecopy::check(&ctx, &job),
             "push" => push::run(&ctx, &job),
             "onward" => crate::offshoot::onward(&ctx, &job),
+            "send" => crate::station::send(&ctx, &job),
             "fetch" => crate::offshoot::fetch(&ctx, &job),
             "upload" => crate::offshoot::upload(&ctx, &job),
             "update" => crate::held::run(&ctx, &job),
@@ -168,6 +171,75 @@ fn worker(ctx: Arc<Ctx>, kinds: &'static [&'static str]) {
 const SKIP_DIRS: &[&str] = &["System Volume Information", "$RECYCLE.BIN", "lost+found"];
 
 /// Walk an offload source, record every file with its metadata, and sort it.
+/// What a file is, read from the file itself: its kind, what ffprobe says of it, why it
+/// could not be read, and what the file and its camera say about its colour.
+pub struct Seen {
+    pub kind: &'static str,
+    pub sum: Option<probe::Summary>,
+    pub err: Option<String>,
+    pub colour: Option<Value>,
+}
+
+/// Read a file as an offload reads it, whether it is on a card here or arrived from a
+/// station. Takes no database, so it is never held while ffprobe runs.
+pub fn look_at(path: &Path, name: &str, mtime: i64, time_source: &str) -> Seen {
+    let mut kind = probe::kind_of(name);
+    let (mut sum, mut err, mut colour) = (None, None, None);
+    if kind != "other" {
+        match probe::ffprobe(path) {
+            Ok(raw) => {
+                let sm = probe::summarise(&raw, mtime, time_source);
+                if sm.kind != "other" {
+                    kind = sm.kind;
+                }
+                if sm.kind == "video" {
+                    // what the file and the camera say; the picture is measured later
+                    colour = colourscan::describe(&raw, colourscan::camera_of(path));
+                }
+                sum = Some(sm);
+            }
+            Err(e) => err = Some(format!("unreadable: {e}")),
+        }
+    }
+    Seen { kind, sum, err, colour }
+}
+
+/// A recording already brought in with the same name, size and time: the same card read twice.
+pub fn duplicate_of(c: &Connection, show_id: i64, name: &str, size: u64, mtime: i64) -> Result<Option<i64>> {
+    Ok(db::one(
+        c,
+        "SELECT id FROM assets WHERE show_id=? AND file_name=? AND size=? AND mtime=? AND status NOT IN ('duplicate','excluded')",
+        &[json!(show_id), json!(name), json!(size), json!(mtime)],
+    )?
+    .and_then(|d| i(&d, "id")))
+}
+
+/// A recording as it is first known: where it was read from, and what it is.
+#[allow(clippy::too_many_arguments)]
+pub fn record(c: &Connection, show_id: i64, off_id: i64, source: &str, rel: &str, name: &str, size: u64, mtime: i64, seen: &Seen, dup: Option<i64>) -> Result<i64> {
+    let z = seen.sum.as_ref();
+    let id = db::insert(
+        c,
+        "INSERT INTO assets (show_id, offload_id, source_path, rel_path, file_name, size, mtime, kind, probe, duration,
+           width, height, fps, vcodec, acodec, channels, timecode, rec_start, rec_end, status, duplicate_of, error, created_at, colour)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[
+            json!(show_id), json!(off_id), json!(source), json!(rel), json!(name), json!(size), json!(mtime),
+            json!(seen.kind), z.map(|x| x.kept.clone()).unwrap_or(Value::Null), json!(z.and_then(|x| x.duration)),
+            json!(z.and_then(|x| x.width)), json!(z.and_then(|x| x.height)), json!(z.and_then(|x| x.fps)),
+            json!(z.and_then(|x| x.vcodec.clone())), json!(z.and_then(|x| x.acodec.clone())),
+            json!(z.and_then(|x| x.channels)), json!(z.and_then(|x| x.timecode.clone())),
+            json!(z.and_then(|x| x.rec_start.clone())), json!(z.and_then(|x| x.rec_end.clone())),
+            json!(if dup.is_some() { "duplicate" } else { "scanned" }), json!(dup), json!(seen.err), json!(db::now()),
+            seen.colour.clone().unwrap_or(Value::Null),
+        ],
+    )?;
+    if seen.err.is_some() {
+        db::exec(c, "UPDATE assets SET verdict='ERROR' WHERE id=?", &[json!(id)])?;
+    }
+    Ok(id)
+}
+
 fn scan(ctx: &Ctx, job: &Job) -> Result<()> {
     let off_id = job.offload_id.ok_or_else(|| anyhow!("no offload"))?;
     let (off, show) = {
@@ -241,54 +313,11 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
                 continue;
             }
         }
-        let mut kind = probe::kind_of(&name);
-        let mut sum = None;
-        let mut err = None;
-        let mut colour = None;
-        if kind != "other" {
-            match probe::ffprobe(path) {
-                Ok(raw) => {
-                    let sm = probe::summarise(&raw, mtime, &time_source);
-                    if sm.kind != "other" {
-                        kind = sm.kind;
-                    }
-                    if sm.kind == "video" {
-                        // what the file and the camera say; the picture is measured later
-                        colour = colourscan::describe(&raw, colourscan::camera_of(path));
-                    }
-                    sum = Some(sm);
-                }
-                Err(e) => err = Some(format!("unreadable: {e}")),
-            }
-        }
+        let seen = look_at(path, &name, mtime, &time_source);
         let c = ctx.db();
         // Same name, size and time as something already brought in: a card seen twice.
-        let dup = db::one(
-            &c,
-            "SELECT id FROM assets WHERE show_id=? AND file_name=? AND size=? AND mtime=? AND status NOT IN ('duplicate','excluded')",
-            &[json!(job.show_id), json!(name), json!(md.len()), json!(mtime)],
-        )?
-        .and_then(|d| i(&d, "id"));
-        let z = sum.as_ref();
-        let id = db::insert(
-            &c,
-            "INSERT INTO assets (show_id, offload_id, source_path, rel_path, file_name, size, mtime, kind, probe, duration,
-               width, height, fps, vcodec, acodec, channels, timecode, rec_start, rec_end, status, duplicate_of, error, created_at, colour)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            &[
-                json!(job.show_id), json!(off_id), json!(srcs), json!(rel), json!(name), json!(md.len()), json!(mtime),
-                json!(kind), z.map(|x| x.kept.clone()).unwrap_or(Value::Null), json!(z.and_then(|x| x.duration)),
-                json!(z.and_then(|x| x.width)), json!(z.and_then(|x| x.height)), json!(z.and_then(|x| x.fps)),
-                json!(z.and_then(|x| x.vcodec.clone())), json!(z.and_then(|x| x.acodec.clone())),
-                json!(z.and_then(|x| x.channels)), json!(z.and_then(|x| x.timecode.clone())),
-                json!(z.and_then(|x| x.rec_start.clone())), json!(z.and_then(|x| x.rec_end.clone())),
-                json!(if dup.is_some() { "duplicate" } else { "scanned" }), json!(dup), json!(err), json!(db::now()),
-                colour.unwrap_or(Value::Null),
-            ],
-        )?;
-        if err.is_some() {
-            db::exec(&c, "UPDATE assets SET verdict='ERROR' WHERE id=?", &[json!(id)])?;
-        }
+        let dup = duplicate_of(&c, job.show_id, &name, md.len(), mtime)?;
+        let id = record(&c, job.show_id, off_id, &srcs, &rel, &name, md.len(), mtime, &seen, dup)?;
         // The file at this place is not the one read before (another size, another time): it was replaced under
         // its name, as a copy taken while a recorder ran is by the whole recording. Everything measured of the
         // earlier one describes a file that is no longer there, so that one is marked and left out of the work;

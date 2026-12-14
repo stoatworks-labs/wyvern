@@ -77,6 +77,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .merge(crate::finishapi::routes())
         .merge(crate::split::routes())
         .merge(crate::offshoot::routes())
+        .merge(crate::station::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }
@@ -345,6 +346,7 @@ async fn show_storage(State(c): S, Path(id): Path<i64>) -> R {
             let mounted = loc.as_ref().map(|l| match storage::root_of(l) {
                 storage::Root::Fs(p) => p.is_dir(),
                 storage::Root::Rclone(_) => crate::tool("rclone").is_some(),
+                storage::Root::Wyvern(_) => true,
             });
             json!({"step": st, "location": loc, "available": mounted})
         })

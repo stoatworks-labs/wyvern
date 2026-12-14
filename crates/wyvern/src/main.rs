@@ -48,6 +48,7 @@ mod resolve;
 mod rules;
 mod scheme;
 mod sort;
+mod station;
 mod split;
 mod soundfix;
 mod storage;
@@ -287,6 +288,7 @@ fn main() -> Result<()> {
     jobs::start_workers(ctx.clone());
     decks::start_watcher(ctx.clone());
     offshoot::start_sender(ctx.clone());
+    station::start(ctx.clone());
     let app = api::router(ctx.clone()).layer(axum::middleware::from_fn_with_state(access, access::guard));
     rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {

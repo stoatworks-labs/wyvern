@@ -47,23 +47,23 @@ licence (see `LICENSE`).
 
 ## Install
 
-**macOS** (Apple silicon and Intel): download `Wyvern-0.3.1-macos.dmg` from the release
+**macOS** (Apple silicon and Intel): download `Wyvern-0.4.0-macos.dmg` from the release
 page, open it and drag Wyvern to Applications. It runs in the menu bar, with no Dock
 icon. It is signed with a Developer ID and notarised by Apple. It needs `ffmpeg` and
 `ffprobe` (below). For a terminal, or headless on a Mac, the same program is in
-`wyvern-0.3.1-macos-universal.tar.gz`.
+`wyvern-0.4.0-macos-universal.tar.gz`.
 
-**Headless, on a server**: `wyvern-0.3.1-docker.tar.gz` is the source with its
+**Headless, on a server**: `wyvern-0.4.0-docker.tar.gz` is the source with its
 `Dockerfile` and `compose.yaml`: unpack it, change `compose.yaml` to your paths, and
 `docker compose up -d` (see [Headless, in a container](#headless-in-a-container)).
 
-**Windows** (x86-64; tested on Windows 11): download `Wyvern-0.3.1-windows-setup.exe` and run
+**Windows** (x86-64; tested on Windows 11): download `Wyvern-0.4.0-windows-setup.exe` and run
 it. It installs for you alone, with no administrator needed, adds Wyvern to the Start
 menu and, if you leave it ticked, to sign-in. Wyvern then runs in the tray, with no
 window of its own. The installer is not signed, so Windows SmartScreen may warn the
 first time: *More info › Run anyway*. It needs `ffmpeg` and `ffprobe` on the PATH
 (`winget install Gyan.FFmpeg`). Uninstalling (Settings › Apps) leaves Wyvern's data in
-`%APPDATA%\wyvern`. The same program is in `wyvern-0.3.1-windows-x86_64.zip` as a folder with
+`%APPDATA%\wyvern`. The same program is in `wyvern-0.4.0-windows-x86_64.zip` as a folder with
 no installer, which is what [Stoatworks Burrow](https://github.com/stoatworks-labs/burrow)
 installs.
 

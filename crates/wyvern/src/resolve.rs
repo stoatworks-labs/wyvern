@@ -829,6 +829,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Resolve starts with an "Untitled Project" open. Saving it brings up Resolve's save dialog, which waits for
+    /// somebody at Resolve: an empty one is let go unsaved, with no leave asked, and one with work in it is refused.
+    #[test]
+    fn resolves_untitled_project_is_never_saved() {
+        let untitled = |timelines: Value| json!({"libraries": libraries(), "current": 0, "projects": {"Disk:Local Database:": {"": {"Untitled Project": {"name": "Untitled Project", "untitled": true, "settings": {"timelineFrameRate": "24"}, "bins": {"name": "Master", "clips": [], "bins": []}, "timelines": timelines, "current": null, "saved": 0}}}}, "open": ["Disk:Local Database:", "", "Untitled Project"]});
+        let Some((py, dir, file)) = stand_in("untitled", untitled(json!([]))) else { return };
+        let got = go(&py, &dir, &request_for(&dir, json!({})));
+        assert_eq!((got["ok"].as_bool(), got["project_was"].as_str()), (Some(true), Some("created")), "{got}");
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((state["save_dialog"].as_bool(), state["open"][2].as_str()), (None, Some("Example Show 2026")));
+        // with a timeline in it, it is somebody's work: nothing is closed, even when Wyvern may take over
+        std::fs::write(&file, serde_json::to_vec(&untitled(json!([{"name": "rough cut", "items": [], "markers": [], "marks": null}]))).unwrap()).unwrap();
+        let no = go(&py, &dir, &request_for(&dir, json!({"take_over": true})));
+        assert!(s(&no, "error").starts_with("Resolve has 'Untitled Project' open, never saved, with work in it, and opening 'Example Show 2026' would close it. Nothing was changed."), "{no}");
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((state["save_dialog"].as_bool(), state["open"][2].as_str()), (None, Some("Untitled Project")));
+        // "Untitled Project 2" is somebody's saved project: saved before it is closed, as any other
+        let saved = json!({"libraries": libraries(), "current": 0, "projects": {"Disk:Local Database:": {"": {"Untitled Project 2": {"name": "Untitled Project 2", "settings": {"timelineFrameRate": "24"}, "bins": {"name": "Master", "clips": [], "bins": []}, "timelines": [], "current": null, "saved": 0}}}}, "open": ["Disk:Local Database:", "", "Untitled Project 2"]});
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let no = go(&py, &dir, &request_for(&dir, json!({})));
+        assert!(s(&no, "error").starts_with("Resolve has the project 'Untitled Project 2' open"), "{no}");
+        assert_eq!(go(&py, &dir, &request_for(&dir, json!({"take_over": true})))["ok"], json!(true));
+        let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(state["projects"]["Disk:Local Database:"][""]["Untitled Project 2"]["saved"], json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_cloud_project_is_opened_or_made() {
         let Some((py, dir, file)) = stand_in("cloud", json!({"libraries": [{"DbType": "PostgreSQL", "DbName": "Blackmagic Cloud"}], "current": 0, "cloud": true, "projects": {}, "open": null})) else { return };

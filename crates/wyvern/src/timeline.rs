@@ -419,6 +419,52 @@ impl Timeline {
     }
 }
 
+/// The folders a file of an editor's folder goes in, and the colours a marker has: a
+/// timeline kept by `kept` is read back by `from_kept` to these.
+const FOLDERS: [&str; 8] = ["", "1 PROGRAMME", "2 CAMERA", "3 SLIDES", "4 SOUND", "5 GRAPHICS", "6 SLIDE PATCHES", "7 FINISHED"];
+const COLOURS: [&str; 4] = ["Blue", "Green", "Yellow", "Red"];
+
+impl Timeline {
+    /// All of it, as Wyvern keeps it to make it again later (a timeline made for a hand-off,
+    /// sent to Final Cut when that is turned on afterwards). `to_json` is what others read.
+    pub fn kept(&self) -> Value {
+        let marker = |m: &Marker| json!({"at": m.at, "len": m.len, "name": m.name, "note": m.note, "colour": m.colour});
+        json!({
+            "name": self.name, "fps": self.fps, "w": self.w, "h": self.h, "start": self.start, "seconds": self.seconds,
+            "media": self.media.iter().map(|m| json!({"path": m.path.to_string_lossy(), "name": m.name, "dur": m.dur, "fps": m.fps, "w": m.w, "h": m.h, "channels": m.channels,
+                                                      "video": m.video, "still": m.still, "tc": m.tc, "folder": m.folder, "asset_id": m.asset_id})).collect::<Vec<_>>(),
+            "tracks": self.tracks.iter().map(|t| json!({"name": t.name, "video": t.video, "sound": t.sound, "enabled": t.enabled,
+                                                        "clips": t.clips.iter().map(|c| json!([c.media, c.offset, c.len, c.at])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "markers": self.markers.iter().map(marker).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn from_kept(v: &Value) -> Option<Timeline> {
+        let f = |v: &Value, k: &str| v[k].as_f64();
+        let n = |v: &Value, k: &str| v[k].as_i64();
+        let b = |v: &Value, k: &str| v[k].as_bool();
+        let st = |v: &Value, k: &str| v[k].as_str().map(str::to_string);
+        let media = v["media"].as_array()?.iter().map(|m| {
+            Some(Media { path: PathBuf::from(m["path"].as_str()?), name: st(m, "name")?, dur: f(m, "dur")?, fps: f(m, "fps")?, w: n(m, "w")?, h: n(m, "h")?, channels: n(m, "channels")?,
+                         video: b(m, "video")?, still: b(m, "still")?, tc: f(m, "tc")?, folder: FOLDERS.into_iter().find(|x| Some(*x) == m["folder"].as_str())?, asset_id: n(m, "asset_id") })
+        }).collect::<Option<Vec<_>>>()?;
+        let tracks = v["tracks"].as_array()?.iter().map(|t| {
+            let clips = t["clips"].as_array()?.iter().map(|c| {
+                let c = c.as_array()?;
+                Some(Clip { media: c.first()?.as_u64()? as usize, offset: c.get(1)?.as_f64()?, len: c.get(2)?.as_f64()?, at: c.get(3)?.as_f64()? })
+            }).collect::<Option<Vec<_>>>()?;
+            Some(Track { name: st(t, "name")?, video: b(t, "video")?, sound: b(t, "sound")?, enabled: b(t, "enabled")?, clips })
+        }).collect::<Option<Vec<_>>>()?;
+        if tracks.iter().flat_map(|t| &t.clips).any(|c| c.media >= media.len()) {
+            return None;
+        }
+        let markers = v["markers"].as_array()?.iter().map(|m| {
+            Some(Marker { at: f(m, "at")?, len: f(m, "len")?, name: st(m, "name")?, note: st(m, "note")?, colour: COLOURS.into_iter().find(|x| Some(*x) == m["colour"].as_str())? })
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Timeline { name: st(v, "name")?, fps: f(v, "fps")?, w: n(v, "w")?, h: n(v, "h")?, start: f(v, "start")?, seconds: f(v, "seconds")?, media, tracks, markers })
+    }
+}
+
 fn tc_seconds(tc: &str, fps: f64) -> f64 {
     let p: Vec<f64> = tc.split([':', ';']).filter_map(|x| x.trim().parse().ok()).collect();
     if p.len() != 4 || fps <= 0.0 {

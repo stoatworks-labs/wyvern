@@ -534,10 +534,14 @@ PAGES.handoff = async () => {
   const finalcutSettings = () => formDialog('Final Cut Pro', [
     { key: 'on', label: 'Keep Final Cut up to date', type: 'check', help: 'Ticked: each recording is sent to Final Cut once it is filed and inspected, as a clip of the show\'s event, with keywords for its session and type and markers where something was found. Only what is new goes each time. A recording that changes after it was sent (filed again, or something new found) is listed here and sent only when asked: Final Cut asks before it takes in a clip it already has.' },
     { key: 'library', label: 'Library', placeholder: '/Users/me/Movies/Show.fcpbundle', help: 'The Final Cut library to keep up to date, on this computer. If there is none there, Final Cut makes one. Empty: Final Cut asks which library each time.' },
-    { key: 'timelines', label: 'Send each session\'s timeline', type: 'check', help: 'Each time an editor\'s folder is made, its timeline goes to Final Cut as a project of its own: “v1”, then “v2” when it is made again. Final Cut cannot change a project from outside, so one an editor has worked on is never touched.' },
+    { key: 'timelines', label: 'Send each session\'s timeline', type: 'check', help: 'Each time an editor\'s folder is made, its timeline goes to Final Cut as a project of its own: “v1”, then “v2” when it is made again. Final Cut cannot change a project from outside, so one an editor has worked on is never touched. Folders made before this was ticked send their timelines when it is.' },
     { key: 'send', label: 'Open the updates in Final Cut', type: 'check', help: 'Not ticked, or on a computer without Final Cut: the updates are only written, to be opened there by hand (File > Import > XML), in the order they were made.' },
     { key: 'folder', label: 'Keep the updates in', help: 'Inside the show folder. Every update is a file of its own, kept.' }],
-  fc, (v) => save('finalcut', { ...fc, ...v, on: !!v.on, timelines: !!v.timelines, send: !!v.send }));
+  fc, async (v) => {
+    const got = await save('finalcut', { ...fc, ...v, on: !!v.on, timelines: !!v.timelines, send: !!v.send }), f = got.finalcut || {};
+    if (f.sent) toast(`${f.sent} timeline${f.sent === 1 ? '' : 's'} of editors' folders already made sent to Final Cut`);
+    if (f.waiting) toast(`${f.waiting} folder${f.waiting === 1 ? ' was' : 's were'} made before Wyvern kept their timelines: make ${f.waiting === 1 ? 'it' : 'them'} again to send ${f.waiting === 1 ? 'its timeline' : 'their timelines'}`);
+  });
   const fcWords = (o) => {
     const d = o.detail || {};
     const what = o.session_id ? (d.project || o.label) : ([(d.new || []).length ? `${d.new.length} new` : null, (d.changed || []).length ? `${d.changed.length} changed` : null].filter(Boolean).join(', ') || (d.forgotten ? 'everything to be sent again' : 'recordings'));

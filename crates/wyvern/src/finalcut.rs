@@ -226,6 +226,50 @@ pub fn queue_timeline(c: &Connection, data_dir: &Path, show: &Value, session_id:
     Ok(())
 }
 
+/// Where a hand-off folder's timeline is kept, by its row of `outputs`.
+fn kept_at(data_dir: &Path, handoff: i64) -> PathBuf {
+    data_dir.join("handoff").join(format!("{handoff}.timeline.json"))
+}
+
+/// Keep the timeline a hand-off folder was made with, whole: if the show does not send to
+/// Final Cut now and is turned to later, it is sent from this.
+pub fn keep_timeline(data_dir: &Path, handoff: i64, tl: &Timeline) -> Result<()> {
+    let file = kept_at(data_dir, handoff);
+    std::fs::create_dir_all(file.parent().unwrap_or(data_dir))?;
+    std::fs::write(&file, serde_json::to_vec(&tl.kept())?)?;
+    Ok(())
+}
+
+/// The timelines of hand-off folders made while the show did not send them to Final Cut,
+/// sent now that it does. A session Final Cut has had a timeline for, or was sent one that
+/// failed, is left: that is for the folder to be made again, or a send by hand. Those made
+/// before Wyvern kept their timelines are counted in `waiting` and not sent.
+pub fn catch_up(c: &Connection, data_dir: &Path, show: &Value) -> Result<Value> {
+    let opt = finish::section(show, "finalcut");
+    if !on(show) || opt["timelines"] == json!(false) {
+        return Ok(json!({"sent": 0, "waiting": 0}));
+    }
+    let made = db::q(c, "SELECT o.id, o.session_id FROM outputs o WHERE o.show_id=? AND o.kind='handoff' AND o.status='done' AND o.session_id IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM outputs f WHERE f.kind='finalcut' AND f.session_id=o.session_id AND f.label LIKE 'timeline %') ORDER BY o.id DESC", &[show["id"].clone()])?;
+    let (mut sent, mut waiting) = (0, 0);
+    let mut seen = std::collections::HashSet::new();
+    for o in made {
+        let sid = i(&o, "session_id").unwrap_or(0);
+        if !seen.insert(sid) {
+            continue;
+        }
+        let tl = std::fs::read(kept_at(data_dir, i(&o, "id").unwrap_or(0))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| Timeline::from_kept(&v));
+        match tl {
+            Some(tl) => {
+                queue_timeline(c, data_dir, show, sid, &tl)?;
+                sent += 1;
+            }
+            None => waiting += 1,
+        }
+    }
+    Ok(json!({"sent": sent, "waiting": waiting}))
+}
+
 /// Has Final Cut been sent a session's timeline (or is one on its way)?
 pub fn has_timeline(c: &Connection, session_id: i64) -> Result<bool> {
     Ok(db::one(c, "SELECT id FROM outputs WHERE kind='finalcut' AND session_id=? AND label LIKE 'timeline %' AND status<>'failed'", &[json!(session_id)])?.is_some())
@@ -274,6 +318,41 @@ mod tests {
     /// As the job does when Final Cut has taken an update in.
     fn took(c: &Connection, up: &Update) {
         finish::put_output(c, 1, None, None, "finalcut", &next(c, 1, "recordings").unwrap(), None, "done", None, json!({"state": Value::Object(up.state.clone())})).unwrap();
+    }
+
+    /// Final Cut turned on after editors' folders were made: their timelines go then, once each, exactly as made.
+    #[test]
+    fn folders_made_before_final_cut_was_on_send_their_timelines() {
+        let dir = std::env::temp_dir().join(format!("wyvern-finalcut-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = db::open(&dir.join("t.db")).unwrap();
+        c.execute("INSERT INTO shows (id, name, folder_name, finish) VALUES (1, 'Harbour Summit', 's', ?)", [json!({"finalcut": {"on": false}}).to_string()]).unwrap();
+        c.execute("INSERT INTO spaces (id, show_id, name, code) VALUES (1, 1, 'Main Stage', 'MS')", []).unwrap();
+        for sid in [1, 2] {
+            c.execute("INSERT INTO sessions (id, show_id, space_id, title, date, start_time, end_time, speakers) VALUES (?, 1, 1, 'Talk', '2026-12-12', '09:00', '10:00', '')", [sid]).unwrap();
+        }
+        let tl = crate::timeline::tests::sample();
+        // the whole of it comes back as it went
+        let back = Timeline::from_kept(&tl.kept()).unwrap();
+        assert_eq!(back.fcpxml("Harbour Summit"), tl.fcpxml("Harbour Summit"));
+        assert_eq!(back.to_json(), tl.to_json());
+        // two folders made while Final Cut was off: one kept its timeline, the other was made before Wyvern kept them
+        let kept = finish::put_output(&c, 1, None, Some(1), "handoff", "", Some(dir.join("folder 1").to_string_lossy().to_string()), "done", None, json!({})).unwrap();
+        keep_timeline(&dir, kept, &tl).unwrap();
+        finish::put_output(&c, 1, None, Some(2), "handoff", "", Some(dir.join("folder 2").to_string_lossy().to_string()), "done", None, json!({})).unwrap();
+        let show = |c: &Connection| db::must(c, "SELECT * FROM shows WHERE id=1", &[], "show").unwrap();
+        assert_eq!(catch_up(&c, &dir, &show(&c)).unwrap(), json!({"sent": 0, "waiting": 0}));
+        finish::save(&c, 1, &json!({"finalcut": {"on": true}})).unwrap();
+        assert_eq!(catch_up(&c, &dir, &show(&c)).unwrap(), json!({"sent": 1, "waiting": 1}));
+        let sent = db::q(&c, "SELECT session_id, label, path FROM outputs WHERE kind='finalcut'", &[]).unwrap();
+        assert_eq!((sent.len(), sent[0]["session_id"].as_i64(), s(&sent[0], "label")), (1, Some(1), "timeline v1".to_string()));
+        let project = format!("{} v1", tl.name);
+        assert_eq!(std::fs::read_to_string(s(&sent[0], "path")).unwrap(), tl.fcpxml_with("Harbour Summit", Some(&project), &[], &options(&json!({"on": true}))));
+        assert_eq!(db::q(&c, "SELECT id FROM jobs WHERE kind='finalcut' AND ref_id IS NOT NULL", &[]).unwrap().len(), 1);
+        // saved again, or sent by hand: nothing is sent twice
+        assert_eq!(catch_up(&c, &dir, &show(&c)).unwrap(), json!({"sent": 0, "waiting": 1}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

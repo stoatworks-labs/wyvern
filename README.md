@@ -650,7 +650,10 @@ what is made goes beside them, in the show folder.
      the end is said.
    - **Nothing of yours is closed or lost.** Switching project library closes the open
      project, and so does opening another: unless *May close the project that is open*
-     is ticked, Wyvern stops and says so with nothing changed. Before a timeline is
+     is ticked, Wyvern stops and says so with nothing changed. The *Untitled Project*
+     Resolve opens when it starts is never saved by Wyvern (saving it brings up a dialog
+     that waits for somebody at Resolve): empty, it is let go without asking; with work
+     in it, Wyvern stops and says to save it under a name first. Before a timeline is
      replaced the project is written to a `.drp` in the data folder
      (`resolve/backups`).
    - **Files are not made again under their names.** Resolve goes on reading the copy of
@@ -672,7 +675,9 @@ what is made goes beside them, in the show folder.
    - **Timelines**, each time an editor's folder is made: the session's timeline as a
      project of its own, `<session> v1`, then `v2` when the folder is made again and the
      timeline has changed, beside the one before. A project an editor has worked on is
-     never touched.
+     never touched. Folders made while Final Cut was not ticked send their timelines
+     when it is (Wyvern keeps each folder's timeline in its data folder, `handoff/`);
+     a folder made before Wyvern did that is made again to send its timeline.
    - **Changes are held back.** Final Cut asks before it takes in a clip it already has:
      *Replace* puts in the clip as it now is and loses what anyone added to that clip in
      the event (its own markers, keywords, ratings); *Keep Both* adds it again. So a

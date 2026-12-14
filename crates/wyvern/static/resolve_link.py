@@ -34,7 +34,10 @@ What a real Resolve does that its documentation does not say, and this allows fo
     nothing, a project file half written): so the library is asked for before and
     after each step, and the first step found to have run without one stops the rest;
   - a script that is killed leaves its timeline half built, so a timeline carries a
-    marker saying whether Wyvern finished it.
+    marker saying whether Wyvern finished it;
+  - saving the "Untitled Project" Resolve opens when it starts brings up its "Save
+    Current Project" dialog, and the script waits on it until somebody answers: that
+    project is never saved by Wyvern, and is let go unsaved only when it is empty.
 """
 import json
 import os
@@ -127,15 +130,52 @@ def status(resolve):
     }
 
 
+# the project Resolve opens when it starts, never saved: saving it brings up Resolve's
+# "Save Current Project" dialog, which waits for somebody at Resolve. Saved, it takes
+# another name ("Untitled Project 1" is somebody's saved project, and is saved as any).
+UNTITLED = "Untitled Project"
+
+
+def unsaved(project):
+    return (quiet(project.GetName, default="") or "") == UNTITLED
+
+
+def empty(project):
+    """No timelines and nothing in the media pool: closing it loses nothing."""
+    if quiet(project.GetTimelineCount, default=1):
+        return False
+    pool = quiet(project.GetMediaPool)
+    root = quiet(pool.GetRootFolder) if pool else None
+    if root is None:
+        return False
+    return not (quiet(root.GetClipList, default=[1]) or quiet(root.GetSubFolderList, default=[1]))
+
+
 def may_close(pm, req, why):
     """Resolve has one project open at a time. Opening another closes the one that is
-    open, which may be somebody's live job: only when the request says it may."""
+    open, which may be somebody's live job: only when the request says it may. Resolve's
+    own untitled project, with nothing in it, is nobody's job: it is closed unsaved."""
     cur = pm.GetCurrentProject()
-    if not cur or req.get("take_over"):
+    if not cur:
+        return
+    if unsaved(cur):
+        if empty(cur):
+            return
+        raise Fail("Resolve has '%s' open, never saved, with work in it, and %s would close it. Nothing was changed. Save it "
+                   "under a name in Resolve (or close it there), and send this again." % (cur.GetName(), why))
+    if req.get("take_over"):
         return
     raise Fail("Resolve has the project '%s' open, and %s would close it. Nothing was changed. Open the project for this show in "
                "Resolve yourself, or let Wyvern change what Resolve has open (Hand-off, DaVinci Resolve, \"May close the "
                "project that is open\")." % (cur.GetName(), why))
+
+
+def put_away(pm):
+    """Save the open project before Resolve closes it, unless it is the untitled one
+    may_close let go: that would wait on Resolve's save dialog."""
+    cur = pm.GetCurrentProject()
+    if cur and not unsaved(cur):
+        pm.SaveProject()
 
 
 def open_library(pm, req, notes):
@@ -161,8 +201,7 @@ def open_library(pm, req, notes):
                    % (lib_words(want), "; ".join(lib_words(d) for d in known) or "none"))
     # switching closes the open project: only if that is allowed, and it is saved first
     may_close(pm, req, "switching to the %s" % lib_words(want))
-    if pm.GetCurrentProject():
-        pm.SaveProject()
+    put_away(pm)
     if not pm.SetCurrentDatabase(match[0]):
         raise Fail("Resolve would not switch to the %s." % lib_words(want))
     notes.append("Switched Resolve from the %s to the %s." % (lib_words(cur), lib_words(want)))
@@ -194,8 +233,7 @@ def open_project(resolve, pm, req, notes):
         if cur and cur.GetName() == name:
             return cur, "open"
         may_close(pm, req, "opening the Blackmagic Cloud project '%s'" % name)
-        if cur:
-            pm.SaveProject()
+        put_away(pm)
         p = pm.LoadCloudProject(settings)
         if p:
             return p, "loaded"
@@ -214,8 +252,7 @@ def open_project(resolve, pm, req, notes):
     if cur and cur.GetName() == name and name in here:
         return cur, "open"
     may_close(pm, req, "opening '%s'" % name)
-    if cur:
-        pm.SaveProject()
+    put_away(pm)
     if name in here:
         p = pm.LoadProject(name)
         if not p:

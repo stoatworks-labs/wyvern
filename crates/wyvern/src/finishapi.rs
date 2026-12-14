@@ -282,7 +282,12 @@ async fn settings(State(c): S, Path(id): Path<i64>) -> R {
 }
 
 async fn save(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {
-    Ok(Json(json!({"settings": finish::save(&c.db(), id, &body)?})))
+    let conn = c.db();
+    let settings = finish::save(&conn, id, &body)?;
+    // turned to Final Cut after hand-off folders were made: their timelines go now
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let finalcut = crate::finalcut::catch_up(&conn, &c.data_dir, &show)?;
+    Ok(Json(json!({"settings": settings, "finalcut": finalcut})))
 }
 
 /// The boxes of a piece of foreground art, for the page to offer: nothing is saved.
@@ -624,7 +629,9 @@ async fn finalcut_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value
         crate::finalcut::forget(&conn, id)?;
     }
     let job = crate::finalcut::queue_now(&conn, id, body["changes"] == json!(true))?;
-    Ok(Json(json!({"queued": 1, "job": job})))
+    let show = db::must(&conn, "SELECT * FROM shows WHERE id=?", &[json!(id)], "show")?;
+    let timelines = crate::finalcut::catch_up(&conn, &c.data_dir, &show)?;
+    Ok(Json(json!({"queued": 1, "job": job, "timelines": timelines})))
 }
 
 async fn resolve_queue(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) -> R {

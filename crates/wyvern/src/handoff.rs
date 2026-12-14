@@ -698,6 +698,10 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         if !superseded.is_empty() {
             extra.push(format!("Made again, and not the same as before; the ones before are kept beside them: {}.", superseded.join("; ")));
         }
+        // the whole timeline, kept by Wyvern: sent to Final Cut if that is turned on later
+        if let Err(e) = crate::finalcut::keep_timeline(&ctx.data_dir, out_id, &tl) {
+            eprintln!("handoff: the timeline for {} could not be kept for Final Cut: {e}", tl.name);
+        }
         let detail = json!({"files": files, "notes": extra, "timeline": format!("{}.timeline.json", tl.name), "tracks": tl.tracks.iter().map(|t| json!({"name": t.name, "clips": t.clips.len()})).collect::<Vec<_>>(),
                             "patches": tl.tracks.iter().find(|t| t.name == "Slide patches").map(|t| t.clips.len()).unwrap_or(0), "markers": tl.markers.len(), "made_from": made});
         Ok((dir, detail))

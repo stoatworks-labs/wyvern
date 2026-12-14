@@ -25,6 +25,8 @@ State file:
    "library_lost": false,              # true: it has gone already
    "projects": {"<library key>": {"<folder path>": {"<name>": project}}},
    "open": [library key, folder path, name] or null, "calls": [...]}
+  A project with "untitled": true is Resolve's own never-saved one: saving it would bring
+  up Resolve's save dialog and wait, so here it is noted ("save_dialog") and refused.
 """
 import json
 import locale
@@ -523,6 +525,10 @@ class ProjectManager:
     def SaveProject(self):
         st = load()
         if not st.get("open") or lost(st):
+            return False
+        if Project(st["open"])._data(st).get("untitled"):
+            st["save_dialog"] = True
+            save(st)
             return False
         Project(st["open"])._data(st)["saved"] += 1
         Project(st["open"])._data(st).pop("unlisted", None)

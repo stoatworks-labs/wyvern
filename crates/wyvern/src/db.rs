@@ -11,7 +11,7 @@ use std::path::Path;
 const JSON_COLS: &[&str] = &[
     "dates", "checks", "steps", "type_ids", "probe", "inspect_summary", "detail", "deck_checks",
     "deck_options", "meta", "copies", "colour", "finish", "sync", "bounds", "layers", "options",
-    "fixed", "ruled", "conditions", "actions", "was",
+    "fixed", "ruled", "conditions", "actions", "was", "ticks", "reading",
 ];
 
 pub struct Table {
@@ -118,6 +118,12 @@ pub const TABLES: &[Table] = &[
         cols: &["label", "note"],
         by_show: true,
         order: "id DESC",
+    },
+    Table {
+        name: "recorders",
+        cols: &["show_id", "name", "kind", "address", "space_id", "type_id", "name_template", "clock_error", "card_format", "notes", "sort_order"],
+        by_show: true,
+        order: "sort_order, id",
     },
     Table {
         name: "graphics",
@@ -427,6 +433,23 @@ CREATE TABLE sound_chains (
   is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')));
 "#;
 
+/// Version 17: the machines that record at a show, and what each needs. An offload keeps
+/// whose card it was: the recorder's name, its room, and the seconds its times are moved
+/// by, as they were when the card was read.
+const SCHEMA_17: &str = r#"
+CREATE TABLE recorders (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  uid TEXT NOT NULL DEFAULT (lower(hex(randomblob(8)))), name TEXT NOT NULL, kind TEXT NOT NULL,
+  address TEXT NOT NULL DEFAULT '', space_id INTEGER REFERENCES spaces(id) ON DELETE SET NULL,
+  type_id INTEGER REFERENCES recording_types(id) ON DELETE SET NULL, name_template TEXT DEFAULT '',
+  clock_error INTEGER NOT NULL DEFAULT 0, card_format TEXT NOT NULL DEFAULT '', remote_id INTEGER, ticks TEXT, reading TEXT, notes TEXT DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX recorders_show ON recorders(show_id);
+ALTER TABLE offloads ADD COLUMN recorder TEXT NOT NULL DEFAULT '';
+ALTER TABLE offloads ADD COLUMN recorder_space_id INTEGER;
+ALTER TABLE offloads ADD COLUMN shift INTEGER NOT NULL DEFAULT 0;
+"#;
+
 const SCHEMA_13: &str = r#"
 ALTER TABLE spaces ADD COLUMN camera_mask TEXT DEFAULT '';
 ALTER TABLE jobs ADD COLUMN said_at TEXT;
@@ -507,6 +530,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     if v < 16 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_16} PRAGMA user_version=16; COMMIT;"))?;
         crate::chains::seed(&c)?;
+    }
+    if v < 17 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_17} PRAGMA user_version=17; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

@@ -46,7 +46,7 @@ use tokio::io::AsyncWriteExt;
 
 /// The schedule a station keeps a copy of, in the order it is brought down (each refers
 /// only to those before it).
-const MIRRORED: &[&str] = &["spaces", "recording_types", "sessions", "ingest_rules"];
+const MIRRORED: &[&str] = &["spaces", "recording_types", "sessions", "ingest_rules", "recorders"];
 
 /// Columns of the server's rows that name things only the server has.
 const NOT_MIRRORED: &[&str] = &["delivery_location_id", "delivery_path"];
@@ -201,6 +201,7 @@ async fn server_receive(State(c): S, P(show_id): P<i64>, Query(q): Query<HashMap
         algo,
         hash: hash.clone(),
         fixed: serde_json::from_str(&arg(&q, "fixed")).unwrap_or(Value::Null),
+        recorder: serde_json::from_str(&arg(&q, "recorder")).unwrap_or(Value::Null),
         path,
     };
     let c2 = c.clone();
@@ -220,19 +221,27 @@ struct Arrived {
     algo: String,
     hash: String,
     fixed: Value,
+    recorder: Value,
     path: PathBuf,
 }
 
 /// The card a station read, as an offload of the show here: one for each station and card.
-fn offload_of(c: &rusqlite::Connection, show_id: i64, station: &str, card: &str, label: &str) -> Result<i64> {
+/// `of`: the recorder it was, where the station knew: its name, room and clock.
+fn offload_of(c: &rusqlite::Connection, show_id: i64, station: &str, card: &str, label: &str, of: &Value) -> Result<i64> {
+    let (who, shift) = (s(of, "name"), i(of, "shift").unwrap_or(0));
+    let room = match i(of, "space_id") {
+        Some(id) => db::one(c, "SELECT id FROM spaces WHERE id=? AND show_id=?", &[json!(id), json!(show_id)])?.and_then(|r| i(&r, "id")),
+        None => None,
+    };
     let source = format!("{station}: {card}");
-    if let Some(r) = db::one(c, "SELECT id FROM offloads WHERE show_id=? AND station=? AND source_path=? AND label=?", &[json!(show_id), json!(station), json!(source), json!(label)])? {
+    if let Some(r) = db::one(c, "SELECT id FROM offloads WHERE show_id=? AND station=? AND source_path=? AND label=? AND recorder=? AND recorder_space_id IS ? AND shift=?",
+                           &[json!(show_id), json!(station), json!(source), json!(label), json!(who), json!(room), json!(shift)])? {
         return Ok(i(&r, "id").unwrap_or(0));
     }
     db::insert(
         c,
-        "INSERT INTO offloads (show_id, source_path, label, status, station, note, created_at) VALUES (?,?,?,'scanned',?,?,?)",
-        &[json!(show_id), json!(source), json!(label), json!(station), json!(format!("read at the station {station}")), json!(db::now())],
+        "INSERT INTO offloads (show_id, source_path, label, status, station, note, created_at, recorder, recorder_space_id, shift) VALUES (?,?,?,'scanned',?,?,?,?,?,?)",
+        &[json!(show_id), json!(source), json!(label), json!(station), json!(format!("read at the station {station}")), json!(db::now()), json!(who), json!(room), json!(shift)],
     )
 }
 
@@ -249,7 +258,7 @@ fn file_it(c: &Ctx, a: Arrived) -> Result<i64> {
         let _ = a.path.parent().map(std::fs::remove_dir);
         return Ok(id);
     }
-    let off = offload_of(&conn, a.show_id, &a.station, &a.card, &a.label)?;
+    let off = offload_of(&conn, a.show_id, &a.station, &a.card, &a.label, &a.recorder)?;
     let dup = jobs::duplicate_of(&conn, a.show_id, &a.name, a.size as u64, a.mtime)?;
     let source = format!("{}: {}", a.station, Path::new(&a.card).join(&a.rel).to_string_lossy());
     let id = jobs::record(&conn, a.show_id, off, &source, &a.rel, &a.name, a.size as u64, a.mtime, &seen, dup)?;
@@ -470,7 +479,7 @@ fn remote_of(c: &rusqlite::Connection, show: &Value) -> Result<(i64, i64)> {
 pub fn send(ctx: &Ctx, job: &Job) -> Result<()> {
     let asset_id = job.asset_id.ok_or_else(|| anyhow!("no recording"))?;
     let n = job.ref_id.ok_or_else(|| anyhow!("no step"))? as usize;
-    let (asset, loc, server, remote_show, offload, copies, fixed) = {
+    let (asset, loc, server, remote_show, offload, copies, fixed, recorder) = {
         let c = ctx.db();
         let a = db::must(&c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
         let show = db::must(&c, "SELECT * FROM shows WHERE id=?", &[a["show_id"].clone()], "show")?;
@@ -496,7 +505,12 @@ pub fn send(ctx: &Ctx, job: &Job) -> Result<()> {
                 fixed.insert(k, json!(r));
             }
         }
-        (a, loc, server, rid, off, copies, fixed)
+        let room = match i(&off, "recorder_space_id") {
+            Some(id) => db::one(&c, "SELECT remote_id FROM spaces WHERE id=?", &[json!(id)])?.and_then(|r| i(&r, "remote_id")),
+            None => None,
+        };
+        let recorder = json!({"name": s(&off, "recorder"), "space_id": room, "shift": i(&off, "shift").unwrap_or(0)});
+        (a, loc, server, rid, off, copies, fixed, recorder)
     };
     let (card, algo) = (s(&asset, "hash"), s(&asset, "hash_algo"));
     if card.is_empty() {
@@ -521,6 +535,7 @@ pub fn send(ctx: &Ctx, job: &Job) -> Result<()> {
         ("algo", algo.clone()),
         ("hash", card.clone()),
         ("fixed", Value::Object(fixed).to_string()),
+        ("recorder", recorder.to_string()),
     ]);
     let label = format!("{} → {}", s(&asset, "file_name"), s(&loc, "name"));
     jobs::progress(ctx, job.id, 0.0, &label);
@@ -664,6 +679,16 @@ fn mirror(c: &rusqlite::Connection, show: &Value, theirs: &Value) -> Result<Valu
                 if *t == "sessions" {
                     body.insert("space_id".into(), json!(row.get("space_id").and_then(|v| local("spaces", v))));
                 }
+                if *t == "recorders" {
+                    for (k, what) in [("space_id", "spaces"), ("type_id", "recording_types")] {
+                        body.insert(k.into(), json!(row.get(k).and_then(|v| local(what, v))));
+                    }
+                    // a clock measured here is not undone by what the server has of it
+                    let measured = here.get(&remote).map(|id| db::one(c, "SELECT ticks FROM recorders WHERE id=?", &[json!(id)])).transpose()?.flatten();
+                    if measured.is_some_and(|r| r["ticks"]["clock"].is_object()) {
+                        body.remove("clock_error");
+                    }
+                }
                 if *t == "ingest_rules" {
                     let mut actions = match row.get("actions") {
                         Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(json!({})),
@@ -689,6 +714,10 @@ fn mirror(c: &rusqlite::Connection, show: &Value, theirs: &Value) -> Result<Valu
                         id
                     }
                 };
+                if *t == "recorders" {
+                    // the same mark is known to both
+                    db::exec(c, "UPDATE recorders SET uid=COALESCE(?, uid) WHERE id=?", &[row["uid"].clone(), json!(id)])?;
+                }
                 ids.entry(t).or_default().insert(remote, id);
                 seen.push(remote);
             }
@@ -887,6 +916,7 @@ mod tests {
                 "recording_types": [{"id": 2, "show_id": 9, "code": "PGM", "name": "Programme", "folder_template": "{space}", "name_template": "{original}"}],
                 "sessions": sessions,
                 "ingest_rules": [{"id": 5, "show_id": 9, "name": "room B cards", "conditions": [], "actions": {"space_id": 8, "type_id": 2}}],
+                "recorders": [{"id": 6, "show_id": 9, "uid": "abc", "name": "Tascam", "kind": "tascam", "space_id": 8, "clock_error": 40}],
             })
         };
         let got = mirror(&c, &show, &theirs(json!([{"id": 11, "show_id": 9, "space_id": 7, "title": "Opening", "date": "2026-12-14"}, {"id": 12, "show_id": 9, "space_id": 8, "title": "Close", "date": "2026-12-14"}]))).unwrap();
@@ -895,6 +925,8 @@ mod tests {
         let (a, b, pgm) = (local("spaces", 7), local("spaces", 8), local("recording_types", 2));
         assert!(a != 7 && b != 8);
         assert_eq!(i(&db::must(&c, "SELECT space_id FROM sessions WHERE remote_id=11", &[], "s").unwrap(), "space_id"), Some(a));
+        let tascam = db::must(&c, "SELECT * FROM recorders WHERE remote_id=6", &[], "r").unwrap();
+        assert_eq!((s(&tascam, "uid"), i(&tascam, "space_id"), i(&tascam, "clock_error")), ("abc".into(), Some(local("spaces", 8)), Some(40)));
         let rule = db::must(&c, "SELECT actions FROM ingest_rules WHERE remote_id=5", &[], "r").unwrap();
         assert_eq!((i(&rule["actions"], "space_id"), i(&rule["actions"], "type_id")), (Some(b), Some(pgm)));
         assert_eq!(db::must(&c, "SELECT delivery_location_id FROM spaces WHERE remote_id=7", &[], "s").unwrap()["delivery_location_id"], Value::Null);

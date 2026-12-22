@@ -512,26 +512,31 @@ async function storagePage(show) {
 PAGES.storage = async () => storagePage(S.show);
 
 // ------------------------------------------------------------------ offload
-const off = { path: '', label: '', space_id: null, type_id: null, auto_copy: true };
+const off = { path: '', label: '', space_id: null, type_id: null, auto_copy: true, recorder: '' };
 PAGES.offload = async () => {
   const id = S.show.id;
-  const [offloads, assets, st] = await Promise.all([get('/api/t/offloads?show_id=' + id), get(`/api/shows/${id}/assets`), get(`/api/shows/${id}/storage`)]);
+  const [offloads, assets, st, recs, card] = await Promise.all([get('/api/t/offloads?show_id=' + id), get(`/api/shows/${id}/assets`), get(`/api/shows/${id}/storage`), get('/api/t/recorders?show_id=' + id),
+    off.path ? get(`/api/shows/${id}/card?path=` + encodeURIComponent(off.path)).catch(() => ({})) : {}]);
+  const marked = card.other_show != null ? `Its mark is from another show (${card.other_show || 'not named'}): it is not used.` : card.name ? `Marked as ${card.name}'s.` : off.path ? 'It has no mark.' : 'A card that Wyvern marked says whose it is.';
+  const rec = h('select', { onchange: () => (off.recorder = rec.value) }, [['', card.name && card.other_show == null ? `${card.name} (as marked)` : 'As its mark says'], ...recs.map((r) => [r.id, r.name]), [0, 'None of them']].map(([v, l]) => h('option', { value: v }, l)));
+  rec.value = off.recorder;
   const path = h('input', { class: 'grow mono', value: off.path, placeholder: '/Volumes/CARD_A', oninput: () => (off.path = path.value) });
-  const label = h('input', { value: off.label, placeholder: 'e.g. Room A PGM recorder, card 2', oninput: () => (off.label = label.value), style: 'width:100%' });
+  const label = h('input', { value: off.label, placeholder: 'Left empty: the recorder\'s name, or the card\'s', oninput: () => (off.label = label.value), style: 'width:100%' });
   const mk = (key, opts) => { const s = fieldInput({ type: 'select', options: opts }, off[key]); s.onchange = () => (off[key] = s.value === '' ? null : Number(s.value)); return s; };
   const auto = h('input', { type: 'checkbox', checked: off.auto_copy, onchange: () => (off.auto_copy = auto.checked) });
   const start = guard(async () => {
     if (!off.path) return toast('Choose the card or folder to offload.', true);
-    await api('POST', `/api/shows/${id}/offloads`, { source_path: off.path, label: off.label, space_id: off.space_id, type_id: off.type_id, auto_copy: off.auto_copy });
-    off.path = ''; off.label = ''; toast('Reading the source…'); render();
+    const r = await api('POST', `/api/shows/${id}/offloads`, { source_path: off.path, label: off.label, space_id: off.space_id, type_id: off.type_id, auto_copy: off.auto_copy, recorder_id: off.recorder === '' ? null : Number(off.recorder) });
+    off.path = ''; off.label = ''; off.recorder = ''; toast(r.recorder ? `Reading the card of ${r.recorder}…` : 'Reading the source…'); render();
   });
   return [
     head('Offload', 'Bring footage and audio in from recording media. Wyvern reads every file\'s metadata, works out where it belongs, copies it through the storage cascade and verifies it. Nothing on the source is changed or deleted.'),
     st.warnings.map((w) => h('div', { class: 'note' }, w, ' ', h('a', { href: `#/s/${id}/storage` }, 'Storage'))),
     h('div', { class: 'card' },
-      h('div', { class: 'row', style: 'margin-bottom:10px' }, S.meta.volumes.map((v) => h('button', { class: 'small', onclick: () => { off.path = v.path; if (!off.label) off.label = v.name; render(); } }, '⏏ ' + v.name))),
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, S.meta.volumes.map((v) => h('button', { class: 'small', onclick: () => { off.path = v.path; off.recorder = ''; render(); } }, '⏏ ' + v.name))),
       h('div', { class: 'form' },
         h('label', {}, 'Source'), h('div', { class: 'row' }, path, h('button', { onclick: () => pickFolder(off.path || '/Volumes', (p) => { off.path = p; render(); }) }, 'Browse…')),
+        h('label', {}, 'Recorder'), h('div', { class: 'row' }, rec, h('span', { class: 'dimtext' }, marked)), h('div', { class: 'help' }, 'Gives the space, and puts right the times if its clock was out.'),
         h('label', {}, 'Label'), label, h('div', { class: 'help' }, 'Names the card or recorder. Also used to recognise the space and type, and as {source} in folder templates.'),
         h('label', {}, 'If the path does not say'), h('div', { class: 'row' }, 'space', mk('space_id', optSpaces('work it out')), 'type', mk('type_id', optTypes('work it out'))),
         h('label', {}, 'Copy straight away'), h('div', { class: 'row' }, auto, h('span', { class: 'dimtext' }, 'Untick to scan and sort only, and review before anything is copied.'))),
@@ -544,7 +549,7 @@ PAGES.offload = async () => {
         const safe = n((a) => a.safe), waiting = n((a) => a.status === 'scanned'), failed = n((a) => a.status === 'failed'), uns = n((a) => a.sort_status === 'unsorted');
         const dups = mine.filter((a) => a.status === 'duplicate').length;
         return h('tr', {},
-          h('td', {}, h('b', {}, o.label), h('div', { class: 'sub mono' }, o.source_path), h('div', { class: 'sub' }, o.created_at.replace('T', ' '))),
+          h('td', {}, h('b', {}, o.label), o.recorder && o.recorder !== o.label ? h('div', { class: 'sub' }, 'from ' + o.recorder) : null, h('div', { class: 'sub mono' }, o.source_path), h('div', { class: 'sub' }, o.created_at.replace('T', ' '))),
           h('td', {}, o.status === 'scanning' ? badge('reading…', 'info') : o.status === 'error' ? badge(o.note || 'error', 'bad') : live.length ? `${live.length} · ${bytes(live.reduce((t, a) => t + a.size, 0))}` : 'nothing new', dups ? h('div', { class: 'sub' }, dups + ' already brought in') : null, o.status !== 'error' && o.note ? h('div', { class: 'sub' }, o.note) : null),
           h('td', {}, uns ? badge(uns + ' unsorted', 'warn') : live.length ? badge('all sorted', 'good') : ''),
           h('td', {}, live.length && safe === live.length ? badge('all safe: source can be wiped', 'good') : [safe ? badge(safe + ' safe', 'good') : null, ' ', waiting ? badge(waiting + ' waiting') : null, ' ', failed ? badge(failed + ' failed', 'bad') : null]),

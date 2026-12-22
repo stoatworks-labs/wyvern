@@ -8,7 +8,9 @@ system tray. Two strands of work sit on one shared core:
 - **Shared core** — shows, dates and venue, spaces (theatres / stages / zones), sessions
   with times, speakers, summaries and production requirements, CSV schedule import with
   column mapping, and storage: locations, standards and cascades.
-- **Recording** — offload from recording media, metadata analysis, automatic sorting with
+- **Recording** — recorder setup (HyperDecks and ATEMs named and checked over the
+  network, a list of what to do for everything else, cards formatted and marked with
+  whose they are), offload from recording media, metadata analysis, automatic sorting with
   manual override, inspection for capture faults, colour investigation, a per-type
   storage scheme inside the show folder, and transcode presets that can transform
   colour through ACES, apply a LUT, and convert between RGB and YUV.
@@ -269,6 +271,63 @@ waiting or running; the cache is looked at again as each piece of it ends. Kept
 recordings are looked at again every five minutes. A cleared copy can be brought back
 (*Bring back*, on the recording) from any proved copy, the NAS or the cloud, and is
 proved against the card's hash again.
+
+## Recorders: setting them up, and their cards
+
+*Recording → Recorders* lists every machine that records at the show: its space, what
+it should name its recordings, and what is left to do before it is ready.
+
+- **HyperDecks and ATEMs that record** are asked over the network what they are, what
+  disks they have and how long is left on them. *Set its name* sets what recordings are
+  named from then on and reads it back; it is refused while they are recording. They
+  can be started and stopped. Nothing else about them is changed.
+- **Everything else** (Tascam, Zoom, Sony, Canon, Atomos and others) has a list to tick:
+  the card, the name where the machine takes one (cut to fit: six characters on a
+  Tascam, five on a Canon), the clock, and a test recording.
+- **The clock.** Where a machine's clock cannot be set, say what it shows, and the times
+  of its recordings are moved by the difference at offload.
+- **Marks.** Wyvern can put one small file, `WYVERN.TXT`, in the root of a card, saying
+  whose it is. At offload the mark is read back: the recordings are filed to that
+  recorder's space, and their times put right. A space set by hand or by a filter still
+  wins. *Recorder* on the Offload page chooses another, or none. The mark itself is not
+  offloaded. A mark from another show is not used. Formatting a card takes its mark off.
+
+**Formatting cards** (on a Mac only, of cards in the computer Wyvern runs on): *Cards…*
+formats a card as its recorder wants it, marks it and ejects it. What each wants is in
+`cards.rs`, from its maker's own words:
+
+| Recorder | Format | What the maker says of formatting on a computer |
+| --- | --- | --- |
+| HyperDeck, ATEM | Mac OS Extended (Journaled); exFAT can be chosen | fine, and says how |
+| Tascam DR-40X | FAT16 to 2 GB, FAT32 to 32 GB, exFAT above; to 128 GB | always format in the recorder; it may refuse the card. It offers to make its own system file |
+| Zoom | FAT32 to 32 GB; above that, choose it | must be formatted again in the recorder. The format it uses is not stated |
+| Sony | FAT32 to 32 GB; exFAT above, and CFexpress Type A | format in the camera |
+| Canon | FAT32 to 32 GB; exFAT above, and CFexpress | format in the camera |
+| Atomos | exFAT | recommends the recorder |
+
+For all but Blackmagic, then, **try one card formatted here in the machine first**: a
+line for it is added to the recorder's list. If it is refused, format in the recorder
+and use *Only mark*. *Card format* in a recorder's settings overrides the table.
+
+Formatting takes everything off a card, so it is refused for a disk that is part of the
+computer, is formatted as a Mac's own disk or a Time Machine backup, has a storage
+location or Wyvern's own data on it, or is still being offloaded. Every file on the card
+is held against what Wyvern has: if any lacks the verified copies its show's standard
+asks for, the card's name has to be typed. The card is looked at again just before, and
+one that has been changed for another, or recorded to, is refused.
+
+A station has its server's recorders, so cards can be made ready there. What was ticked
+or measured at a station stays at it.
+
+### How this was checked
+
+Against stand-ins, not machines: a HyperDeck that answers as Blackmagic's protocol
+document says, and an ATEM that replays the state of a real Mini Extreme ISO G2
+(from the ATEM Gateway's tests), with the name command's length and opening bytes the
+same as atem-connection's. Formatting was run for four kinds of recorder on a disk image, and
+once through the page, then a recording an hour out was put on the card, offloaded,
+filed to the right session and the card offered as safe to format. The image test is
+`cargo test -- --ignored a_card_is_formatted`.
 
 ## Ingest stations: offloading on a laptop for a show held on a server
 
@@ -1471,6 +1530,10 @@ crates/wyvern/src
   csvimport.rs  schedule CSV: mapping and import      (shared core)
   storage.rs    cascade copies, hashing, rclone, refiling
   offshoot.rs   cache, onward copies, cloud uploads, chain of custody
+  recorders.rs  recorder setup: names, lists, clocks, and marks on cards
+  cards.rs      what format each recorder's card wants, and formatting one
+  hyperdeck.rs  HyperDecks over their Ethernet protocol
+  atem.rs       ATEMs that record, over their UDP protocol
   station.rs    ingest stations: a show on a server offloaded into from a laptop
   scheme.rs     folder / file-name templates
   jobs.rs       persistent work queue and workers
@@ -1517,7 +1580,8 @@ crates/wyvern/src
   fonts.rs      fonts on this computer, the show's font library
   deckapi.rs    HTTP API for the presentation strand
 crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
-                       corrections and reports), and resolve_link.py
+                       corrections and reports; recorders.js is recorder setup), and
+                       resolve_link.py
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 packaging
   macos/build.sh     Wyvern.app (universal) in a disk image, and the bare binary;
@@ -1604,6 +1668,10 @@ stands at 127 passing.
 
 ## Known gaps
 
+- Recorders: no real HyperDeck, ATEM, card or card reader has been tried yet, nor has any
+  recorder been given a card formatted here. A HyperDeck's or ATEM's clock is not set or
+  read. Sony, Canon, Zoom and Atomos machines are not controlled. A template with a type
+  names a recorder after one type, though an ATEM records several.
 - Ingest stations: what is set by hand on the station after a recording was sent (its
   session, its room) is not sent again; set it on the server. A station's own show
   takes the server's schedule as it is, and changes made to that schedule on the

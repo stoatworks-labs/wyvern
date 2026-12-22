@@ -43,6 +43,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/app.js", get(file("app.js", include_str!("../static/app.js"), "text/javascript; charset=utf-8")))
         .route("/finish.js", get(file("finish.js", include_str!("../static/finish.js"), "text/javascript; charset=utf-8")))
         .route("/manage.js", get(file("manage.js", include_str!("../static/manage.js"), "text/javascript; charset=utf-8")))
+        .route("/recorders.js", get(file("recorders.js", include_str!("../static/recorders.js"), "text/javascript; charset=utf-8")))
         .route("/favicon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../static/favicon.png")[..]) }))
         .route("/mark.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../static/mark.png")[..]) }))
         .route("/style.css", get(file("style.css", include_str!("../static/style.css"), "text/css; charset=utf-8")))
@@ -79,6 +80,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .merge(crate::split::routes())
         .merge(crate::offshoot::routes())
         .merge(crate::station::routes())
+        .merge(crate::recorders::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }
@@ -94,7 +96,7 @@ pub fn set_media_roots(roots: Vec<PathBuf>) {
     let _ = MEDIA_ROOTS.set(roots);
 }
 
-fn media_roots() -> Vec<PathBuf> {
+pub fn media_roots() -> Vec<PathBuf> {
     match MEDIA_ROOTS.get() {
         Some(r) if !r.is_empty() => r.clone(),
         _ => (if cfg!(target_os = "macos") { &["/Volumes"][..] } else { &["/media", "/mnt", "/run/media"][..] }).iter().map(PathBuf::from).collect(),
@@ -222,6 +224,9 @@ async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<V
         }
         body["steps"] = json!(crate::chains::check(&body)?);
     }
+    if table == "recorders" {
+        crate::recorders::valid(&conn, &body)?;
+    }
     let id = db::insert_row(&conn, t, &body)?;
     if table == "shows" {
         db::seed_show(&conn, id)?;
@@ -248,6 +253,19 @@ async fn t_update(State(c): S, Path((table, id)): Path<(String, i64)>, Json(mut 
         let copied = db::one(&conn, "SELECT 1 x FROM asset_copies c JOIN assets a ON a.id=c.asset_id WHERE a.show_id=? LIMIT 1", &[json!(id)])?;
         if s(&old, "folder_name") != s(&body, "folder_name") && copied.is_some() {
             return Err(anyhow!("recordings have already been offloaded into this show folder, so it cannot be renamed here").into());
+        }
+    }
+    if table == "recorders" {
+        let old = db::must(&conn, "SELECT * FROM recorders WHERE id=?", &[json!(id)], "recorder")?;
+        let mut new = old.clone();
+        for (k, v) in body.as_object().into_iter().flatten().filter(|(k, _)| *k != "show_id") {
+            new[k] = v.clone();
+        }
+        crate::recorders::valid(&conn, &new)?;
+        body.as_object_mut().map(|m| m.remove("show_id"));
+        if ["address", "kind"].iter().any(|k| new[*k] != old[*k]) {
+            // another machine: what the last one said is not said of it
+            db::exec(&conn, "UPDATE recorders SET reading=NULL WHERE id=?", &[json!(id)])?;
         }
     }
     db::update_row(&conn, t, id, &body)?;
@@ -424,18 +442,22 @@ async fn offload_create(State(c): S, Path(show_id): Path<i64>, Json(body): Json<
     if src.trim().is_empty() || !path.exists() {
         return Err(anyhow!("{src} is not there").into());
     }
-    let label = Some(s(&body, "label")).filter(|l| !l.trim().is_empty()).unwrap_or_else(|| {
+    let conn = c.db();
+    // whose card it is: as chosen, or as the card itself says
+    let of = crate::recorders::for_offload(&conn, show_id, &path, i(&body, "recorder_id"))?.unwrap_or(Value::Null);
+    let label = Some(s(&body, "label")).filter(|l| !l.trim().is_empty()).or(Some(s(&of, "name")).filter(|n| !n.is_empty())).unwrap_or_else(|| {
         path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "source".into())
     });
-    let conn = c.db();
+    let type_id = Some(body["type_id"].clone()).filter(|t| !t.is_null()).unwrap_or(of["type_id"].clone());
     let id = db::insert(
         &conn,
-        "INSERT INTO offloads (show_id, source_path, label, space_id, type_id, auto_copy, created_at) VALUES (?,?,?,?,?,?,?)",
-        &[json!(show_id), json!(src), json!(label), body["space_id"].clone(), body["type_id"].clone(),
-          json!(body["auto_copy"].as_bool().unwrap_or(false) as i64), json!(db::now())],
+        "INSERT INTO offloads (show_id, source_path, label, space_id, type_id, auto_copy, created_at, recorder, recorder_space_id, shift) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        &[json!(show_id), json!(src), json!(label), body["space_id"].clone(), type_id,
+          json!(body["auto_copy"].as_bool().unwrap_or(false) as i64), json!(db::now()),
+          json!(s(&of, "name")), of["space_id"].clone(), json!(i(&of, "shift").unwrap_or(0))],
     )?;
     jobs::enqueue(&conn, "scan", show_id, None, Some(id), None, &format!("scan {label}"))?;
-    Ok(Json(json!({"id": id})))
+    Ok(Json(json!({"id": id, "recorder": of["name"]})))
 }
 
 async fn offload_start(State(c): S, Path(id): Path<i64>) -> R {

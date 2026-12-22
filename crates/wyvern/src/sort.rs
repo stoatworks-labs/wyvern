@@ -18,14 +18,15 @@ fn words(v: &str) -> Vec<String> {
 }
 
 /// How strongly `needle` (a name, code or pattern) shows up in the path parts.
-/// Short needles must match a whole word; longer ones may sit inside a part.
+/// Short needles must match a whole word; longer ones may sit inside a part, but not
+/// inside a Tascam, which is not a "cam".
 fn score(needle: &str, parts: &[String]) -> usize {
     let n = norm(needle);
     if n.is_empty() {
         return 0;
     }
     for p in parts {
-        if words(p).iter().any(|w| *w == n) || (n.len() >= 3 && norm(p).contains(&n)) {
+        if words(p).iter().any(|w| *w == n) || (n.len() >= 3 && norm(p).replace("tascam", " ").contains(&n)) {
             return n.len();
         }
     }
@@ -342,15 +343,24 @@ pub fn derive(c: &Connection, asset_id: i64) -> Result<()> {
             // the filter that left it out no longer does
             db::exec(c, "UPDATE assets SET status='scanned' WHERE id=?", &[json!(asset_id)])?;
         }
-        retime(c, &a, &show, &ruled, &fixed)?;
+        let slow = offload_shift(c, &a)?;
+        retime(c, &a, &show, &ruled, &fixed, slow)?;
     }
     autosort(c, asset_id)
 }
 
+/// The seconds a recording's times are moved by for the clock of the recorder it came from.
+fn offload_shift(c: &Connection, a: &Value) -> Result<i64> {
+    Ok(match i(a, "offload_id") {
+        Some(id) => db::one(c, "SELECT shift FROM offloads WHERE id=?", &[json!(id)])?.and_then(|o| i(&o, "shift")).unwrap_or(0),
+        None => 0,
+    })
+}
+
 /// When a recording ran: as set by hand; else where its sound was found against the
 /// programme; else its own clock, by the filter's choice of clock or the show's, moved
-/// by what a filter says.
-fn retime(c: &Connection, a: &Value, show: &Value, ruled: &Value, fixed: &serde_json::Map<String, Value>) -> Result<()> {
+/// by what its recorder's clock was out and by what a filter says.
+fn retime(c: &Connection, a: &Value, show: &Value, ruled: &Value, fixed: &serde_json::Map<String, Value>, by_recorder: i64) -> Result<()> {
     let dur = db::f(a, "duration");
     let span = if let Some(start) = fixed.get("rec_start").and_then(|v| v.as_str()).and_then(probe::parse_dt) {
         let end = start + Duration::milliseconds((dur.unwrap_or(0.0) * 1000.0) as i64);
@@ -365,7 +375,7 @@ fn retime(c: &Connection, a: &Value, show: &Value, ruled: &Value, fixed: &serde_
         })
     } else if s(a, "kind") != "other" && a["probe"].is_object() {
         let source = Some(s(ruled, "time_source")).filter(|t| !t.is_empty()).unwrap_or_else(|| s(show, "time_source"));
-        Some(probe::span(&a["probe"], dur, i(a, "mtime").unwrap_or(0), &source, i(ruled, "shift").unwrap_or(0)))
+        Some(probe::span(&a["probe"], dur, i(a, "mtime").unwrap_or(0), &source, i(ruled, "shift").unwrap_or(0) + by_recorder))
     } else {
         None
     };
@@ -415,6 +425,10 @@ pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
     } else if let Some((id, rule)) = by_rule("space_id").filter(|(id, _)| spaces.iter().any(|x| i(x, "id") == Some(*id))) {
         space_id = Some(id);
         notes.push(format!("space by the filter \u{201c}{rule}\u{201d}"));
+    } else if let Some(id) = i(&offload, "recorder_space_id").filter(|id| spaces.iter().any(|x| i(x, "id") == Some(*id))) {
+        // where the recorder stood is known; a name on its card is only a guess at it
+        space_id = Some(id);
+        notes.push(format!("space of the recorder \u{201c}{}\u{201d}", s(&offload, "recorder")));
     } else if let Some(sp) = best(&spaces, &parts, |x| vec![s(x, "name"), s(x, "code")]) {
         space_id = i(sp, "id");
         notes.push(format!("space from path ({})", s(sp, "name")));
@@ -497,6 +511,9 @@ pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
     } else if a["sync"]["confident"] != json!(true) {
         if let Some(n) = i(ruled, "shift").filter(|n| *n != 0) {
             notes.push(format!("time moved {}{} by the filter \u{201c}{}\u{201d}", if n < 0 { "\u{2212}" } else { "+" }, crate::talks::hms(n.abs()), s(&ruled["by"], "shift")));
+        }
+        if let Some(n) = i(&offload, "shift").filter(|n| *n != 0 && kind != "other") {
+            notes.push(format!("time moved {}{} for the recorder's clock", if n < 0 { "\u{2212}" } else { "+" }, crate::talks::hms(n.abs())));
         }
         if !s(ruled, "time_source").is_empty() {
             notes.push(format!("clock chosen by the filter \u{201c}{}\u{201d}", s(&ruled["by"], "time_source")));

@@ -280,6 +280,8 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
         }
     }
     // proxies Resolve or a camera made, and a copying tool's own records, are not footage: passed over, and said
+    // nor is the mark Wyvern puts on a card to say whose it is
+    files.retain(|f| !crate::recorders::is_mark(f));
     let mut passed: std::collections::BTreeMap<&'static str, usize> = Default::default();
     files.retain(|f| match probe::not_footage(f) {
         Some(what) => {

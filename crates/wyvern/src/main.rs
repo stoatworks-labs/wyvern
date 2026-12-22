@@ -9,6 +9,8 @@
 
 mod access;
 mod api;
+mod atem;
+mod cards;
 mod board;
 mod camsound;
 mod chains;
@@ -34,6 +36,7 @@ mod grade;
 mod graphics;
 mod handoff;
 mod held;
+mod hyperdeck;
 mod inspect;
 mod jobs;
 mod keep;
@@ -45,6 +48,7 @@ mod onecopy;
 mod pptx;
 mod probe;
 mod push;
+mod recorders;
 mod render;
 mod report;
 mod resolve;
@@ -82,6 +86,12 @@ impl Ctx {
     pub fn cancelled(&self, job: i64) -> bool {
         self.cancels.lock().unwrap().contains(&job)
     }
+}
+
+/// A Wyvern of its own in a folder, for tests that go through the API's functions.
+#[cfg(test)]
+pub fn test_ctx(dir: &std::path::Path) -> Ctx {
+    Ctx { db: Mutex::new(db::open(&dir.join("wyvern.db")).unwrap()), data_dir: dir.into(), cancels: Default::default() }
 }
 
 /// Find an external tool. Apps started from the Finder or the tray get a bare PATH, so

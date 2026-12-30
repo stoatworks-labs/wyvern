@@ -187,6 +187,32 @@ pub fn map_of(c: &Connection, space_id: i64) -> Result<Vec<Value>> {
     db::q(c, "SELECT * FROM inputs WHERE space_id=? ORDER BY sort_order, id", &[json!(space_id)])
 }
 
+/// Recordings of one kind made in one space, apart by the input each is of: those of the
+/// space's map in its order, then the ones of no input together. Inputs run at the same
+/// time, so one is never to be laid over another; files of one input follow each other.
+pub fn lanes<T>(c: &Connection, recs: Vec<T>, asset: impl Fn(&T) -> &Value) -> Result<Vec<(Option<Value>, Vec<T>)>> {
+    let map = match recs.first().and_then(|r| i(asset(r), "space_id")) {
+        Some(sp) => map_of(c, sp)?,
+        None => Vec::new(),
+    };
+    let mut out: Vec<(Option<Value>, Vec<T>)> = map.into_iter().map(|x| (Some(x), Vec::new())).chain([(None, Vec::new())]).collect();
+    let last = out.len() - 1;
+    for r in recs {
+        let id = i(asset(&r), "input_id");
+        let k = out[..last].iter().position(|(x, _)| id.is_some() && x.as_ref().and_then(|x| i(x, "id")) == id).unwrap_or(last);
+        out[k].1.push(r);
+    }
+    out.retain(|(_, r)| !r.is_empty());
+    Ok(out)
+}
+
+/// Do any two of these (start, length) run together for more than a minute between `a` and
+/// `b`? With no input to tell them apart, only the later of the two is laid.
+pub fn together(spans: &[(f64, f64)], a: f64, b: f64) -> bool {
+    let cut: Vec<(f64, f64)> = spans.iter().map(|(s, d)| (s.max(a), (s + d).min(b))).collect();
+    cut.iter().enumerate().any(|(n, x)| cut[n + 1..].iter().any(|y| x.1.min(y.1) - x.0.max(y.0) > 60.0))
+}
+
 // ---------------------------------------------------------------- keeping a map
 
 /// An input as it is about to be saved: a mistake in it is said before it is kept.
@@ -460,5 +486,54 @@ mod tests {
         // what is there stays: Theatre Two's Cam 4 is still its audience
         assert_eq!(copy_map(&b.c, b.show, b.a, b.b).unwrap(), (2, vec!["Slides".to_string()]));
         assert_eq!(map_of(&b.c, b.b).unwrap().iter().map(label).collect::<Vec<_>>(), ["Wide", "Lectern", "Audience"]);
+    }
+
+    /// Three cameras and the slides, all running through one talk: a track each, in the
+    /// map's order, and none laid over another.
+    #[test]
+    fn inputs_that_ran_together_have_a_track_each() {
+        let b = bed();
+        let c = &b.c;
+        let dir = std::env::temp_dir().join(format!("wyvern-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = db::insert(c, "INSERT INTO sessions (show_id, space_id, title, date, start_time, end_time) VALUES (?,?,'Talk','2026-12-30','10:00','10:30')", &[json!(b.show), json!(b.a)]).unwrap();
+        let off = db::insert(c, "INSERT INTO offloads (show_id, source_path, label, space_id, created_at) VALUES (?,?,'x',?,'')", &[json!(b.show), json!(dir.to_string_lossy()), json!(b.a)]).unwrap();
+        let add = |rel: &str, from: &str, to: &str, secs: f64| {
+            let at = dir.join(rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, rel).unwrap();
+            let id = db::insert(c, "INSERT INTO assets (show_id, offload_id, source_path, rel_path, file_name, size, mtime, kind, duration, fps, rec_start, rec_end, status, created_at) VALUES (?,?,?,?,?,1,1,'video',?,25,?,?,'scanned','')",
+                                &[json!(b.show), json!(off), json!(at.to_string_lossy()), json!(rel), json!(rel.rsplit('/').next()), json!(secs), json!(format!("2026-12-30T{from}")), json!(format!("2026-12-30T{to}"))]).unwrap();
+            sort::autosort(c, id).unwrap();
+        };
+        let tracks = || {
+            let show = db::must(c, "SELECT * FROM shows", &[], "show").unwrap();
+            let se = db::must(c, "SELECT * FROM sessions WHERE id=?", &[json!(session)], "session").unwrap();
+            let tl = crate::timeline::for_session(c, &show, &se).unwrap();
+            let t: Vec<(String, Vec<String>)> = tl.tracks.iter().filter(|t| !t.clips.is_empty()).map(|t| (t.name.clone(), t.clips.iter().map(|k| format!("{} {:.0}+{:.0}", tl.media[k.media].name, k.at, k.len)).collect())).collect();
+            (t, crate::timeline::run_together(c, b.show, &se).unwrap().len())
+        };
+        // started seconds apart, as they are; the lectern camera in two files, one after the other
+        add("Cam 2/C0001.MP4", "09:50:02", "10:10:02", 1200.0);
+        add("Cam 2/C0002.MP4", "10:10:02", "10:40:02", 1800.0);
+        add("Cam 1/C0001.MP4", "09:50:00", "10:40:00", 3000.0);
+        add("Cam 4/C0001.MP4", "09:50:04", "10:40:04", 3000.0);
+        let (t, unsaid) = tracks();
+        assert_eq!(t, [
+            ("Camera - Wide".to_string(), vec!["C0001.MP4 0+1810".to_string()]),
+            // the same name from another camera says whose it is, as both go in one folder
+            ("Camera - Lectern".to_string(), vec!["Lectern - C0001.MP4 0+607".to_string(), "C0002.MP4 607+1203".to_string()]),
+            ("Slides".to_string(), vec!["C0001.MP4 0+1810".to_string()]),
+        ]);
+        assert_eq!(unsaid, 0);
+        // one camera that stopped is told of, though the other ran on
+        db::exec(c, "UPDATE assets SET status='excluded' WHERE file_name='C0002.MP4'", &[]).unwrap();
+        let board = crate::board::build(c, b.show).unwrap().to_string();
+        assert!(board.contains("Lectern 33%: missing"), "{board}");
+        // with no map there is nothing to tell them apart: one track as ever, and it is said
+        db::exec(c, "DELETE FROM inputs", &[]).unwrap();
+        let (t, unsaid) = tracks();
+        assert_eq!((t[0].0.as_str(), t.iter().filter(|t| t.0.starts_with("Camera")).count(), unsaid), ("Camera", 1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

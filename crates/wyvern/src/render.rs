@@ -355,6 +355,15 @@ pub struct Plan {
     pub t0: f64,
 }
 
+/// Which input's recordings a layer takes, of those a session has: the one it names; else
+/// the first of the map that covers most of the talk, or the one that covers most of it.
+fn pick_lane(called: &[String], covers: &[f64], asked: &str, len: f64) -> Option<usize> {
+    if !asked.is_empty() {
+        return called.iter().position(|l| l.to_lowercase() == asked.to_lowercase());
+    }
+    covers.iter().position(|c| *c >= 0.5 * len).or_else(|| (0..covers.len()).rev().max_by(|a, b| covers[*a].total_cmp(&covers[*b])))
+}
+
 fn box_of(layer: &Value, scale: (f64, f64)) -> Option<(i64, i64, i64, i64)> {
     let b = layer["box"].as_array()?;
     let g = |k: usize| b.get(k).and_then(|v| v.as_f64());
@@ -428,9 +437,34 @@ pub fn plan(ctx: &Ctx, show: &Value, session: &Value, layout: &Value, window: Op
                     notes.push(format!("the {kind} layer has no box: left out"));
                     continue;
                 };
-                let isos = if kind == "programme" { Vec::new() } else { sources(&c, show_id, space_id, &date, &kind)? };
-                let iso_pieces = cover(&isos.iter().map(|x| (x.start, x.dur)).collect::<Vec<_>>(), t0, t1);
-                let covered: f64 = iso_pieces.iter().map(|p| if let Piece::Clip { len, .. } = p { *len } else { 0.0 }).sum();
+                let mut lanes = if kind == "programme" { Vec::new() } else { crate::inputs::lanes(&c, sources(&c, show_id, space_id, &date, &kind)?, |x| &x.asset)? };
+                let laid = |x: &[Source]| cover(&x.iter().map(|x| (x.start, x.dur)).collect::<Vec<_>>(), t0, t1);
+                let covers = |x: &[Source]| -> f64 { laid(x).iter().map(|p| if let Piece::Clip { len, .. } = p { *len } else { 0.0 }).sum() };
+                let called: Vec<String> = lanes.iter().map(|(x, _)| x.as_ref().map(crate::inputs::label).unwrap_or_default()).collect();
+                let took: Vec<f64> = lanes.iter().map(|(_, x)| covers(x)).collect();
+                let asked = s(layer, "input").trim().to_string();
+                let mut say = |n: String| if !notes.contains(&n) { notes.push(n) };
+                let mut chosen = pick_lane(&called, &took, &asked, t1 - t0);
+                if !asked.is_empty() && chosen.is_none_or(|k| took[k] <= 0.0) {
+                    // a layout is for every theatre, and not every one has a Lectern. Asked for its own recording
+                    // only, the box stays empty; otherwise the theatre's own first choice fills it.
+                    let other = pick_lane(&called, &took, "", t1 - t0).filter(|k| took[*k] > 0.0 && s(layer, "from") != "iso");
+                    say(match other {
+                        Some(k) => format!("no recording of the input {asked} for this session: {} used instead", if called[k].is_empty() { "the one in no input map" } else { &called[k] }),
+                        None => format!("no recording of the input {asked} for this session"),
+                    });
+                    chosen = other;
+                }
+                let from_input = chosen.map(|k| called[k].clone()).unwrap_or_default();
+                if asked.is_empty() && took.iter().filter(|x| **x > 0.0).count() > 1 {
+                    let others: Vec<&str> = called.iter().enumerate().filter(|(k, _)| Some(*k) != chosen && took[*k] > 0.0).map(|(_, l)| if l.is_empty() { "one in no input map" } else { l.as_str() }).collect();
+                    say(format!("the {kind} is {}; also recorded: {}. The layer can say which to take", if from_input.is_empty() { "the one in no input map" } else { &from_input }, others.join(", ")));
+                }
+                let isos = chosen.map(|k| lanes.swap_remove(k).1).unwrap_or_default();
+                if from_input.is_empty() && crate::inputs::together(&isos.iter().map(|x| (x.start, x.dur)).collect::<Vec<_>>(), t0, t1) {
+                    say(format!("several {kind} recordings ran at the same time and are in no input map: the one that started last is used"));
+                }
+                let (iso_pieces, covered) = (laid(&isos), covers(&isos));
                 let from = match (kind.as_str(), s(layer, "from").as_str()) {
                     ("programme", _) | (_, "programme") => "programme",
                     (_, "iso") => "iso",
@@ -479,7 +513,7 @@ pub fn plan(ctx: &Ctx, show: &Value, session: &Value, layout: &Value, window: Op
                 }
                 let place = layer["place"].as_object().and_then(|p| Some((p.get("scale")?.as_f64()?, p.get("x")?.as_f64()?, p.get("y")?.as_f64()?))).filter(|p| p.0 > 0.0);
                 let mended: usize = out.iter().map(|p| if let Part::Clip { skip, .. } = p { skip.len() } else { 0 }).sum();
-                parts.push(json!({"layer": n, "kind": kind, "from": if from == "iso" { "its own recording" } else if kind == "programme" { "the programme" } else { "its box of the programme" }, "files": used, "black_flashes_held": mended}));
+                parts.push(json!({"layer": n, "kind": kind, "from": if from == "iso" { "its own recording" } else if kind == "programme" { "the programme" } else { "its box of the programme" }, "input": if from == "iso" { from_input.as_str() } else { "" }, "files": used, "black_flashes_held": mended}));
                 layers.push(Visual::Strip { parts: out, x, y, w: bw, h: bh, fit: Some(s(layer, "fit")).filter(|v| !v.is_empty()).unwrap_or_else(|| "cover".into()), place });
             }
             other => notes.push(format!("a layer of an unknown kind ({other}): left out")),
@@ -695,6 +729,15 @@ pub fn queue(c: &rusqlite::Connection, show_id: i64, session: &Value, layout: &V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_takes_the_input_it_names_or_the_first_that_covers_the_talk() {
+        let called = ["Wide".to_string(), "Lectern".to_string(), String::new()];
+        let pick = |covers: &[f64], asked: &str| pick_lane(&called[..covers.len()], covers, asked, 100.0);
+        assert_eq!((pick(&[100.0, 100.0, 100.0], ""), pick(&[100.0, 100.0, 100.0], "lectern"), pick(&[20.0, 90.0], "")), (Some(0), Some(1), Some(1)));
+        // none covers half: the one that covers most, and the first of equals
+        assert_eq!((pick(&[10.0, 30.0], ""), pick(&[30.0, 30.0], ""), pick(&[], ""), pick(&[100.0], "Roving")), (Some(1), Some(0), None, None));
+    }
 
     #[test]
     fn recordings_are_laid_over_a_stretch_of_time() {

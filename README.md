@@ -360,11 +360,23 @@ fourth input is the slides in one room and a camera in the next:
   where there is no number, `{seq}` is the time the recording started. Where a recorder
   began again at 1 and two files would have one name, the second gets `_2` as before,
   and is marked on the Recordings page.
+- **Inputs that ran together are kept apart** in what is made from them. An editor's
+  timeline has a track for each, in the map's order (*Camera - Wide*, *Camera -
+  Lectern*). A camera layer of a finished session takes the input it names, or else the
+  first in the map that covers the talk, and says which others there were. In a theatre
+  with no input of that name the layer takes the theatre's own first choice, and says
+  so, unless it is set to its own recording only: then the box is black. The
+  Deliverables table says when one input stopped, though another ran on. Recordings that
+  ran together and are in no map cannot be told apart: only the one that started last is
+  used, and the folder's notes and the build say so.
 - **Try some names** shows where files would go, from names typed in or a folder, before
   anything is copied. It is the sorting itself that is run, and then taken back.
 
 Checked with a made-up card of eight clips from two theatres, previewed and then
-offloaded: each went where the preview said. The names were written as vMix and Blackmagic
+offloaded: each went where the preview said. Four inputs of one flat colour each, all
+running through one session, were then built to three layouts, and the frames had the
+colour of the input asked for; the FCPXML and Premiere XML of the same session had a
+track for each input, but were not opened in Final Cut, Premiere or Resolve. The names were written as vMix and Blackmagic
 are said to write them; **no real multicorder's files have been tried yet**.
 
 ## Ingest stations: offloading on a laptop for a show held on a server
@@ -1709,7 +1721,10 @@ stands at 127 passing.
 ## Known gaps
 
 - Input maps: tried on names made up to look like a multicorder's, not on files from
-  one. Two halves of a word run together (`TheatreCam1`) are one word, so are not `Cam 1`.
+  one. Two halves of a word run together (`TheatreCam1`) are one word, so are not `Cam 1`. A layout has no way to cut between
+  inputs: a layer shows one for the whole talk. Splitting an all-day recording names its
+  pieces after the recordings, so give inputs that share a file name different ones in
+  the storage scheme.
 - Recorders: no real HyperDeck, ATEM, card or card reader has been tried yet, nor has any
   recorder been given a card formatted here. A HyperDeck's or ATEM's clock is not set or
   read. Sony, Canon, Zoom and Atomos machines are not controlled. A template with a type

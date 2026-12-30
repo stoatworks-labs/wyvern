@@ -9,7 +9,7 @@
 
 use crate::db::{self, f, i, s};
 use crate::render::{cover, Piece};
-use crate::{board, finish, graphics, inspect, storage, talks};
+use crate::{board, finish, graphics, inspect, scheme, storage, talks};
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -501,6 +501,22 @@ pub fn name_of(c: &Connection, session: &Value) -> String {
     crate::scheme::segment(clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>().trim().trim_matches('.'))
 }
 
+/// Recordings of a session that ran together with nothing to say which input each is of:
+/// only the later of them is on the timeline, and this says so.
+pub fn run_together(c: &Connection, show_id: i64, session: &Value) -> Result<Vec<String>> {
+    let Some((a, b, _)) = board::window(session) else { return Ok(Vec::new()) };
+    let recs = board::recordings(c, show_id)?;
+    let mut out = Vec::new();
+    for (kind, name) in [("camera", "camera"), ("slides", "slides"), ("audio", "sound")] {
+        for (input, own) in crate::inputs::lanes(c, board::of_session(&recs, session, kind), |r| &r.asset)? {
+            if input.is_none() && crate::inputs::together(&own.iter().map(|r| (r.start, r.dur)).collect::<Vec<_>>(), a, b) {
+                out.push(format!("Several {name} recordings ran at the same time and are in no input map, so the timeline has only the one that started last at any moment. Say what each is under Recording → Input map to have a track for each."));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Build a session's timeline from what the show holds for it.
 pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Timeline> {
     let st = finish::settings(show);
@@ -592,35 +608,51 @@ pub fn for_session(c: &Connection, show: &Value, session: &Value) -> Result<Time
     tl.tracks.push(programme);
     // the camera and the slides, in place but off: the programme already shows them; and the sound
     // recorded apart from the programme (the desk's own), in place but off: the programme already carries the mix
-    let mut sound = Track { name: "Sound".into(), video: false, sound: true, enabled: false, clips: Vec::new() };
+    let mut sounds = Vec::new();
     for (kind, name, folder) in [("camera", "Camera", "2 CAMERA"), ("slides", "Slides", "3 SLIDES"), ("audio", "Sound", "4 SOUND")] {
-        let own = board::of_session(&recs, session, kind);
-        let video = kind != "audio";
-        let mut track = Track { name: name.into(), video, sound: !video, enabled: false, clips: Vec::new() };
-        let mut at = 0.0;
-        for p in cover(&own.iter().map(|r| (r.start, r.dur)).collect::<Vec<_>>(), t0, t1) {
-            match p {
-                Piece::Gap(len) => at += len,
-                Piece::Clip { src, offset, len } => {
-                    if let Some(path) = storage::readable(c, &own[src].asset)? {
-                        let k = tl.add_media(media_of(&own[src].asset, &path, folder));
-                        track.clips.push(Clip { media: k, offset, len, at });
+        // the inputs of an ISO recorder run together: a track each, by what the input map calls them
+        for (input, own) in crate::inputs::lanes(c, board::of_session(&recs, session, kind), |r| &r.asset)? {
+            let called = input.as_ref().map(|x| scheme::clean(&crate::inputs::label(x)).chars().take(40).collect::<String>());
+            let video = kind != "audio";
+            let name = match &called {
+                Some(l) if !l.eq_ignore_ascii_case(name) => format!("{name} - {l}"),
+                None if tl.tracks.iter().chain(&sounds).any(|t: &Track| t.name == name) => format!("{name} - no input"),
+                _ => name.to_string(),
+            };
+            let mut track = Track { name, video, sound: !video, enabled: false, clips: Vec::new() };
+            let mut at = 0.0;
+            for p in cover(&own.iter().map(|r| (r.start, r.dur)).collect::<Vec<_>>(), t0, t1) {
+                match p {
+                    Piece::Gap(len) => at += len,
+                    Piece::Clip { src, offset, len } => {
+                        if let Some(path) = storage::readable(c, &own[src].asset)? {
+                            let mut m = media_of(&own[src].asset, &path, folder);
+                            // two cameras each have a C0001: they go in one folder, so the later says whose it is
+                            if let Some(l) = called.as_ref().filter(|_| tl.media.iter().any(|x| x.folder == folder && x.path != m.path && x.name.eq_ignore_ascii_case(&m.name))) {
+                                m.name = format!("{l} - {}", m.name);
+                            }
+                            let k = tl.add_media(m);
+                            track.clips.push(Clip { media: k, offset, len, at });
+                        }
+                        at += len;
                     }
-                    at += len;
                 }
             }
-        }
-        if !video {
-            sound = track;
-        } else if !track.clips.is_empty() {
-            tl.tracks.push(track);
+            if track.clips.is_empty() {
+                continue;
+            }
+            if video {
+                tl.tracks.push(track);
+            } else {
+                sounds.push(track);
+            }
         }
     }
     if let Some(g) = graphics::for_session(c, show_id, session, "overlay")?.filter(|g| !g["duration"].is_number()) {
         let k = tl.add_media(Media { path: PathBuf::from(s(&g, "path")), name: s(&g, "name"), dur: 0.0, fps: tl.fps, w: i(&g, "width").unwrap_or(w), h: i(&g, "height").unwrap_or(h), channels: 0, video: true, still: true, tc: 0.0, folder: "5 GRAPHICS", asset_id: None });
         tl.tracks.push(Track { name: "Overlay".into(), video: true, sound: false, enabled: false, clips: vec![Clip { media: k, offset: 0.0, len: tl.seconds, at: 0.0 }] });
     }
-    for t in [repaired, voice, sound] {
+    for t in [repaired, voice].into_iter().chain(sounds) {
         if !t.clips.is_empty() {
             tl.tracks.push(t);
         }

@@ -376,7 +376,7 @@ function layerWords(l, lay) {
   if (l.kind === 'colour') return ['A flat colour', l.colour || '#000000', 'the whole picture'];
   if (l.kind === 'art') return ['Artwork', (ART_ROLE.find((x) => x[0] === l.role) || [0, l.role])[1], where];
   if (l.kind === 'programme') return ['The programme', 'the programme recording', where];
-  return [LAYER_KIND[l.kind] || l.kind, (FROM.find((x) => x[0] === (l.from || 'auto')) || [])[1] + (l.mend ? '; black flashes held over' : ''), where];
+  return [(LAYER_KIND[l.kind] || l.kind) + (l.input ? `: ${l.input}` : ''), (FROM.find((x) => x[0] === (l.from || 'auto')) || [])[1] + (l.mend ? '; black flashes held over' : ''), where];
 }
 function playOutput(title, src, path, audioOnly) {
   modal(title, [h(audioOnly ? 'audio' : 'video', { src, controls: true, autoplay: true, class: 'player' }), h('div', { class: 'help mono' }, path)],
@@ -396,16 +396,23 @@ PAGES.outputs = async () => {
   const saveLayers = (ls) => api('PUT', '/api/t/layouts/' + lay.id, { layers: ls });
   const NUM = (k, label, help) => ({ key: k, label, type: 'number', help });
   const BOXF = (need) => [NUM('x', 'Left'), NUM('y', 'Top'), NUM('w', 'Width'), NUM('h', 'Height', `In pixels of the ${lay.width}×${lay.height} picture.` + (need ? '' : ' Leave all four empty for its usual place.'))];
+  // the inputs of every theatre's map that are of this kind, by what they are called: a layout is for all of them
+  const whichInput = (kind) => {
+    const kinds = Object.fromEntries(S.types.map((t) => [t.id, t.content]));
+    const names = [...new Map(S.inputs.filter((x) => !x.type_id || kinds[x.type_id] === kind).map((x) => [inputLabel(x).toLowerCase(), inputLabel(x)])).values()];
+    for (const l of layers) if (l.kind === kind && l.input && !names.some((n) => n.toLowerCase() === l.input.toLowerCase())) names.push(l.input);
+    return names.length ? [{ key: 'input', label: 'Which input', type: 'select', options: [['', 'the first in the input map that covers the talk'], ...names.map((n) => [n, n])], help: 'By what each theatre\'s input map calls it.' }] : [];
+  };
   const fieldsFor = (kind) => kind === 'colour' ? [{ key: 'colour', label: 'Colour', placeholder: '#000000' }]
     : kind === 'art' ? [{ key: 'role', label: 'Which artwork', type: 'select', options: ART_ROLE, help: 'The session\'s own where it has one, else its space\'s, else the show\'s: see Graphics.' }, ...BOXF(false), { key: 'fit', label: 'Fitted', type: 'select', options: [['', 'as usual'], ...FIT] }]
       : kind === 'programme' ? [...BOXF(false), { key: 'fit', label: 'Fitted', type: 'select', options: FIT }]
-        : [{ key: 'from', label: 'Taken from', type: 'select', options: FROM }, ...BOXF(true), { key: 'fit', label: 'Fitted', type: 'select', options: FIT },
+        : [{ key: 'from', label: 'Taken from', type: 'select', options: FROM }, ...whichInput(kind), ...BOXF(true), { key: 'fit', label: 'Fitted', type: 'select', options: FIT },
           ...(kind === 'slides' ? [{ key: 'mend', label: 'Hold the last good frame over the black flashes that inspection found (when taken from the programme)', type: 'check' }] : [])];
   const editLayer = (l, k) => {
     const init = { ...l, x: l.box ? l.box[0] : '', y: l.box ? l.box[1] : '', w: l.box ? l.box[2] : '', h: l.box ? l.box[3] : '' };
     formDialog(k == null ? 'Add: ' + LAYER_KIND[l.kind].toLowerCase() : LAYER_KIND[l.kind], fieldsFor(l.kind), init, (v) => {
       const n = { kind: l.kind };
-      for (const f of ['colour', 'role', 'from', 'fit']) if (v[f]) n[f] = v[f];
+      for (const f of ['colour', 'role', 'from', 'input', 'fit']) if (v[f]) n[f] = v[f];
       if (v.mend) n.mend = true;
       if ([v.x, v.y, v.w, v.h].every((q) => q !== '' && q != null && !Number.isNaN(Number(q)))) n.box = [v.x, v.y, v.w, v.h].map(Number);
       return saveLayers(k == null ? [...layers, n] : layers.map((o, i) => (i === k ? n : o)));

@@ -507,8 +507,8 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
             let built: Vec<PathBuf> = db::q(&c, "SELECT path FROM outputs WHERE kind='render' AND session_id=? AND status='done'", &[session["id"].clone()])?.iter().map(|o| PathBuf::from(s(o, "path"))).filter(|p| p.is_file()).collect();
             let space = db::one(&c, "SELECT name FROM spaces WHERE id=?", &[session["space_id"].clone()])?.map(|sp| s(&sp, "name")).unwrap_or_default();
             let (before, changed) = (s(&row["detail"], "before"), crate::changes::words(&c, &session));
-            // what was done to a recording's sound from its camera's
-            let mut sound_said = Vec::new();
+            // recordings that could not be told apart; what was done to a recording's sound from its camera's
+            let mut sound_said = timeline::run_together(&c, job.show_id, &session)?;
             for m in tl.media.iter().filter(|m| m.folder == "1 PROGRAMME") {
                 if let Some(o) = db::one(&c, "SELECT detail FROM outputs WHERE kind='soundfix' AND status='done' AND asset_id IS ?", &[json!(m.asset_id)])? {
                     sound_said.extend(crate::camsound::words(&o["detail"]).into_iter().map(|w| format!("{}: {w}", m.name)));
@@ -664,7 +664,7 @@ pub fn run(ctx: &Ctx, job: &Job) -> Result<()> {
         } else {
             extra.push("The recordings are not in this folder: the timelines point at them where they are.".into());
         }
-        if !tl.tracks.iter().any(|t| t.name == "Camera") {
+        if !tl.tracks.iter().any(|t| t.name == "Camera" || t.name.starts_with("Camera - ")) {
             extra.push("There is no camera recording for this session.".into());
         }
         // a clip with a grade of its own is told of by the grade, below

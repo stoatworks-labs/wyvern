@@ -230,11 +230,21 @@ pub fn build(c: &Connection, show_id: i64) -> Result<Value> {
         for (kind, expected) in [("camera", any_cam), ("slides", any_slides)] {
             let own = of_session(&recs, se, kind);
             let used: Vec<&Rec> = own.iter().copied().filter(|r| r.start < b && r.start + r.dur > a).collect();
+            // each input has its own to cover: one camera does not make up for another that stopped
+            let mut short = Vec::new();
+            for (input, own) in crate::inputs::lanes(c, own.clone(), |r| &r.asset)?.iter().filter(|x| x.0.is_some()) {
+                let (cov, gaps) = coverage(own, a, b);
+                if cov < 0.995 {
+                    short.push(format!("{} {:.0}%: missing {}", crate::inputs::label(input.as_ref().unwrap_or(&Value::Null)), cov * 100.0, gap_words(&gaps)));
+                }
+            }
             let (cov, gaps) = coverage(&used, a, b);
             let loose = used.iter().any(|r| r.asset["sync"]["confident"] != json!(true) && !finish::has_clock(&r.asset));
             let items: Vec<Value> = used.iter().map(|r| rec_item(r, a, b)).collect();
             cells.insert(kind.into(), if used.is_empty() {
                 cell("none", if expected { "none" } else { "" }, vec![])
+            } else if !short.is_empty() {
+                cell("warn", short.join("; "), items)
             } else if cov < 0.995 {
                 cell("warn", format!("{:.0}%: missing {}", cov * 100.0, gap_words(&gaps)), items)
             } else if loose {

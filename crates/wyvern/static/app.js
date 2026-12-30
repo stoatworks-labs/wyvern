@@ -45,7 +45,7 @@ const dur = (s) => { if (s == null) return ''; s = Math.round(s); const m = Math
 const tsec = (t) => { const hh = Math.floor(t / 3600), m = Math.floor(t / 60) % 60; return hh + ':' + String(m).padStart(2, '0') + ':' + (t % 60).toFixed(2).padStart(5, '0'); };
 const dayName = (d) => { try { return new Date(d + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }); } catch { return d; } };
 
-const S = { meta: null, shows: [], show: null, spaces: [], types: [], sessions: [], jobs: { active: [], recent: [], queued: 0 }, page: '', rec: { sel: new Set(), filter: 'all', space: '', type: '', offload: '', q: '', open: null },
+const S = { meta: null, shows: [], show: null, spaces: [], types: [], sessions: [], inputs: [], jobs: { active: [], recent: [], queued: 0 }, page: '', rec: { sel: new Set(), filter: 'all', space: '', type: '', offload: '', q: '', open: null },
   deck: { sel: new Set(), filter: 'all', space: '', q: '', open: null, version: null } };
 
 // ------------------------------------------------------------------ dialogs
@@ -128,8 +128,8 @@ function route() {
   return m ? { show: Number(m[1]), page: m[2] } : { show: null, page: location.hash === '#/storage' ? 'gstorage' : 'shows' };
 }
 async function loadShow(id) {
-  const [spaces, types, sessions] = await Promise.all([get('/api/t/spaces?show_id=' + id), get('/api/t/recording_types?show_id=' + id), get('/api/t/sessions?show_id=' + id)]);
-  Object.assign(S, { spaces, types, sessions });
+  const [spaces, types, sessions, inputs] = await Promise.all([get('/api/t/spaces?show_id=' + id), get('/api/t/recording_types?show_id=' + id), get('/api/t/sessions?show_id=' + id), get('/api/t/inputs?show_id=' + id)]);
+  Object.assign(S, { spaces, types, sessions, inputs });
   S.show = S.shows.find((s) => s.id === id) || null;
 }
 function sidebar() {
@@ -619,12 +619,13 @@ PAGES.recordings = async () => {
     const cb = h('input', { type: 'checkbox', checked: R.sel.has(a.id), onclick: (e) => e.stopPropagation(), onchange: () => { cb.checked ? R.sel.add(a.id) : R.sel.delete(a.id); render(); } });
     return h('tr', { class: 'click' + (R.sel.has(a.id) ? ' sel' : '') + (live(a) ? '' : ' dim'), onclick: () => openAsset(a.id) },
       h('td', {}, cb),
-      h('td', {}, a.file_name, h('div', { class: 'sub mono' }, a.dest_rel || ''), a.misfiled ? badge('filed elsewhere: refile', 'warn') : null),
+      h('td', {}, a.file_name, h('div', { class: 'sub mono' }, a.dest_rel || ''), a.misfiled ? badge('filed elsewhere: refile', 'warn') : null,
+        a.clash && live(a) ? badge('its name was already used', 'warn') : null),
       h('td', { class: 'mono' }, a.rec_start ? a.rec_start.slice(0, 10) : '', h('div', { class: 'sub' }, a.rec_start ? a.rec_start.slice(11, 16) + '–' + (a.rec_end || '').slice(11, 16) + ' · ' + dur(a.duration) : bytes(a.size))),
       h('td', {}, a.kind === 'video' ? `${a.width}×${a.height} ${a.fps || ''}` : a.kind === 'audio' ? `${a.channels || '?'} ch audio` : 'file', h('div', { class: 'sub' }, [a.vcodec, a.acodec].filter(Boolean).join(' / ')),
         a.colour ? h('div', { class: 'sub', title: a.colour_space ? 'colour space set by hand' : a.colour.space_why }, [spaceLabel(a), pixWords(a.colour), a.colour.range === 'full' ? 'full range' : null].filter(Boolean).join(' · '),
           isDisplay(a) ? null : [' ', badge(a.colour_space ? 'set' : 'log/HDR', 'info')], colourFindings(a).length ? [' ', badge(colourFindings(a).length + ' colour', 'warn')] : null) : null),
-      h('td', {}, spaceName(a.space_id) || badge('?', 'warn')), h('td', {}, typeCode(a.type_id) || badge('?', 'warn')),
+      h('td', {}, spaceName(a.space_id) || badge('?', 'warn')), h('td', {}, typeCode(a.type_id) || badge('?', 'warn'), inputOf(a.input_id) ? h('div', { class: 'sub' }, inputLabel(inputOf(a.input_id)) + (a.seq ? ' · ' + a.seq : '')) : null),
       h('td', {}, s ? [s.title, h('div', { class: 'sub' }, `${s.start_time || ''}–${s.end_time || ''} ${s.speakers || ''}`)] : a.kind === 'other' ? '' : h('span', { class: 'dimtext' }, 'none')),
       h('td', { title: a.sort_note || '' }, badge(a.sort_status, a.sort_status === 'unsorted' ? 'warn' : a.sort_status === 'manual' ? 'info' : '')),
       h('td', {}, copyBadge(a, want)), h('td', {}, verdictBadge(a)));
@@ -718,7 +719,8 @@ async function openAsset(aid) {
     h('div', { class: 'sub mono', style: 'word-break:break-all' }, a.source_path),
     a.error ? h('div', { class: 'note bad' }, a.error) : null,
     h('h2', {}, 'Sorting'),
-    h('div', { class: 'form' }, h('label', {}, 'Space'), pick('space_id', optSpaces('Unknown')), h('label', {}, 'Type'), pick('type_id', optTypes('Unknown')), h('label', {}, 'Session'), pick('session_id', [[null, 'None'], ...sess]),
+    h('div', { class: 'form' }, h('label', {}, 'Space'), pick('space_id', optSpaces('Unknown')), h('label', {}, 'Type'), pick('type_id', optTypes('Unknown')),
+      S.inputs.some((x) => x.space_id === a.space_id) ? [h('label', {}, 'Input'), pick('input_id', [[null, 'None'], ...S.inputs.filter((x) => x.space_id === a.space_id).map((x) => [x.id, inputLabel(x)])])] : null, h('label', {}, 'Session'), pick('session_id', [[null, 'None'], ...sess]),
       h('label', {}, 'How'), h('div', { class: 'row' }, badge(a.sort_status, a.sort_status === 'unsorted' ? 'warn' : a.sort_status === 'manual' ? 'info' : ''), h('span', { class: 'dimtext' }, a.sort_note), a.sort_status === 'manual' ? h('button', { class: 'small', onclick: () => one({ auto: true }, 'Sorted automatically') }, 'Back to automatic') : null),
       h('label', {}, 'Filed as'), h('div', { class: 'mono', style: 'word-break:break-all' }, a.dest_rel),
       h('label', {}, 'Set by hand'), fixedLine(a, one, () => correctRecordings([aid], [a], () => openAsset(aid))),
@@ -881,7 +883,7 @@ PAGES.scheme = async () => {
     { key: 'content', label: 'What it carries', type: 'select', options: [['programme', 'Programme mix (stills can be content)'], ['camera', 'Camera (any freeze is a fault)'], ['slides', 'Slides (meant to sit still)'], ['audio', 'Audio only'], ['other', 'Other']], help: 'Tells inspection what a normal picture looks like.' },
     { key: 'patterns', label: 'Also recognised by', help: 'Comma-separated words that mark this type in a folder or file name on the source.' },
     { key: 'folder_template', label: 'Folder', help: 'Inside the show folder.' },
-    { key: 'name_template', label: 'File name', help: '{original} keeps the name from the recorder. Or e.g. {date}_{space}_{start}_{speakers}_{type}' },
+    { key: 'name_template', label: 'File name', help: '{original} keeps the name from the recorder, with its number. Or e.g. {space_code}_{input}_{seq}, or {date}_{space}_{start}_{speakers}_{type}' },
   ], t, (v) => t.id ? api('PUT', '/api/t/recording_types/' + t.id, v) : api('POST', '/api/t/recording_types', { ...v, show_id: id, sort_order: S.types.length }),
     t.id ? h('button', { class: 'danger', onclick: guard(async () => { await api('DELETE', '/api/t/recording_types/' + t.id); closeModal(); render(); }) }, 'Delete') : null);
   const uns = h('input', { class: 'mono grow', value: S.show.unsorted_template });

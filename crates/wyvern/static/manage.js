@@ -34,7 +34,7 @@ const wideModal = () => $('modal').firstChild.classList.add('wide');
 const tick = (label, on, set, title) => { const cb = h('input', { type: 'checkbox', checked: !!on, onchange: () => set(cb.checked) }); return h('label', { class: 'tick', title }, cb, ' ', label); };
 
 // ------------------------------------------------------------------ corrections: recordings
-const FIXED_WORDS = { space_id: 'space', type_id: 'type', session_id: 'session', rec_start: 'time', include: 'kept in the show' };
+const FIXED_WORDS = { space_id: 'space', type_id: 'type', session_id: 'session', input_id: 'input', rec_start: 'time', include: 'kept in the show' };
 // What is set by hand for a recording, each thing with a way to hand it back.
 function fixedLine(a, one, correct) {
   const keys = Object.keys(a.fixed || {});

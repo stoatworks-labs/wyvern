@@ -46,7 +46,7 @@ use tokio::io::AsyncWriteExt;
 
 /// The schedule a station keeps a copy of, in the order it is brought down (each refers
 /// only to those before it).
-const MIRRORED: &[&str] = &["spaces", "recording_types", "sessions", "ingest_rules", "recorders"];
+const MIRRORED: &[&str] = &["spaces", "recording_types", "inputs", "sessions", "ingest_rules", "recorders"];
 
 /// Columns of the server's rows that name things only the server has.
 const NOT_MIRRORED: &[&str] = &["delivery_location_id", "delivery_path"];
@@ -269,7 +269,7 @@ fn file_it(c: &Ctx, a: Arrived) -> Result<i64> {
     // what a person set by hand at the station, where it names things this show has
     let mut fixed = serde_json::Map::new();
     if let Some(m) = a.fixed.as_object() {
-        for (k, t) in [("space_id", "spaces"), ("type_id", "recording_types"), ("session_id", "sessions")] {
+        for (k, t) in [("space_id", "spaces"), ("type_id", "recording_types"), ("session_id", "sessions"), ("input_id", "inputs")] {
             if let Some(v) = m.get(k).and_then(|v| v.as_i64()) {
                 if db::one(&conn, &format!("SELECT 1 x FROM {t} WHERE id=? AND show_id=?"), &[json!(v), json!(a.show_id)])?.is_some() {
                     fixed.insert(k.into(), json!(v));
@@ -499,6 +499,7 @@ pub fn send(ctx: &Ctx, job: &Job) -> Result<()> {
                 "space_id" => "spaces",
                 "type_id" => "recording_types",
                 "session_id" => "sessions",
+                "input_id" => "inputs",
                 _ => continue,
             };
             if let Some(r) = db::one(&c, &format!("SELECT remote_id FROM {t} WHERE id=?"), &[v])?.and_then(|r| i(&r, "remote_id")) {
@@ -679,6 +680,11 @@ fn mirror(c: &rusqlite::Connection, show: &Value, theirs: &Value) -> Result<Valu
                 if *t == "sessions" {
                     body.insert("space_id".into(), json!(row.get("space_id").and_then(|v| local("spaces", v))));
                 }
+                if *t == "inputs" {
+                    for (k, what) in [("space_id", "spaces"), ("type_id", "recording_types")] {
+                        body.insert(k.into(), json!(row.get(k).and_then(|v| local(what, v))));
+                    }
+                }
                 if *t == "recorders" {
                     for (k, what) in [("space_id", "spaces"), ("type_id", "recording_types")] {
                         body.insert(k.into(), json!(row.get(k).and_then(|v| local(what, v))));
@@ -730,6 +736,7 @@ fn mirror(c: &rusqlite::Connection, show: &Value, theirs: &Value) -> Result<Valu
                 let used = match *t {
                     "spaces" => db::one(c, "SELECT 1 x FROM assets WHERE space_id=? UNION SELECT 1 FROM sessions WHERE space_id=? AND remote_id IS NULL LIMIT 1", &[json!(id), json!(id)])?,
                     "recording_types" => db::one(c, "SELECT 1 x FROM assets WHERE type_id=? LIMIT 1", &[json!(id)])?,
+                    "inputs" => None,
                     "sessions" => db::one(c, "SELECT 1 x FROM assets WHERE session_id=? LIMIT 1", &[json!(id)])?,
                     _ => None,
                 };
@@ -916,6 +923,7 @@ mod tests {
                 "recording_types": [{"id": 2, "show_id": 9, "code": "PGM", "name": "Programme", "folder_template": "{space}", "name_template": "{original}"}],
                 "sessions": sessions,
                 "ingest_rules": [{"id": 5, "show_id": 9, "name": "room B cards", "conditions": [], "actions": {"space_id": 8, "type_id": 2}}],
+                "inputs": [{"id": 4, "show_id": 9, "space_id": 8, "name": "Cam 1", "type_id": 2, "label": "Wide"}],
                 "recorders": [{"id": 6, "show_id": 9, "uid": "abc", "name": "Tascam", "kind": "tascam", "space_id": 8, "clock_error": 40}],
             })
         };
@@ -925,6 +933,8 @@ mod tests {
         let (a, b, pgm) = (local("spaces", 7), local("spaces", 8), local("recording_types", 2));
         assert!(a != 7 && b != 8);
         assert_eq!(i(&db::must(&c, "SELECT space_id FROM sessions WHERE remote_id=11", &[], "s").unwrap(), "space_id"), Some(a));
+        let wide = db::must(&c, "SELECT * FROM inputs WHERE remote_id=4", &[], "input").unwrap();
+        assert_eq!((i(&wide, "space_id"), i(&wide, "type_id"), s(&wide, "label")), (Some(b), Some(pgm), "Wide".into()));
         let tascam = db::must(&c, "SELECT * FROM recorders WHERE remote_id=6", &[], "r").unwrap();
         assert_eq!((s(&tascam, "uid"), i(&tascam, "space_id"), i(&tascam, "clock_error")), ("abc".into(), Some(local("spaces", 8)), Some(40)));
         let rule = db::must(&c, "SELECT actions FROM ingest_rules WHERE remote_id=5", &[], "r").unwrap();

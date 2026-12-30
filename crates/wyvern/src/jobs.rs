@@ -258,15 +258,14 @@ fn scan(ctx: &Ctx, job: &Job) -> Result<()> {
     res
 }
 
-fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
-    let off_id = i(off, "id").unwrap_or(0);
-    let root = std::path::PathBuf::from(s(off, "source_path"));
+/// The footage under a folder (or the one file), in order of name, and how much of what is
+/// there was passed over, by what it is.
+pub fn footage_in(root: &Path) -> Result<(Vec<std::path::PathBuf>, std::collections::BTreeMap<&'static str, usize>)> {
     if !root.exists() {
         return Err(anyhow!("{} is not there", root.display()));
     }
-    let base: &Path = if root.is_file() { root.parent().unwrap_or(&root) } else { &root };
     let mut files = Vec::new();
-    for e in walkdir::WalkDir::new(&root)
+    for e in walkdir::WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
@@ -290,6 +289,17 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
         }
         None => true,
     });
+    Ok((files, passed))
+}
+
+fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
+    let off_id = i(off, "id").unwrap_or(0);
+    let root = std::path::PathBuf::from(s(off, "source_path"));
+    if !root.exists() {
+        return Err(anyhow!("{} is not there", root.display()));
+    }
+    let base: &Path = if root.is_file() { root.parent().unwrap_or(&root) } else { &root };
+    let (files, passed) = footage_in(&root)?;
     if !passed.is_empty() {
         let words = passed.iter().map(|(what, n)| format!("{n} {what}{}", if *n == 1 { "" } else if what.ends_with('y') { "" } else { "s" }).replace("proxy", if *n == 1 { "proxy" } else { "proxies" })).collect::<Vec<_>>().join(", ");
         db::exec(&ctx.db(), "UPDATE offloads SET note=? WHERE id=?", &[json!(format!("Passed over, not footage: {words}")), json!(off_id)])?;
@@ -330,7 +340,7 @@ fn scan_inner(ctx: &Ctx, job: &Job, off: &Value, show: &Value) -> Result<()> {
                 let fixed = sort::fixed_of(&old);
                 if !fixed.is_empty() {
                     db::exec(&c, "UPDATE assets SET fixed=? WHERE id=?", &[Value::Object(fixed.clone()), json!(id)])?;
-                    for k in ["space_id", "type_id", "session_id"] {
+                    for k in ["space_id", "type_id", "session_id", "input_id"] {
                         if let Some(v) = fixed.get(k) {
                             db::exec(&c, &format!("UPDATE assets SET {k}=?, sort_status='manual' WHERE id=?"), &[v.clone(), json!(id)])?;
                         }

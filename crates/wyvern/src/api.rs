@@ -44,6 +44,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/finish.js", get(file("finish.js", include_str!("../static/finish.js"), "text/javascript; charset=utf-8")))
         .route("/manage.js", get(file("manage.js", include_str!("../static/manage.js"), "text/javascript; charset=utf-8")))
         .route("/recorders.js", get(file("recorders.js", include_str!("../static/recorders.js"), "text/javascript; charset=utf-8")))
+        .route("/inputs.js", get(file("inputs.js", include_str!("../static/inputs.js"), "text/javascript; charset=utf-8")))
         .route("/favicon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../static/favicon.png")[..]) }))
         .route("/mark.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../static/mark.png")[..]) }))
         .route("/style.css", get(file("style.css", include_str!("../static/style.css"), "text/css; charset=utf-8")))
@@ -81,6 +82,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .merge(crate::offshoot::routes())
         .merge(crate::station::routes())
         .merge(crate::recorders::routes())
+        .merge(crate::inputs::routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ctx)
 }
@@ -189,7 +191,7 @@ async fn session_change(State(c): S, Path(id): Path<i64>, Json(body): Json<Value
 
 /// Keep recordings filed in step with whatever they are named after.
 fn after_change(conn: &rusqlite::Connection, table: &str, show_id: Option<i64>) -> anyhow::Result<()> {
-    if let (true, Some(id)) = (matches!(table, "shows" | "spaces" | "sessions" | "recording_types"), show_id) {
+    if let (true, Some(id)) = (matches!(table, "shows" | "spaces" | "sessions" | "recording_types" | "inputs"), show_id) {
         scheme::refresh_show(conn, id)?;
     }
     Ok(())
@@ -226,6 +228,9 @@ async fn t_create(State(c): S, Path(table): Path<String>, Json(mut body): Json<V
     }
     if table == "recorders" {
         crate::recorders::valid(&conn, &body)?;
+    }
+    if table == "inputs" {
+        crate::inputs::valid(&conn, &body)?;
     }
     let id = db::insert_row(&conn, t, &body)?;
     if table == "shows" {
@@ -267,6 +272,15 @@ async fn t_update(State(c): S, Path((table, id)): Path<(String, i64)>, Json(mut 
             // another machine: what the last one said is not said of it
             db::exec(&conn, "UPDATE recorders SET reading=NULL WHERE id=?", &[json!(id)])?;
         }
+    }
+    if table == "inputs" {
+        let mut new = db::must(&conn, "SELECT * FROM inputs WHERE id=?", &[json!(id)], "input")?;
+        // it stays in its show and its space: another space's map has its own
+        body.as_object_mut().map(|m| (m.remove("show_id"), m.remove("space_id")));
+        for (k, v) in body.as_object().into_iter().flatten() {
+            new[k] = v.clone();
+        }
+        crate::inputs::valid(&conn, &new)?;
     }
     db::update_row(&conn, t, id, &body)?;
     // a start or end set by hand gets the same look as one found in the sound
@@ -547,7 +561,7 @@ async fn assets_update(State(c): S, Json(body): Json<Value>) -> R {
         if body["auto"].as_bool() == Some(true) {
             unset = sort::FIXABLE.iter().map(|k| k.to_string()).collect();
         }
-        for col in ["space_id", "type_id", "session_id"] {
+        for col in ["space_id", "type_id", "session_id", "input_id"] {
             if let Some(v) = body.get(col) {
                 set.insert(col.to_string(), if v.as_i64().is_some() { v.clone() } else { Value::Null });
             }
@@ -624,7 +638,7 @@ async fn rules_try(State(c): S, Path(id): Path<i64>, Json(body): Json<Value>) ->
 /// Read the show's filters over every recording already in it, and say what changed.
 async fn rules_apply(State(c): S, Path(id): Path<i64>) -> R {
     let conn = c.db();
-    let look = "SELECT id, space_id, type_id, session_id, rec_start, status, dest_rel FROM assets WHERE show_id=? AND status NOT IN ('duplicate','replaced') ORDER BY companion_of IS NOT NULL, id";
+    let look = "SELECT id, space_id, type_id, session_id, input_id, rec_start, status, dest_rel FROM assets WHERE show_id=? AND status NOT IN ('duplicate','replaced') ORDER BY companion_of IS NOT NULL, id";
     let before = db::q(&conn, look, &[json!(id)])?;
     for a in &before {
         sort::derive(&conn, i(a, "id").unwrap_or(0))?;
@@ -632,7 +646,7 @@ async fn rules_apply(State(c): S, Path(id): Path<i64>) -> R {
     let after = db::q(&conn, look, &[json!(id)])?;
     let (mut moved, mut retimed, mut left_out, mut back, mut refiling) = (0, 0, 0, 0, 0);
     for (b, a) in before.iter().zip(after.iter()) {
-        if ["space_id", "type_id", "session_id"].iter().any(|k| b[*k] != a[*k]) {
+        if ["space_id", "type_id", "session_id", "input_id"].iter().any(|k| b[*k] != a[*k]) {
             moved += 1;
         }
         if b["rec_start"] != a["rec_start"] {
@@ -757,14 +771,14 @@ async fn recordings_csv(State(c): S, Path(id): Path<i64>) -> Result<Response, E>
     let rows = db::q(
         &conn,
         "SELECT a.dest_rel, sp.name space, t.code type, a.rec_start, a.rec_end, a.duration, s.external_id, s.start_time, s.end_time,
-                s.speakers, s.title, a.verdict, a.hash_algo, a.hash, a.size, a.sort_status, a.sort_note, a.status
-         FROM assets a LEFT JOIN spaces sp ON sp.id=a.space_id LEFT JOIN recording_types t ON t.id=a.type_id
+                s.speakers, s.title, a.verdict, a.hash_algo, a.hash, a.size, a.sort_status, a.sort_note, a.status, a.seq, n.name in_name, n.label in_label
+         FROM assets a LEFT JOIN inputs n ON n.id=a.input_id LEFT JOIN spaces sp ON sp.id=a.space_id LEFT JOIN recording_types t ON t.id=a.type_id
          LEFT JOIN sessions s ON s.id=a.session_id
          WHERE a.show_id=? AND a.status NOT IN ('duplicate','excluded','replaced') ORDER BY a.rec_start, a.file_name",
         &[json!(id)],
     )?;
     let mut w = csv::Writer::from_writer(Vec::new());
-    w.write_record(["file", "space", "type", "rec_start", "rec_end", "minutes", "session_id", "slot", "speakers", "title", "verdict", "checksum", "bytes", "sorted", "sort_note", "status"])?;
+    w.write_record(["file", "space", "type", "rec_start", "rec_end", "minutes", "session_id", "slot", "speakers", "title", "verdict", "checksum", "bytes", "sorted", "sort_note", "status", "input", "number"])?;
     for r in rows {
         let slot = if s(&r, "start_time").is_empty() { String::new() } else { format!("{}-{}", s(&r, "start_time"), s(&r, "end_time")) };
         let sum = if s(&r, "hash").is_empty() { String::new() } else { format!("{}:{}", s(&r, "hash_algo"), s(&r, "hash")) };
@@ -773,6 +787,7 @@ async fn recordings_csv(State(c): S, Path(id): Path<i64>) -> Result<Response, E>
             r["duration"].as_f64().map(|d| format!("{:.1}", d / 60.0)).unwrap_or_default(),
             s(&r, "external_id"), slot, s(&r, "speakers"), s(&r, "title"), s(&r, "verdict"), sum,
             r["size"].as_i64().unwrap_or(0).to_string(), s(&r, "sort_status"), s(&r, "sort_note"), s(&r, "status"),
+            crate::inputs::label(&json!({"name": r["in_name"], "label": r["in_label"]})), s(&r, "seq"),
         ])?;
     }
     let body = w.into_inner().map_err(|e| anyhow!("{e}"))?;

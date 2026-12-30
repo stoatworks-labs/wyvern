@@ -15,6 +15,8 @@ pub const TOKENS: &[(&str, &str)] = &[
     ("space", "theatre / stage / zone name"),
     ("space_code", "space short code"),
     ("type", "recording type code"),
+    ("input", "what the input is called in its space's input map (empty where it is in none)"),
+    ("seq", "the number the recorder gave the file, as it wrote it; where it gave none, the recording start, HHMMSS"),
     ("session_id", "session id from the schedule"),
     ("title", "session title"),
     ("speakers", "session speakers"),
@@ -95,6 +97,7 @@ pub fn tokens(c: &Connection, asset: &Value, show: &Value) -> Result<HashMap<Str
     let space = get("SELECT * FROM spaces WHERE id=?", i(asset, "space_id"))?;
     let typ = get("SELECT * FROM recording_types WHERE id=?", i(asset, "type_id"))?;
     let session = get("SELECT * FROM sessions WHERE id=?", i(asset, "session_id"))?;
+    let input = get("SELECT * FROM inputs WHERE id=?", i(asset, "input_id"))?;
     let offload = get("SELECT * FROM offloads WHERE id=?", i(asset, "offload_id"))?;
 
     let rec = s(asset, "rec_start");
@@ -132,10 +135,10 @@ pub fn tokens(c: &Connection, asset: &Value, show: &Value) -> Result<HashMap<Str
     t.insert("title".into(), title);
     t.insert("speakers".into(), slug(&s(&session, "speakers").replace([',', ';'], " ")));
     t.insert("start".into(), start);
-    t.insert(
-        "rec_start".into(),
-        if rec.len() >= 19 { rec[11..19].replace(':', "") } else { String::new() },
-    );
+    let rec_start = if rec.len() >= 19 { rec[11..19].replace(':', "") } else { String::new() };
+    t.insert("input".into(), slug(&crate::inputs::label(&input)));
+    t.insert("seq".into(), or(s(asset, "seq"), &rec_start));
+    t.insert("rec_start".into(), rec_start);
     t.insert("original".into(), clean(&s(asset, "file_name")));
     t.insert("stem".into(), clean(&stem));
     t.insert("ext".into(), ext);
@@ -205,17 +208,19 @@ pub fn refresh(c: &Connection, asset_id: i64) -> Result<String> {
     let (stem, ext) = split_ext(&base);
     let mut rel = base.clone();
     let mut n = 1;
-    while db::one(
+    let mut clash = Value::Null;
+    while let Some(other) = db::one(
         c,
         "SELECT id FROM assets WHERE show_id=? AND dest_rel=? AND id!=? AND status NOT IN ('duplicate','excluded','replaced')",
         &[asset["show_id"].clone(), json!(rel), json!(asset_id)],
-    )?
-    .is_some()
-    {
+    )? {
+        if clash.is_null() {
+            clash = other["id"].clone();
+        }
         n += 1;
         rel = format!("{stem}_{n}{ext}");
     }
-    db::exec(c, "UPDATE assets SET dest_rel=? WHERE id=?", &[json!(rel), json!(asset_id)])?;
+    db::exec(c, "UPDATE assets SET dest_rel=?, clash=? WHERE id=?", &[json!(rel), clash, json!(asset_id)])?;
     // its sidecars go with it
     for comp in db::q(c, "SELECT id FROM assets WHERE companion_of=? AND id!=?", &[json!(asset_id), json!(asset_id)])? {
         crate::sort::follow(c, i(&comp, "id").unwrap_or(0))?;

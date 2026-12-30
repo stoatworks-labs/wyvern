@@ -113,8 +113,8 @@ pub fn follow(c: &Connection, asset_id: i64) -> Result<()> {
     let Some(lead) = lead.filter(|_| s(&a, "sort_status") != "manual" && fixed_of(&a).is_empty()) else { return Ok(()) };
     db::exec(
         c,
-        "UPDATE assets SET space_id=?, type_id=?, session_id=?, sort_status=?, sort_note=? WHERE id=?",
-        &[lead["space_id"].clone(), lead["type_id"].clone(), lead["session_id"].clone(),
+        "UPDATE assets SET space_id=?, type_id=?, session_id=?, input_id=?, seq=?, sort_status=?, sort_note=? WHERE id=?",
+        &[lead["space_id"].clone(), lead["type_id"].clone(), lead["session_id"].clone(), lead["input_id"].clone(), json!(s(&lead, "seq")),
           json!(if s(&lead, "sort_status") == "unsorted" { "unsorted" } else { "auto" }), json!(format!("filed with {}", s(&lead, "file_name"))), json!(asset_id)],
     )?;
     if s(&lead, "status") == "excluded" && lead["ruled"]["exclude"] == json!(true) {
@@ -309,7 +309,7 @@ mod tests {
 }
 
 /// What a person may set over what is worked out for a recording.
-pub const FIXABLE: &[&str] = &["space_id", "type_id", "session_id", "rec_start"];
+pub const FIXABLE: &[&str] = &["space_id", "type_id", "session_id", "input_id", "rec_start"];
 
 /// What has been set by hand for a recording. One placed by hand before each thing
 /// could be set on its own has all three of its places set.
@@ -389,12 +389,13 @@ fn retime(c: &Connection, a: &Value, show: &Value, ruled: &Value, fixed: &serde_
 
 /// Where a recording belongs: its space, recording type and session. Each is what a
 /// person set if they set it, else what a filter says, else what its path and its time
-/// say. (`derive` reads the filters first; this uses what they said.)
+/// say. (`derive` reads the filters first; this uses what they said.) A type its space's
+/// input map gives comes after a filter's and before one guessed from the path.
 pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
     let a = db::must(c, "SELECT * FROM assets WHERE id=?", &[json!(asset_id)], "recording")?;
     let fixed = fixed_of(&a);
     let by_hand = |k: &str| fixed.contains_key(k);
-    if i(&a, "companion_of").is_some() && !["space_id", "type_id", "session_id"].iter().any(|k| by_hand(k)) {
+    if i(&a, "companion_of").is_some() && !["space_id", "type_id", "session_id", "input_id"].iter().any(|k| by_hand(k)) {
         // goes where its recording goes
         return follow(c, asset_id);
     }
@@ -440,30 +441,8 @@ pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
         notes.push("only one space in the show".into());
     }
 
-    let mut type_id = None;
-    let type_names = |x: &Value| {
-        let mut v = vec![s(x, "code"), s(x, "name")];
-        v.extend(s(x, "patterns").split(',').map(|p| p.trim().to_string()));
-        v
-    };
+    let after_space = notes.len();
     let kind = s(&a, "kind");
-    let audio_types: Vec<&Value> = types.iter().filter(|t| s(t, "content") == "audio").collect();
-    if by_hand("type_id") {
-        type_id = fixed["type_id"].as_i64();
-        notes.push("type set by hand".into());
-    } else if let Some((id, rule)) = by_rule("type_id").filter(|(id, _)| types.iter().any(|x| i(x, "id") == Some(*id))) {
-        type_id = Some(id);
-        notes.push(format!("type by the filter \u{201c}{rule}\u{201d}"));
-    } else if let Some(t) = best(&types, &parts, type_names) {
-        type_id = i(t, "id");
-        notes.push(format!("type from path ({})", s(t, "code")));
-    } else if kind == "audio" && audio_types.len() == 1 {
-        type_id = i(audio_types[0], "id");
-        notes.push("audio-only file".into());
-    } else if let Some(id) = i(&offload, "type_id") {
-        type_id = Some(id);
-        notes.push("type from offload default".into());
-    }
 
     let mut session_id = None;
     let span = probe::parse_dt(&s(&a, "rec_start")).zip(probe::parse_dt(&s(&a, "rec_end")));
@@ -506,6 +485,67 @@ pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
             _ => {}
         }
     }
+    // What its space's input map says of the name its recorder gave it. The space is settled
+    // by now: a session chosen for it can have moved it.
+    let mut said = Vec::new();
+    let map = match space_id {
+        Some(sp) => crate::inputs::map_of(c, sp)?,
+        None => Vec::new(),
+    };
+    let mut named: Vec<String> = parts[..depth.min(parts.len())].to_vec();
+    named.push(s(&offload, "label"));
+    let input: Option<&Value> = if by_hand("input_id") {
+        said.push("input set by hand".to_string());
+        fixed["input_id"].as_i64().and_then(|id| map.iter().find(|x| i(x, "id") == Some(id)))
+    } else {
+        match crate::inputs::which(&map, &named) {
+            crate::inputs::Hit::One(x, part) => {
+                said.push(format!("input {} by the space's map (\u{201c}{part}\u{201d})", crate::inputs::label(x)));
+                Some(x)
+            }
+            crate::inputs::Hit::Both(a, b) => {
+                said.push(format!("two inputs of the space's map fit it, {a} and {b}: neither used"));
+                None
+            }
+            crate::inputs::Hit::None => {
+                if !map.is_empty() && kind != "other" {
+                    said.push("in none of the inputs of its space's map".into());
+                }
+                None
+            }
+        }
+    };
+    let seq = crate::inputs::number(&parts[0], input);
+
+    let mut type_id = None;
+    let type_names = |x: &Value| {
+        let mut v = vec![s(x, "code"), s(x, "name")];
+        v.extend(s(x, "patterns").split(',').map(|p| p.trim().to_string()));
+        v
+    };
+    let audio_types: Vec<&Value> = types.iter().filter(|t| s(t, "content") == "audio").collect();
+    if by_hand("type_id") {
+        type_id = fixed["type_id"].as_i64();
+        said.push("type set by hand".into());
+    } else if let Some((id, rule)) = by_rule("type_id").filter(|(id, _)| types.iter().any(|x| i(x, "id") == Some(*id))) {
+        type_id = Some(id);
+        said.push(format!("type by the filter \u{201c}{rule}\u{201d}"));
+    } else if let Some(t) = input.and_then(|x| types.iter().find(|t| i(t, "id").is_some() && i(t, "id") == i(x, "type_id"))) {
+        // an input's sound on its own (an ATEM writes both) is sound, not a camera
+        let picture = matches!(s(t, "content").as_str(), "camera" | "slides");
+        type_id = i(if kind == "audio" && picture && audio_types.len() == 1 { audio_types[0] } else { t }, "id");
+    } else if let Some(t) = best(&types, &parts, type_names) {
+        type_id = i(t, "id");
+        said.push(format!("type from path ({})", s(t, "code")));
+    } else if kind == "audio" && audio_types.len() == 1 {
+        type_id = i(audio_types[0], "id");
+        said.push("audio-only file".into());
+    } else if let Some(id) = i(&offload, "type_id") {
+        type_id = Some(id);
+        said.push("type from offload default".into());
+    }
+    notes.splice(after_space..after_space, said);
+
     if by_hand("rec_start") {
         notes.push("time set by hand".into());
     } else if a["sync"]["confident"] != json!(true) {
@@ -520,7 +560,7 @@ pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
         }
     }
 
-    let placed = ["space_id", "type_id", "session_id"].iter().any(|k| by_hand(k));
+    let placed = ["space_id", "type_id", "session_id", "input_id"].iter().any(|k| by_hand(k));
     let status = if placed { "manual" } else if space_id.is_some() && type_id.is_some() { "auto" } else { "unsorted" };
     if space_id.is_none() {
         notes.push("space unknown".into());
@@ -530,8 +570,8 @@ pub fn autosort(c: &Connection, asset_id: i64) -> Result<()> {
     }
     db::exec(
         c,
-        "UPDATE assets SET space_id=?, type_id=?, session_id=?, sort_status=?, sort_note=? WHERE id=?",
-        &[json!(space_id), json!(type_id), json!(session_id), json!(status), json!(notes.join("; ")), json!(asset_id)],
+        "UPDATE assets SET space_id=?, type_id=?, session_id=?, input_id=?, seq=?, sort_status=?, sort_note=? WHERE id=?",
+        &[json!(space_id), json!(type_id), json!(session_id), json!(input.and_then(|x| i(x, "id"))), json!(seq), json!(status), json!(notes.join("; ")), json!(asset_id)],
     )?;
     scheme::refresh(c, asset_id)?;
     Ok(())

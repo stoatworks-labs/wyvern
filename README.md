@@ -329,6 +329,44 @@ once through the page, then a recording an hour out was put on the card, offload
 filed to the right session and the card offered as safe to format. The image test is
 `cargo test -- --ignored a_card_is_formatted`.
 
+## Input maps: multicorders and ISO recorders
+
+A multicorder (vMix's MultiCorder, an ATEM that records every input, a stack of
+HyperDecks) writes a file for each input and names it after the input: `Cam 1`, `Cam 2`.
+*Recording → Input map* says what each of those is, theatre by theatre, because the
+fourth input is the slides in one room and a camera in the next:
+
+| Name in the file | It is | Called |
+| --- | --- | --- |
+| Cam 1 | CAM-ISO | Wide |
+| Cam 2, Camera 2 | CAM-ISO | Lectern |
+| Cam 4 | SLIDES-ISO | Slides |
+| PGM | PGM | |
+
+- **The theatre comes first**, as for any recording: set by hand, by a filter, by the
+  recorder the card is marked with, by the path, or as said at offload. Its map is then
+  read. A map can be copied from another theatre; what is already there stays.
+- **Names are matched by whole words and whole numbers**, and the longest wins: `Cam 1`
+  is in `Show CAM 1 07` and `cam01_0007`, and is not in `Cam 11`. The file's name is read
+  first, then the folders it was in, then the label of the card. A file that fits two
+  inputs equally well is given to neither, and says so.
+- **A type set by hand or by a filter wins** over the map, and the map wins over the words
+  in the path. An input can be set by hand on a recording. A file with only sound, from
+  an input that is a camera or slides, is filed as sound.
+- **The recorder's number is kept as it wrote it**, with its noughts and its gaps, and is
+  never counted again. Files keep their own names unless the storage scheme says
+  otherwise; there, `{input}` is what the input is called and `{seq}` the number, as in
+  `{space_code}_{input}_{seq}`. A date and time in the name are not taken for a number:
+  where there is no number, `{seq}` is the time the recording started. Where a recorder
+  began again at 1 and two files would have one name, the second gets `_2` as before,
+  and is marked on the Recordings page.
+- **Try some names** shows where files would go, from names typed in or a folder, before
+  anything is copied. It is the sorting itself that is run, and then taken back.
+
+Checked with a made-up card of eight clips from two theatres, previewed and then
+offloaded: each went where the preview said. The names were written as vMix and Blackmagic
+are said to write them; **no real multicorder's files have been tried yet**.
+
 ## Ingest stations: offloading on a laptop for a show held on a server
 
 When Wyvern runs on a server (a NAS, a machine in the rack) and the cards are read
@@ -1531,6 +1569,7 @@ crates/wyvern/src
   storage.rs    cascade copies, hashing, rclone, refiling
   offshoot.rs   cache, onward copies, cloud uploads, chain of custody
   recorders.rs  recorder setup: names, lists, clocks, and marks on cards
+  inputs.rs     input maps: what each input of a theatre's ISO recorder is, and its number
   cards.rs      what format each recorder's card wants, and formatting one
   hyperdeck.rs  HyperDecks over their Ethernet protocol
   atem.rs       ATEMs that record, over their UDP protocol
@@ -1580,7 +1619,8 @@ crates/wyvern/src
   fonts.rs      fonts on this computer, the show's font library
   deckapi.rs    HTTP API for the presentation strand
 crates/wyvern/static   the UI (plain JS, no build step; manage.js is filters,
-                       corrections and reports; recorders.js is recorder setup), and
+                       corrections and reports; recorders.js is recorder setup;
+                       inputs.js is input maps), and
                        resolve_link.py
 crates/wyvern/tests/fake_resolve   a stand-in for Resolve's scripting module
 packaging
@@ -1668,6 +1708,8 @@ stands at 127 passing.
 
 ## Known gaps
 
+- Input maps: tried on names made up to look like a multicorder's, not on files from
+  one. Two halves of a word run together (`TheatreCam1`) are one word, so are not `Cam 1`.
 - Recorders: no real HyperDeck, ATEM, card or card reader has been tried yet, nor has any
   recorder been given a card formatted here. A HyperDeck's or ATEM's clock is not set or
   read. Sony, Canon, Zoom and Atomos machines are not controlled. A template with a type

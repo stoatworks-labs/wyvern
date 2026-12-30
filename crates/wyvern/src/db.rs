@@ -81,6 +81,12 @@ pub const TABLES: &[Table] = &[
         order: "sort_order, id",
     },
     Table {
+        name: "inputs",
+        cols: &["show_id", "space_id", "name", "type_id", "label", "sort_order"],
+        by_show: true,
+        order: "space_id, sort_order, id",
+    },
+    Table {
         name: "transcode_presets",
         cols: &[
             "show_id", "name", "type_ids", "args", "ext", "folder_template", "name_template",
@@ -450,6 +456,21 @@ ALTER TABLE offloads ADD COLUMN recorder_space_id INTEGER;
 ALTER TABLE offloads ADD COLUMN shift INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Version 18: input maps. What each input of a space's recorder is, by the name in its
+/// files. A recording keeps which input it is of, the number its recorder gave it, and,
+/// where another was filed under its name first, which.
+const SCHEMA_18: &str = r#"
+CREATE TABLE inputs (
+  id INTEGER PRIMARY KEY, show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+  space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE, name TEXT NOT NULL,
+  type_id INTEGER REFERENCES recording_types(id) ON DELETE SET NULL, label TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0, remote_id INTEGER);
+CREATE INDEX inputs_space ON inputs(space_id);
+ALTER TABLE assets ADD COLUMN input_id INTEGER REFERENCES inputs(id) ON DELETE SET NULL;
+ALTER TABLE assets ADD COLUMN seq TEXT NOT NULL DEFAULT '';
+ALTER TABLE assets ADD COLUMN clash INTEGER;
+"#;
+
 const SCHEMA_13: &str = r#"
 ALTER TABLE spaces ADD COLUMN camera_mask TEXT DEFAULT '';
 ALTER TABLE jobs ADD COLUMN said_at TEXT;
@@ -533,6 +554,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if v < 17 {
         c.execute_batch(&format!("BEGIN; {SCHEMA_17} PRAGMA user_version=17; COMMIT;"))?;
+    }
+    if v < 18 {
+        c.execute_batch(&format!("BEGIN; {SCHEMA_18} PRAGMA user_version=18; COMMIT;"))?;
     }
     // Anything that was mid-flight when the app last stopped goes back in the queue.
     c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;

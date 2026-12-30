@@ -54,6 +54,7 @@ mod report;
 mod resolve;
 mod rules;
 mod scheme;
+mod inputs;
 mod sort;
 mod station;
 mod split;

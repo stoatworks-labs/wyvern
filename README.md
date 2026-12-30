@@ -35,15 +35,15 @@ licence (see `LICENSE`).
 
 ## Download
 
-**[v0.4.0](https://github.com/stoatworks-labs/wyvern/releases/tag/v0.4.0)**: prebuilt for macOS and Windows, and as source for a server.
+**[v0.5.0](https://github.com/stoatworks-labs/wyvern/releases/tag/v0.5.0)**: prebuilt for macOS and Windows, and as source for a server.
 
 | Build | Download | Size |
 | --- | --- | --- |
-| macOS, universal · .dmg disk image | [`Wyvern-0.4.0-macos.dmg`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.4.0/Wyvern-0.4.0-macos.dmg) | 12.8 MB |
-| macOS, universal · .tar.gz archive | [`wyvern-0.4.0-macos-universal.tar.gz`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.4.0/wyvern-0.4.0-macos-universal.tar.gz) | 10.3 MB |
-| Windows x64 · .exe installer | [`Wyvern-0.4.0-windows-setup.exe`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.4.0/Wyvern-0.4.0-windows-setup.exe) | 3.8 MB |
-| Windows x64 · .zip archive | [`wyvern-0.4.0-windows-x86_64.zip`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.4.0/wyvern-0.4.0-windows-x86_64.zip) | 4.9 MB |
-| Server · source with Dockerfile and compose.yaml | [`wyvern-0.4.0-docker.tar.gz`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.4.0/wyvern-0.4.0-docker.tar.gz) | 1.0 MB |
+| macOS, universal · .dmg disk image | [`Wyvern-0.5.0-macos.dmg`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.5.0/Wyvern-0.5.0-macos.dmg) | 13.4 MB |
+| macOS, universal · .tar.gz archive | [`wyvern-0.5.0-macos-universal.tar.gz`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.5.0/wyvern-0.5.0-macos-universal.tar.gz) | 10.9 MB |
+| Windows x64 · .exe installer | [`Wyvern-0.5.0-windows-setup.exe`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.5.0/Wyvern-0.5.0-windows-setup.exe) | 3.9 MB |
+| Windows x64 · .zip archive | [`wyvern-0.5.0-windows-x86_64.zip`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.5.0/wyvern-0.5.0-windows-x86_64.zip) | 5.1 MB |
+| Server · source with Dockerfile and compose.yaml | [`wyvern-0.5.0-docker.tar.gz`](https://github.com/stoatworks-labs/wyvern/releases/download/v0.5.0/wyvern-0.5.0-docker.tar.gz) | 1.1 MB |
 
 <!-- downloads:end -->
 
